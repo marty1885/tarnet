@@ -745,12 +745,18 @@ fn render_identity_form(frame: &mut Frame, form: &IdentityForm) {
     let mut cursor = None;
     lines.push(blank());
     if form.editing.is_none() {
-        let mut name = row(Field::Name, "Name", form.name.clone(), false, bold());
+        // A text field: its whole width is underlined so it reads as one.
+        let field_w = 24.max(form.name.chars().count() + 1).min(inner_w.saturating_sub(17).max(8));
+        let mut name = row(Field::Name, "Name", String::new(), false, Style::default());
+        name.spans.pop();
+        let (text, style) = if form.name.is_empty() {
+            ("e.g. entry, blog, alice".to_string(), faint())
+        } else {
+            (form.name.clone(), bold())
+        };
+        name.spans.push(Span::styled(format!("{text:<field_w$}"), style.add_modifier(Modifier::UNDERLINED)));
         if form.field == Field::Name {
             cursor = Some((2 + 15 + form.name.chars().count()) as u16);
-            if form.name.is_empty() {
-                name.spans.push(Span::styled("e.g. entry, blog, alice", faint()));
-            }
         }
         lines.push(name);
     }
@@ -1291,9 +1297,19 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
         terminal.draw(|frame| render_identity_form(frame, &form)).unwrap();
         let text = rendered(&terminal);
-        for want in ["New identity", "Name", "Preset", "Hidden", "Intro points", "Outbound hops", "Create identity"] {
+        for want in ["New identity", "Name", "Preset", "Public · relayed", "Outbound hops", "Create identity"] {
             assert!(text.contains(want), "missing {want}: {text}");
         }
+        assert!(!text.contains("Intro points"), "a public identity has no intro points");
+        // The name field is underlined across its width, placeholder included.
+        let underlined = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .filter(|cell| cell.modifier.contains(Modifier::UNDERLINED))
+            .count();
+        assert!(underlined >= 24, "name field not underlined ({underlined} cells)");
 
         form.editing = Some(("svc".into(), PrivacyLevel::Hidden { intro_points: 3 }, 3));
         form.hidden = false;

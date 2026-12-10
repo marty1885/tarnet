@@ -211,6 +211,9 @@ const PRESETS: [(&str, &str, bool, u8, u8); 4] = [
     ("Hidden · max", "more intro points and relays; slowest", true, 5, 5),
 ];
 
+/// The preset a new identity starts from: Public · relayed.
+const DEFAULT_PRESET: usize = 1;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Field {
     Name,
@@ -239,12 +242,14 @@ struct IdentityForm {
 
 impl IdentityForm {
     fn create() -> Self {
-        let (_, _, hidden, intro_points, hops) = PRESETS[2];
+        // Public by default: direct inbound connections are the fast path.
+        // Hidden is one keypress away.
+        let (_, _, hidden, _, hops) = PRESETS[DEFAULT_PRESET];
         Self {
             editing: None,
             name: String::new(),
             hidden,
-            intro_points,
+            intro_points: 3,
             hops,
             field: Field::Name,
             confirmed: false,
@@ -1535,9 +1540,13 @@ mod tests {
     #[test]
     fn identity_form_presets_round_trip_and_flag_reductions() {
         let mut form = IdentityForm::create();
-        assert_eq!(form.preset(), Some(2), "new identities start hidden");
+        assert_eq!(form.preset(), Some(DEFAULT_PRESET), "new identities start public, relayed");
+        assert!(!form.hidden && form.hops == 1);
         assert_eq!(form.fields().first(), Some(&Field::Name));
         form.field = Field::Preset;
+        form.adjust(true);
+        assert_eq!(form.preset(), Some(2));
+        assert_eq!(form.intro_points, 3);
         form.adjust(true);
         assert_eq!(form.preset(), Some(3));
         form.adjust(true);
