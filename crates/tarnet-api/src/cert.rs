@@ -225,7 +225,7 @@ impl Cert {
 
     /// This certificate's id.
     pub fn id(&self) -> [u8; 32] {
-        cert_id(&self.bytes)
+        body_id(&self.bytes[..self.body_len])
     }
 
     /// The certificate's roots as `(algo, key)` slices.
@@ -240,8 +240,49 @@ impl Cert {
 }
 
 /// A certificate's id: `H("tarnet keyset id v1", cert)`.
+///
+/// The id covers the body only, not the roots' signatures: a signature
+/// entry the trust policy ignores (a root whose algorithm is no longer
+/// trusted) could otherwise be rewritten by anyone into a second, equally
+/// valid certificate with another id, and that copy reaching a node first
+/// would make it refuse the real one. Bytes that aren't a certificate get
+/// an id no certificate has.
 pub fn cert_id(bytes: &[u8]) -> [u8; 32] {
-    bundle::h("tarnet keyset id v1", &[bytes])
+    match body_len(bytes) {
+        Some(n) => body_id(&bytes[..n]),
+        None => bundle::h("tarnet keyset id not a certificate", &[bytes]),
+    }
+}
+
+fn body_id(body: &[u8]) -> [u8; 32] {
+    bundle::h("tarnet keyset id v2", &[body])
+}
+
+/// Where a certificate's body ends, from its framing alone (nothing else
+/// is checked).
+fn body_len(bytes: &[u8]) -> Option<usize> {
+    fn walk(bytes: &[u8]) -> Result<usize, &'static str> {
+        if bytes.len() > MAX_CERT {
+            return Err("certificate too large");
+        }
+        let mut r = Reader(bytes);
+        r.u8()?;
+        r.take(32)?;
+        r.u64()?;
+        for _ in 0..r.u8()? {
+            r.u32()?;
+            let len = r.u32()? as usize;
+            r.take(len)?;
+        }
+        for _ in 0..r.u16()? {
+            r.u32()?;
+            r.u8()?;
+            let len = r.u32()? as usize;
+            r.take(len)?;
+        }
+        Ok(r.consumed_from(bytes))
+    }
+    walk(bytes).ok()
 }
 
 /// The signed message for a certificate body.

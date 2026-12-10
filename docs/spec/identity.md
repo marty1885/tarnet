@@ -186,8 +186,14 @@ field  = type(u32) || flags(u8) || len(u32) || value
 sigs   = a signature container (see below) by the roots
 
 signed = "tarnet keyset v1" || len(u32) || body              body = cert up to sigs
-cert_id = H("tarnet keyset id v1", cert)
+cert_id = H("tarnet keyset id v2", body)
 ```
+
+* **The id covers the body, not the signatures.** The trust policy ignores
+  a signature entry for a root whose algorithm it no longer trusts, so
+  anyone could rewrite such an entry; were the signatures part of the id,
+  the rewritten copy would be a second valid certificate with the same
+  sequence, and a node that saw it first would refuse the real one.
 
 * **The roots must hash to `sid`** as a kind 0x03 bundle with every slot in
   form 0.
@@ -210,7 +216,11 @@ cert_id = H("tarnet keyset id v1", cert)
   certificate with the same sequence. There is no expiry: nothing compares
   clocks between nodes. An everyday key that leaked and was replaced can
   still fool a verifier that has never seen the newer certificate; that is
-  the accepted residual.
+  the accepted residual. Floors are kept for the 100 000 identities used
+  most recently. A store accepts identities it has no floor for at 20 per
+  second after a burst of 2000, so pushing a followed identity's floor out
+  takes most of an hour of sustained effort, and any use of the identity
+  meanwhile keeps it.
 * **Size** with the default roots and one ML-DSA-65 key: about 40 KB, almost
   all of it the SLH-DSA signature. A node fetches it once per identity it
   learns and caches it.
@@ -736,8 +746,11 @@ No wire change.
   (`machine_derivation_is_frozen`). A change to it is an identity reset.
 * **Transport hardening** shipped with v3 (local policy, no wire change
   except `DhtGetCancel`):
-  * at most 8 unauthenticated inbound handshakes at once per source (an
-    IPv4 address or IPv6 /64; loopback exempt), on top of the global cap;
+  * unauthenticated inbound handshakes per source (an IPv4 address or IPv6
+    /64): at most 8 at once, and 16 started in a burst then 2 per second,
+    on top of the global cap. Loopback (local tools, tests, a reverse proxy
+    on the same host) is one source with 64 at once, 256 then 32 per
+    second;
   * new rekey requests from a peer are answered at most 4 at once and 2 per
     second after that; retries of an answered request are free, and an
     ignored request is retried by its sender;
@@ -748,9 +761,10 @@ No wire change.
     links and, separately, 64 MiB across all streams, so streams can't
     starve link messages. A fragment over its cap drops its message; a
     reliable stream that loses one this way closes;
-  * certificate fetches are deduplicated, capped per neighbour and per
-    circuit, and bounded by an overall deadline; a node never serves its
-    hidden identities' certificates (they are in the DHT);
+  * certificate fetches are deduplicated, capped per neighbour (4) and per
+    circuit (1), and bounded by a 60 s deadline; a node never serves its
+    hidden identities' certificates (they are in the DHT), and serves each
+    neighbour or circuit at most 32 chunks in a burst then 8 per second;
   * a ZoneKey record's signature is checked under its certificate's
     signing key before the certificate's roots are.
 * **Slow links** (local policy). Very slow links (around 2 KB/s) are no

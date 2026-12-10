@@ -250,9 +250,8 @@ fn record_set_to_endpoint(set: &[TnsRecord]) -> Option<PoolEndpoint> {
 /// The record sets members published under `label`, searched for until
 /// `timeout`: everything that has arrived once the first set has.
 async fn search_sets(node: &Node, pool_root: &ServiceId, label: &str, timeout: Duration) -> Vec<Vec<TnsRecord>> {
-    let mut search = node
-        .dht_search(tns_dht_key(pool_root, label), Instant::now() + timeout)
-        .await;
+    let deadline = Instant::now() + timeout;
+    let mut search = node.dht_search(tns_dht_key(pool_root, label), deadline).await;
     let mut records = Vec::new();
     let mut sets = Vec::new();
     while let Some(rec) = search.next().await {
@@ -260,7 +259,9 @@ async fn search_sets(node: &Node, pool_root: &ServiceId, label: &str, timeout: D
         // if this node hasn't seen it.
         if let Ok(plaintext) = unseal(pool_root, label, &rec.record().value) {
             if let Some(r) = crate::tns::bundle_signer_ref(&plaintext) {
-                node.fetch_cert(r, None).await;
+                // Within the search's own deadline: a fetch can take a DHT
+                // walk, and several in a row mustn't overrun it.
+                let _ = tokio::time::timeout_at(deadline.into(), node.fetch_cert(r, None)).await;
             }
         }
         records.push(rec.into_inner());

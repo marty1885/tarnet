@@ -472,6 +472,17 @@ pub(super) fn seal_backward_cell(
     encode_circuit_relay_cell(circuit_id, &seal_outward(keys, counter, body))
 }
 
+/// Handle a STREAM_BEGIN again once the client's certificate has arrived
+/// (boxed: the handler's own future can't contain itself).
+fn stream_begin_again(
+    node: Arc<Node>,
+    from: PeerId,
+    circuit_id: u32,
+    payload: Vec<u8>,
+) -> futures_util::future::BoxFuture<'static, Result<()>> {
+    Box::pin(async move { node.handle_stream_begin(from, circuit_id, &payload).await })
+}
+
 impl Node {
     pub(super) fn circuit_attempt_guard(&self, circuit_id: u32) -> CircuitAttemptGuard {
         CircuitAttemptGuard {
@@ -621,10 +632,16 @@ impl Node {
                                 // The first READY carries the client's proof to
                                 // the service task, which verifies it and then
                                 // answers; a retransmitted READY after that
-                                // only needs the answer again.
+                                // only needs the answer again, once the
+                                // proof has been accepted.
                                 let waiting = self.circuits.pending_extends.lock().await.remove(&circuit_id);
                                 if let Some(tx) = waiting {
-                                    let _ = tx.send(relay_cell.data);
+                                    self.circuits.verifying_ready.lock().unwrap().insert(circuit_id);
+                                    if tx.send(relay_cell.data).is_err() {
+                                        self.circuits.verifying_ready.lock().unwrap().remove(&circuit_id);
+                                    }
+                                } else if self.circuits.verifying_ready.lock().unwrap().contains(&circuit_id) {
+                                    // Still checking the client: no answer yet.
                                 } else if self.endpoints.streams.lock().await.contains_key(&key) {
                                     self.send_circuit_data_cmd(
                                         circuit_id,
@@ -937,8 +954,11 @@ impl Node {
             .and_then(|b| crate::circuit::verify_client_auth(&self.certs, &client_auth, &b, &service_id, mode, &port));
         if let Err(Error::NeedCert(r)) = client {
             // Ask the client for its certificate over this circuit, off this
-            // handler; its STREAM_BEGIN retransmission then finds it here.
+            // handler, then handle this STREAM_BEGIN again. Waiting for a
+            // retransmission instead would need every cell of it to arrive
+            // again: on a lossy path that can take many tries.
             if let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) {
+                let payload = payload.to_vec();
                 tokio::spawn(async move {
                     let end = super::certs::CircuitEnd::Endpoint { from, circuit_id };
                     if !node.fetch_cert_over_circuit(end, r).await {
@@ -946,6 +966,10 @@ impl Node {
                         let _ = node
                             .send_endpoint_relay_cell(from, circuit_id, RelayCellCommand::StreamRefused, &[])
                             .await;
+                        return;
+                    }
+                    if let Err(e) = stream_begin_again(node, from, circuit_id, payload).await {
+                        log::debug!("STREAM_BEGIN after certificate fetch failed: {}", e);
                     }
                 });
             }

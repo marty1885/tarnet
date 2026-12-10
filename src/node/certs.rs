@@ -48,6 +48,48 @@ const MAX_FETCHES_PER_PEER: usize = 4;
 const SERVE_CHUNK: usize = 4 * 1024;
 /// Wait for the DHT.
 const DHT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Chunks we serve one neighbour or one circuit in a burst (a 35 KB
+/// certificate is 9), and per second after it. A request is one cell and
+/// its answer a few: past this, requests go unanswered and the asker's
+/// retry finds a refilled budget.
+const SERVE_BURST: f64 = 32.0;
+const SERVE_PER_SEC: f64 = 8.0;
+/// Requesters whose serving budget is remembered.
+const MAX_SERVE_BUCKETS: usize = 4096;
+
+/// Who a certificate chunk is served to: a neighbour, or a circuit (the
+/// neighbour it runs through, none for one we built, and its id).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Requester {
+    Peer(PeerId),
+    Circuit(Option<PeerId>, u32),
+}
+
+/// Token buckets for serving, per requester.
+#[derive(Default)]
+struct ServeBudget(HashMap<Requester, (f64, Instant)>);
+
+impl ServeBudget {
+    fn allow(&mut self, who: Requester, now: Instant) -> bool {
+        if self.0.len() >= MAX_SERVE_BUCKETS && !self.0.contains_key(&who) {
+            // Forget the full buckets: they are the ones nothing is lost by.
+            self.0.retain(|_, (tokens, at)| {
+                *tokens + now.saturating_duration_since(*at).as_secs_f64() * SERVE_PER_SEC < SERVE_BURST
+            });
+            if self.0.len() >= MAX_SERVE_BUCKETS {
+                return false;
+            }
+        }
+        let (tokens, at) = self.0.entry(who).or_insert((SERVE_BURST, now));
+        *tokens = (*tokens + now.saturating_duration_since(*at).as_secs_f64() * SERVE_PER_SEC).min(SERVE_BURST);
+        *at = now;
+        if *tokens < 1.0 {
+            return false;
+        }
+        *tokens -= 1.0;
+        true
+    }
+}
 
 type ChunkKey = (PeerId, [u8; 32], u32);
 /// The neighbour a circuit runs through (none for a circuit we built: its
@@ -227,6 +269,7 @@ pub(crate) struct CertFetchState {
     per_peer: StdMutex<HashMap<PeerId, usize>>,
     /// Circuits with a fetch running (one each).
     per_circuit: StdMutex<HashMap<(Option<PeerId>, u32), usize>>,
+    serve_budget: StdMutex<ServeBudget>,
 }
 
 impl Default for CertFetchState {
@@ -241,6 +284,7 @@ impl Default for CertFetchState {
             circuit_in_flight: StdMutex::new(HashMap::new()),
             per_peer: StdMutex::new(HashMap::new()),
             per_circuit: StdMutex::new(HashMap::new()),
+            serve_budget: StdMutex::new(ServeBudget::default()),
         }
     }
 }
@@ -409,6 +453,9 @@ impl Node {
     /// Serve a certificate we hold (any we verified a reference with).
     pub(super) async fn handle_cert_request(&self, from: PeerId, payload: &[u8]) -> Result<()> {
         let req = CertRequestMsg::from_bytes(payload)?;
+        if !self.cert_fetch.serve_budget.lock().unwrap().allow(Requester::Peer(from), Instant::now()) {
+            return Ok(());
+        }
         let r = RootedRef {
             sid: tarnet_api::types::ServiceId(req.sid),
             cert_id: req.cert_id,
@@ -545,6 +592,10 @@ impl Node {
     /// identity's, normally).
     pub(super) async fn handle_circuit_cert_request(&self, end: CircuitEnd, payload: &[u8]) -> Result<()> {
         let req = CertRequestMsg::from_bytes(payload)?;
+        let who = Requester::Circuit(end.neighbour(), end.circuit_id());
+        if !self.cert_fetch.serve_budget.lock().unwrap().allow(who, Instant::now()) {
+            return Ok(());
+        }
         let r = RootedRef {
             sid: tarnet_api::types::ServiceId(req.sid),
             cert_id: req.cert_id,
@@ -607,6 +658,19 @@ mod tests {
         deliver(&waiters, &1, chunk(1, 0, 1));
         assert!(b.try_recv().is_ok());
         assert!(waiters.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn serving_is_rate_limited_per_requester() {
+        let mut b = ServeBudget::default();
+        let t0 = Instant::now();
+        let a = Requester::Circuit(None, 1);
+        for _ in 0..SERVE_BURST as usize {
+            assert!(b.allow(a, t0));
+        }
+        assert!(!b.allow(a, t0));
+        assert!(b.allow(Requester::Circuit(None, 2), t0));
+        assert!(b.allow(a, t0 + Duration::from_secs_f64(1.0 / SERVE_PER_SEC)));
     }
 
     #[tokio::test]

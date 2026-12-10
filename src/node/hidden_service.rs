@@ -1023,6 +1023,15 @@ impl Node {
             log::debug!("Hidden-service client did not become ready");
             return;
         };
+        // Retransmitted READYs go unanswered until this is dropped: after
+        // StreamConnected or StreamRefused has been sent.
+        struct Verifying(Arc<std::sync::Mutex<std::collections::HashSet<u32>>>, u32);
+        impl Drop for Verifying {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().remove(&self.1);
+            }
+        }
+        let verifying = Verifying(self.circuits.verifying_ready.clone(), circuit_id);
         let check = |certs: &crate::identity::CertStore| {
             crate::circuit::verify_client_auth(certs, &client_auth, &rendezvous_transcript, &service_sid, mode, &port)
         };
@@ -1044,11 +1053,11 @@ impl Node {
                 return;
             }
         }
-        if self
+        let connected = self
             .send_circuit_data_cmd(circuit_id, RelayCellCommand::StreamConnected, &[])
-            .await
-            .is_err()
-        {
+            .await;
+        drop(verifying);
+        if connected.is_err() {
             return;
         }
         attempt.armed = false;

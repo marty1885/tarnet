@@ -23,11 +23,20 @@ pub const MAX_VALUE_BYTES: usize = 60 * 1024;
 /// The value of a direct identity's ZoneKey descriptor. A rooted identity's
 /// descriptor carries its certificate instead.
 pub const KEY_MARKER: &[u8] = b"tarnet tns public key v3";
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 const WORK_HEADER: usize = 1 + 8;
 const MIN_BLOB: usize = 24 + 16;
 const WORK_BASE_BITS: u32 = 14;
-const INNER_DOMAIN: &[u8] = b"tarnet tns label records v3\0";
+const INNER_DOMAIN: &[u8] = b"tarnet tns label records v4\0";
+/// How far past its signed expiry a candidate is still accepted, for
+/// clocks that disagree.
+pub const CLOCK_SKEW: u64 = 300;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 /// What a resolver needs to find and open a zone's labels: its SID and its
 /// P-521 blind key (a rooted identity's certificate `blind-key`, or a
@@ -130,13 +139,14 @@ fn encryption_key(sid: &ServiceId, label: &str, lane: u8) -> [u8; 32] {
     blake3::derive_key("tarnet tns label encryption v2", &input)
 }
 
-fn inner_message(sid: &ServiceId, label: &str, lane: u8, sequence: u64, set: &[u8]) -> Vec<u8> {
+fn inner_message(sid: &ServiceId, label: &str, lane: u8, sequence: u64, expires_at: u64, set: &[u8]) -> Vec<u8> {
     let mut m = INNER_DOMAIN.to_vec();
     m.extend_from_slice(sid.as_bytes());
     m.extend_from_slice(&(label.len() as u16).to_be_bytes());
     m.extend_from_slice(label.as_bytes());
     m.push(lane);
     m.extend_from_slice(&sequence.to_be_bytes());
+    m.extend_from_slice(&expires_at.to_be_bytes());
     m.extend_from_slice(&(set.len() as u32).to_be_bytes());
     m.extend_from_slice(set);
     m
@@ -200,6 +210,10 @@ pub fn verify_envelope(record: &DhtRecord) -> std::result::Result<(), &'static s
     Ok(())
 }
 
+/// Seal a label's record set for one lane. The zone signs it with an
+/// expiry [`TTL`] from now: anyone can re-publish a candidate they have
+/// seen, so the expiry is what stops an old one being passed off as
+/// current once its successor is out.
 pub fn build(
     owner: &Keypair,
     label: &str,
@@ -207,16 +221,28 @@ pub fn build(
     sequence: u64,
     set: &[u8],
 ) -> Result<VerifiedRecord> {
+    build_expiring(owner, label, lane, sequence, unix_now() + TTL as u64, set)
+}
+
+fn build_expiring(
+    owner: &Keypair,
+    label: &str,
+    lane: u8,
+    sequence: u64,
+    expires_at: u64,
+    set: &[u8],
+) -> Result<VerifiedRecord> {
     let sid = owner.identity.service_id();
     let pk = owner.identity.signing.signing_pubkey_bytes();
     factor(&ZoneKeys::of(owner)?, label, lane)?;
     let sig = owner
         .identity
-        .sign(&inner_message(&sid, label, lane, sequence, set));
+        .sign(&inner_message(&sid, label, lane, sequence, expires_at, set));
     let mut plaintext = vec![VERSION, owner.identity.signing_algo() as u8];
     plaintext.extend_from_slice(&(pk.len() as u16).to_be_bytes());
     plaintext.extend_from_slice(&pk);
     plaintext.extend_from_slice(&sequence.to_be_bytes());
+    plaintext.extend_from_slice(&expires_at.to_be_bytes());
     plaintext.extend_from_slice(&(set.len() as u32).to_be_bytes());
     plaintext.extend_from_slice(set);
     plaintext.extend_from_slice(&(sig.len() as u16).to_be_bytes());
@@ -278,15 +304,20 @@ fn seal_candidate(
     VerifiedRecord::verify_incoming(record, &CertStore::new()).map_err(|e| Error::Crypto(e.into()))
 }
 
+/// An opened label candidate.
+#[derive(Debug, Clone)]
+pub struct Opened {
+    pub records: Vec<super::TnsRecord>,
+    pub sequence: u64,
+    /// When it stops being valid: the zone's signed expiry or the DHT
+    /// record's, whichever is sooner.
+    pub expires: std::time::Instant,
+}
+
 /// Open a label candidate: check its envelope, decrypt it, and verify the
-/// zone's signature inside. A rooted zone's certificate must be in `certs`.
-pub fn open(
-    certs: &CertStore,
-    zone: &ZoneKeys,
-    label: &str,
-    lane: u8,
-    record: &DhtRecord,
-) -> Option<(Vec<super::TnsRecord>, u64)> {
+/// zone's signature inside, including its expiry. A rooted zone's
+/// certificate must be in `certs`.
+pub fn open(certs: &CertStore, zone: &ZoneKeys, label: &str, lane: u8, record: &DhtRecord) -> Option<Opened> {
     let sid = &zone.sid;
     let (public, q) = label_key(zone, label, lane).ok()?;
     if record.key != q || record.signer_pubkey != public || verify_envelope(record).is_err() {
@@ -310,6 +341,7 @@ pub fn open(
     let key_len = r.read_u16().ok()? as usize;
     let inner_pk = r.read_bytes(key_len).ok()?;
     let sequence = r.read_u64().ok()?;
+    let expires_at = r.read_u64().ok()?;
     let set_len = r.read_u32().ok()? as usize;
     // Bound before Reader's pos+n arithmetic, including on 32-bit clients.
     if set_len > r.remaining() {
@@ -324,13 +356,23 @@ pub fn open(
             crate::identity::SignedBy::Service(sid),
             Some(algo),
             &inner_pk,
-            &inner_message(sid, label, lane, sequence, &set),
+            &inner_message(sid, label, lane, sequence, expires_at, &set),
             &signature,
         )
     {
         return None;
     }
-    Some((super::deserialize_record_set(&set).ok()?, sequence))
+    let now = unix_now();
+    if now > expires_at.saturating_add(CLOCK_SKEW) {
+        return None;
+    }
+    let left = std::time::Duration::from_secs(expires_at.saturating_add(CLOCK_SKEW) - now);
+    let signed = std::time::Instant::now().checked_add(left).unwrap_or(record.expires);
+    Some(Opened {
+        records: super::deserialize_record_set(&set).ok()?,
+        sequence,
+        expires: signed.min(record.expires),
+    })
 }
 
 #[cfg(test)]
@@ -377,9 +419,10 @@ mod tests {
             assert_ne!(rec.signer_pubkey[..], z.blind[..]);
             assert_ne!(rec.signer, owner.peer_id());
             assert!(!rec.value.windows(pk.len()).any(|window| window == pk));
-            let (got, sequence) = open(&certs, &z, "ssh", 0, rec).unwrap();
-            assert_eq!(got, vec![super::super::TnsRecord::Text("secret endpoint".into())]);
-            assert_eq!(sequence, 17);
+            let got = open(&certs, &z, "ssh", 0, rec).unwrap();
+            assert_eq!(got.records, vec![super::super::TnsRecord::Text("secret endpoint".into())]);
+            assert_eq!(got.sequence, 17);
+            assert!(got.expires <= rec.expires);
             assert!(open(&certs, &z, "www", 0, rec).is_none());
             assert!(open(&certs, &z, "ssh", 1, rec).is_none());
             let wrong = ZoneKeys {
@@ -388,6 +431,20 @@ mod tests {
             };
             assert!(open(&certs, &wrong, "ssh", 0, rec).is_none());
         }
+    }
+
+    #[test]
+    fn expired_candidates_dont_open() {
+        let owner = Keypair::generate_light_identity();
+        let (z, certs) = zone(&owner);
+        let set = super::super::serialize_record_set(&[super::super::TnsRecord::Text("old".into())]);
+        let now = unix_now();
+        let stale = build_expiring(&owner, "ssh", 0, 1, now - CLOCK_SKEW - 1, &set).unwrap();
+        assert!(open(&certs, &z, "ssh", 0, stale.record()).is_none());
+        // Within the clock-skew allowance it still opens, briefly.
+        let skewed = build_expiring(&owner, "ssh", 0, 1, now - 10, &set).unwrap();
+        let got = open(&certs, &z, "ssh", 0, skewed.record()).unwrap();
+        assert!(got.expires <= std::time::Instant::now() + std::time::Duration::from_secs(CLOCK_SKEW));
     }
 
     #[test]
@@ -473,15 +530,18 @@ mod tests {
                 },
             )
             .unwrap();
-        for change in ["signature", "sequence", "set_length"] {
+        for change in ["signature", "sequence", "expiry", "set_length"] {
             let mut tampered = pt.clone();
             if change == "signature" {
                 let end = tampered.len() - 1;
                 tampered[end] ^= 1;
             } else if change == "sequence" {
                 tampered[4 + pk.len()..4 + pk.len() + 8].copy_from_slice(&u64::MAX.to_be_bytes());
+            } else if change == "expiry" {
+                // A replayer extending an old candidate's life.
+                tampered[4 + pk.len() + 8..4 + pk.len() + 16].copy_from_slice(&u64::MAX.to_be_bytes());
             } else {
-                tampered[4 + pk.len() + 8..4 + pk.len() + 12].copy_from_slice(&u32::MAX.to_be_bytes());
+                tampered[4 + pk.len() + 16..4 + pk.len() + 20].copy_from_slice(&u32::MAX.to_be_bytes());
             }
             // Simulate possession of the blinded signing scalar: the
             // envelope and work pass, but reader authentication must fail.

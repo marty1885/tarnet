@@ -254,6 +254,9 @@ pub struct CircuitState {
     /// Pending circuit extensions: circuit_id → oneshot sender for CircuitCreated.
     /// Used to wake the telescoping build when a hop confirms.
     pub pending_extends: Arc<Mutex<HashMap<u32, oneshot::Sender<Vec<u8>>>>>,
+    /// Rendezvous circuits whose client proof the service is still
+    /// checking: a retransmitted READY is not answered until it is done.
+    pub verifying_ready: Arc<std::sync::Mutex<HashSet<u32>>>,
     /// Expected peer for an initial CircuitCreated response (before hop keys exist).
     pub pending_create_peers: Arc<Mutex<HashMap<u32, PeerId>>>,
     /// Pending relay extends: outbound_circuit_id → (inbound_from, inbound_circuit_id).
@@ -323,6 +326,7 @@ impl CircuitState {
             table: Arc::new(Mutex::new(CircuitTable::new())),
             outbound: Arc::new(Mutex::new(HashMap::new())),
             pending_extends: Arc::new(Mutex::new(HashMap::new())),
+            verifying_ready: Arc::new(std::sync::Mutex::new(HashSet::new())),
             pending_create_peers: Arc::new(Mutex::new(HashMap::new())),
             relay_extend_pending: Arc::new(Mutex::new(crate::bounded::BoundedMap::new(
                 circuit::MAX_PENDING_LEGS,
@@ -469,32 +473,66 @@ enum ListenerDispatch {
 }
 
 /// A tarnet node: manages transports, links, routing, tunnels, and channels.
-/// Unauthenticated inbound handshakes allowed at once from one source: an
-/// IPv4 address or an IPv6 /64. Loopback is exempt (local tools and tests).
-const MAX_HANDSHAKES_PER_SOURCE: usize = 8;
+/// Limits on unauthenticated inbound handshakes from one source: an IPv4
+/// address or an IPv6 /64. A handshake costs us an encapsulation and a
+/// signature as soon as its Hello arrives, so both how many run at once and
+/// how many start per second are capped.
+#[derive(Debug, Clone, Copy)]
+struct SourceLimit {
+    /// Handshakes in progress at once.
+    concurrent: usize,
+    /// Handshakes started in a burst...
+    burst: f64,
+    /// ...and per second after it.
+    per_sec: f64,
+}
 
-/// The address a handshake limit is counted against.
-fn handshake_source(ip: std::net::IpAddr) -> Option<std::net::IpAddr> {
-    use std::net::IpAddr;
+const SOURCE_LIMIT: SourceLimit = SourceLimit {
+    concurrent: 8,
+    burst: 16.0,
+    per_sec: 2.0,
+};
+/// Loopback: local tools, tests running many nodes, and a reverse proxy on
+/// this host (whose clients all arrive from loopback) share one looser
+/// allowance.
+const LOOPBACK_LIMIT: SourceLimit = SourceLimit {
+    concurrent: 64,
+    burst: 256.0,
+    per_sec: 32.0,
+};
+/// Sources remembered. Past this, those with nothing in progress are
+/// forgotten (their rate history with them).
+const MAX_SOURCES: usize = 16 * 1024;
+
+/// The address a handshake limit is counted against, and its limit.
+fn handshake_source(ip: std::net::IpAddr) -> (std::net::IpAddr, SourceLimit) {
+    use std::net::{IpAddr, Ipv4Addr};
     let ip = match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
         v4 => v4,
     };
     if ip.is_loopback() {
-        return None;
+        return (IpAddr::V4(Ipv4Addr::LOCALHOST), LOOPBACK_LIMIT);
     }
-    Some(match ip {
+    let source = match ip {
         IpAddr::V6(v6) => {
             let bits = u128::from(v6) & !((1u128 << 64) - 1);
             IpAddr::V6(bits.into())
         }
         v4 => v4,
-    })
+    };
+    (source, SOURCE_LIMIT)
 }
 
-/// Handshakes in progress per source (see [`MAX_HANDSHAKES_PER_SOURCE`]).
+struct SourceState {
+    in_progress: usize,
+    tokens: f64,
+    refilled: Instant,
+}
+
+/// Handshakes per source (see [`SOURCE_LIMIT`]).
 #[derive(Clone, Default)]
-struct SourceSlots(Arc<std::sync::Mutex<HashMap<std::net::IpAddr, usize>>>);
+struct SourceSlots(Arc<std::sync::Mutex<HashMap<std::net::IpAddr, SourceState>>>);
 
 /// One handshake's place in [`SourceSlots`], released on drop.
 struct SourceSlot {
@@ -503,30 +541,40 @@ struct SourceSlot {
 }
 
 impl SourceSlots {
-    /// A slot for a handshake from `ip`; `None` if its source is full.
-    /// Exempt sources always get one.
-    fn try_acquire(&self, ip: std::net::IpAddr) -> Option<Option<SourceSlot>> {
-        let Some(source) = handshake_source(ip) else {
-            return Some(None);
-        };
+    /// A slot for a handshake from `ip`; `None` if its source has too many
+    /// in progress or has started too many lately.
+    fn try_acquire(&self, ip: std::net::IpAddr) -> Option<SourceSlot> {
+        self.try_acquire_at(ip, Instant::now())
+    }
+
+    fn try_acquire_at(&self, ip: std::net::IpAddr, now: Instant) -> Option<SourceSlot> {
+        let (source, limit) = handshake_source(ip);
         let mut map = self.0.lock().unwrap();
-        let n = map.entry(source).or_insert(0);
-        if *n >= MAX_HANDSHAKES_PER_SOURCE {
+        if map.len() >= MAX_SOURCES && !map.contains_key(&source) {
+            map.retain(|_, s| s.in_progress > 0);
+        }
+        let s = map.entry(source).or_insert(SourceState {
+            in_progress: 0,
+            tokens: limit.burst,
+            refilled: now,
+        });
+        let elapsed = now.saturating_duration_since(s.refilled).as_secs_f64();
+        s.tokens = (s.tokens + elapsed * limit.per_sec).min(limit.burst);
+        s.refilled = now;
+        if s.in_progress >= limit.concurrent || s.tokens < 1.0 {
             return None;
         }
-        *n += 1;
-        Some(Some(SourceSlot { slots: self.clone(), source }))
+        s.tokens -= 1.0;
+        s.in_progress += 1;
+        Some(SourceSlot { slots: self.clone(), source })
     }
 }
 
 impl Drop for SourceSlot {
     fn drop(&mut self) {
         let mut map = self.slots.0.lock().unwrap();
-        if let Some(n) = map.get_mut(&self.source) {
-            *n -= 1;
-            if *n == 0 {
-                map.remove(&self.source);
-            }
+        if let Some(s) = map.get_mut(&self.source) {
+            s.in_progress -= 1;
         }
     }
 }
@@ -1155,7 +1203,7 @@ impl Node {
                             Some(ip) => match source_slots.try_acquire(ip) {
                                 Some(slot) => Some(slot),
                                 None => {
-                                    log::debug!("Too many handshakes in progress from {}, dropping connection", ip);
+                                    log::debug!("Too many handshakes from {}, dropping connection", ip);
                                     continue;
                                 }
                             },
@@ -3452,24 +3500,45 @@ mod tests {
         use std::net::IpAddr;
         let slots = SourceSlots::default();
         let a: IpAddr = "203.0.113.7".parse().unwrap();
-        let held: Vec<_> = (0..MAX_HANDSHAKES_PER_SOURCE)
-            .map(|_| slots.try_acquire(a).unwrap().unwrap())
+        let held: Vec<_> = (0..SOURCE_LIMIT.concurrent)
+            .map(|_| slots.try_acquire(a).unwrap())
             .collect();
         assert!(slots.try_acquire(a).is_none());
         // The same host over IPv4-mapped IPv6 is the same source.
         assert!(slots.try_acquire("::ffff:203.0.113.7".parse().unwrap()).is_none());
-        // Another host is not affected; loopback is exempt.
+        // Another host is not affected; loopback has its own, looser limit.
         assert!(slots.try_acquire("203.0.113.8".parse().unwrap()).is_some());
-        assert!(matches!(slots.try_acquire("127.0.0.1".parse().unwrap()), Some(None)));
+        let local: Vec<_> = (0..SOURCE_LIMIT.concurrent + 1)
+            .map(|_| slots.try_acquire("127.0.0.1".parse().unwrap()).unwrap())
+            .collect();
+        drop(local);
         drop(held);
         assert!(slots.try_acquire(a).is_some());
         // An IPv6 /64 counts as one source.
-        let v6: Vec<_> = (0..MAX_HANDSHAKES_PER_SOURCE)
+        let v6: Vec<_> = (0..SOURCE_LIMIT.concurrent)
             .map(|i| slots.try_acquire(format!("2001:db8::{:x}", i + 1).parse().unwrap()).unwrap())
             .collect();
         assert!(slots.try_acquire("2001:db8::ffff:1".parse().unwrap()).is_none());
         assert!(slots.try_acquire("2001:db8:0:1::1".parse().unwrap()).is_some());
         drop(v6);
+    }
+
+    #[test]
+    fn handshake_starts_are_rate_limited_per_source() {
+        use std::net::IpAddr;
+        let slots = SourceSlots::default();
+        let a: IpAddr = "198.51.100.1".parse().unwrap();
+        let t0 = Instant::now();
+        // Opening and closing at once never exceeds the concurrency limit,
+        // but spends the burst.
+        for _ in 0..SOURCE_LIMIT.burst as usize {
+            drop(slots.try_acquire_at(a, t0).unwrap());
+        }
+        assert!(slots.try_acquire_at(a, t0).is_none());
+        // Refills at the steady rate.
+        let later = t0 + Duration::from_secs_f64(1.0 / SOURCE_LIMIT.per_sec);
+        assert!(slots.try_acquire_at(a, later).is_some());
+        assert!(slots.try_acquire_at(a, later).is_none());
     }
 
     /// A GET response is accepted only for the key its token asked for.

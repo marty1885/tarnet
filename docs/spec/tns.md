@@ -70,7 +70,12 @@ derive all four after fetching the original public key.
 Each lane encrypts an owner-signed bundle with XChaCha20-Poly1305 and a fresh
 24-byte nonce. Key derivation binds the SID, exact label, and lane. Associated
 data binds the protocol and lookup location. The identity signature binds the
-SID, label, lane, authoritative sequence, and complete serialized record set.
+SID, label, lane, authoritative sequence, expiry, and complete serialized
+record set. The expiry is Unix seconds, set to the publication TTL (600 s)
+after signing; readers refuse a bundle more than 300 s (clock skew) past
+it and cache an answer no longer than that. Anyone can re-publish a
+candidate they have seen, so the signed expiry is what bounds how long an
+old version can be passed off as current.
 The identity public key and signature remain inside encryption. An empty record
 set is an authenticated tombstone.
 
@@ -139,10 +144,12 @@ The greatest authenticated sequence determines the answer, including tombstones.
 Cached version floors prevent a known newer answer from being replaced by an
 older publication while that bounded state is retained; restart or bounded
 eviction can forget it. Fresh readers still cannot prove that a storage node
-supplied the latest version. Answering from the first lane trades a little of
-this freshness for traffic: the publisher writes every lane with the same
-sequence, so lanes differ only while a publication spreads, and the version
-floor still refuses anything older than an answer already seen.
+supplied the latest version, but a superseded one stops opening once its
+signed expiry passes (at most 15 minutes after it was signed). Answering
+from the first lane trades a little of this freshness for traffic: the
+publisher writes every lane with the same sequence, so lanes differ only
+while a publication spreads, and the version floor still refuses anything
+older than an answer already seen.
 
 Absent labels have no signed absence proof and can require the normal lookup
 timeout. Delegation and alias processing are unchanged. Private label data has

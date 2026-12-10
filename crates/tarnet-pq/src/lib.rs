@@ -372,7 +372,13 @@ impl P521Sk {
 
 fn blinding_scalar(b: &[u8; P521_SCALAR_LEN]) -> Option<p521::Scalar> {
     use elliptic_curve::ops::Reduce;
-    let bytes = p521::FieldBytes::clone_from_slice(b);
+    // Keep the low 521 bits: the value is then below 2^521 < 2n, which the
+    // reduction's single conditional subtraction brings below n. (Given all
+    // 528 bits it could be left at or above n.) The bias is about 2^-260.
+    let mut b = *b;
+    b[0] &= 0x01;
+    let bytes = p521::FieldBytes::clone_from_slice(&b);
+    zeroize::Zeroize::zeroize(&mut b);
     let s = <p521::Scalar as Reduce<p521::U576>>::reduce_bytes(&bytes);
     (!bool::from(elliptic_curve::Field::is_zero(&s))).then_some(s)
 }

@@ -23,6 +23,13 @@ const MAX_FLOORS: usize = 100_000;
 /// Ids of replaced certificates remembered, so a reference to one is known
 /// to be superseded without fetching it.
 const MAX_SUPERSEDED: usize = 100_000;
+/// Identities this store hasn't seen before that it accepts in a burst,
+/// and per second after it. Floors are evicted least recently used, so
+/// making a node forget an identity's floor means pushing more new
+/// identities than it has floors; at this rate that takes most of an hour
+/// of sustained effort, and any use of the identity meanwhile saves it.
+const NEW_IDENTITY_BURST: f64 = 2000.0;
+const NEW_IDENTITY_PER_SEC: f64 = 20.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CertError {
@@ -35,6 +42,8 @@ pub enum CertError {
     /// A different certificate with the floor's sequence: the identity
     /// signed two certificates with one sequence, or someone is lying.
     Conflict,
+    /// Too many identities new to this store lately; try again later.
+    Busy,
 }
 
 impl std::fmt::Display for CertError {
@@ -44,6 +53,7 @@ impl std::fmt::Display for CertError {
             Self::BadSignature => write!(f, "certificate not signed by its roots"),
             Self::Stale => write!(f, "certificate older than one already seen"),
             Self::Conflict => write!(f, "two certificates with one sequence"),
+            Self::Busy => write!(f, "too many new identities; try later"),
         }
     }
 }
@@ -71,6 +81,8 @@ struct Inner {
     superseded: HashMap<[u8; 32], ServiceId>,
     bytes: usize,
     tick: u64,
+    /// Budget for identities without a floor here; `None` until first use.
+    new_ids: Option<(f64, std::time::Instant)>,
 }
 
 struct Floor {
@@ -80,6 +92,27 @@ struct Floor {
 }
 
 impl Inner {
+    /// Whether a certificate for `sid` may be accepted now: always for an
+    /// identity with a floor here or a pinned one, otherwise if the
+    /// new-identity budget allows. `take` spends from it.
+    fn admit(&mut self, sid: &ServiceId, pin: bool, take: bool) -> bool {
+        if pin || self.floors.contains_key(sid) {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        let (tokens, at) = self.new_ids.get_or_insert((NEW_IDENTITY_BURST, now));
+        *tokens = (*tokens + now.saturating_duration_since(*at).as_secs_f64() * NEW_IDENTITY_PER_SEC)
+            .min(NEW_IDENTITY_BURST);
+        *at = now;
+        if *tokens < 1.0 {
+            return false;
+        }
+        if take {
+            *tokens -= 1.0;
+        }
+        true
+    }
+
     fn touch(&mut self) -> u64 {
         self.tick += 1;
         self.tick
@@ -197,14 +230,25 @@ impl CertStore {
         let c = Cert::parse(bytes).map_err(CertError::Malformed)?;
         // Refuse what the floor already rules out before paying for the
         // signature check.
-        self.inner.lock().unwrap().check_floor(&c.sid, c.seq, &id)?;
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.check_floor(&c.sid, c.seq, &id)?;
+            if !g.admit(&c.sid, pin, false) {
+                return Err(CertError::Busy);
+            }
+        }
         if !verify_roots(&c) {
             return Err(CertError::BadSignature);
         }
         let c = Arc::new(c);
         let mut g = self.inner.lock().unwrap();
         // Checked again: another insert may have raised the floor meanwhile.
+        // Only a verified certificate spends the new-identity budget, so
+        // forged ones can't exhaust it.
         g.check_floor(&c.sid, c.seq, &id)?;
+        if !g.admit(&c.sid, pin, true) {
+            return Err(CertError::Busy);
+        }
         let used = g.touch();
         if let Some(old) = g.floors.insert(c.sid, Floor { seq: c.seq, id, used }) {
             if old.id != id {
@@ -311,8 +355,12 @@ mod tests {
     fn forged_certificates_are_refused() {
         let kp = light();
         let mut bytes = kp.identity.signing.cert().unwrap().bytes.clone();
+        let id = cert::cert_id(&bytes);
         let n = bytes.len();
         bytes[n - 1] ^= 1;
+        // The id covers the body, not the signatures.
+        assert_eq!(cert::cert_id(&bytes), id);
+        assert_ne!(cert::cert_id(&bytes[..n / 2]), id);
         assert_eq!(CertStore::new().insert(&bytes).unwrap_err(), CertError::BadSignature);
     }
 }

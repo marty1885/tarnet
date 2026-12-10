@@ -38,6 +38,8 @@ const PER_STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const TOTAL_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a label lookup asks one lane before asking the other three.
 const LANE_HEDGE_DELAY: Duration = Duration::from_secs(1);
+/// Least time a lane asked late gets to answer.
+const HEDGED_LANE_MIN: Duration = Duration::from_secs(5);
 /// Negative cache TTL: how long to remember "name not found".
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
 /// Maximum entries in the TNS cache.
@@ -864,12 +866,16 @@ async fn fetch_records(node: &Node, zone: &ServiceId, label: &str) -> Vec<TnsRec
     // The neighbours the first lane's walks went through: only a slow
     // reply from them postpones the other lanes.
     let first_hops = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let step_deadline = Instant::now() + PER_STEP_TIMEOUT;
     let lane_search = |lane: u8, hops_out: Option<std::sync::Arc<std::sync::Mutex<Vec<PeerId>>>>| {
         use futures_util::stream;
         let pk = &pk;
         stream::once(async move {
             let (_, key) = publication::label_key(pk, label, lane).ok()?;
-            let search = node.dht_search_tns(key, Instant::now() + PER_STEP_TIMEOUT).await;
+            // Lanes asked later share the first one's step deadline, with a
+            // few seconds at least, so hedging doesn't stretch the step.
+            let deadline = step_deadline.max(Instant::now() + HEDGED_LANE_MIN);
+            let search = node.dht_search_tns(key, deadline).await;
             if let Some(out) = hops_out {
                 *out.lock().unwrap() = search.hops();
             }
@@ -879,12 +885,9 @@ async fn fetch_records(node: &Node, zone: &ServiceId, label: &str) -> Vec<TnsRec
             stream::unfold(search, move |search| async move {
                 let mut search = search?;
                 while let Some(rec) = search.next().await {
-                    if let Some((records, sequence)) =
-                        publication::open(node.certs(), pk, label, lane, rec.record())
-                    {
-                        let expires = rec.record().expires;
-                        if sequence >= floor && expires > Instant::now() {
-                            return Some(((records, sequence, expires), Some(search)));
+                    if let Some(o) = publication::open(node.certs(), pk, label, lane, rec.record()) {
+                        if o.sequence >= floor && o.expires > Instant::now() {
+                            return Some(((o.records, o.sequence, o.expires), Some(search)));
                         }
                     }
                 }
@@ -1385,9 +1388,9 @@ mod tests {
         for lane in 0..publication::LANES {
             let (_, key) = publication::label_key(&zone, label, lane).unwrap();
             for r in node.dht_held(&key).await {
-                if let Some((set, sequence)) = publication::open(node.certs(), &zone, label, lane, &r) {
-                    if best.as_ref().map_or(true, |(_, old)| sequence > *old) {
-                        best = Some((set, sequence));
+                if let Some(o) = publication::open(node.certs(), &zone, label, lane, &r) {
+                    if best.as_ref().map_or(true, |(_, old)| o.sequence > *old) {
+                        best = Some((o.records, o.sequence));
                     }
                 }
             }
