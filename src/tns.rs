@@ -861,12 +861,19 @@ async fn fetch_records(node: &Node, zone: &ServiceId, label: &str) -> Vec<TnsRec
     // asking all four at once means receiving four copies. The others join
     // after `LANE_HEDGE_DELAY` (pushed back while a large reply is still
     // arriving), or at once if the first lane's search ends empty.
-    let lane_search = |lane: u8| {
+    // The neighbours the first lane's walks went through: only a slow
+    // reply from them postpones the other lanes.
+    let first_hops = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let lane_search = |lane: u8, hops_out: Option<std::sync::Arc<std::sync::Mutex<Vec<PeerId>>>>| {
         use futures_util::stream;
         let pk = &pk;
         stream::once(async move {
             let (_, key) = publication::label_key(pk, label, lane).ok()?;
-            Some(node.dht_search_tns(key, Instant::now() + PER_STEP_TIMEOUT).await)
+            let search = node.dht_search_tns(key, Instant::now() + PER_STEP_TIMEOUT).await;
+            if let Some(out) = hops_out {
+                *out.lock().unwrap() = search.hops();
+            }
+            Some(search)
         })
         .flat_map(move |search| {
             stream::unfold(search, move |search| async move {
@@ -887,7 +894,7 @@ async fn fetch_records(node: &Node, zone: &ServiceId, label: &str) -> Vec<TnsRec
         .boxed()
     };
     let first = rand::random::<u8>() % publication::LANES;
-    let mut searches = futures_util::stream::select_all([lane_search(first)]);
+    let mut searches = futures_util::stream::select_all([lane_search(first, Some(first_hops.clone()))]);
     let mut hedge_at = Some(Instant::now() + LANE_HEDGE_DELAY);
     let mut best = None;
     // Set by the first answer: a short grace for a newer one from lanes
@@ -896,12 +903,13 @@ async fn fetch_records(node: &Node, zone: &ServiceId, label: &str) -> Vec<TnsRec
     let mut finish: Option<Instant> = None;
     loop {
         if hedge_at.is_some_and(|at| searches.is_empty() || Instant::now() >= at) {
-            if !searches.is_empty() && node.dht_receiving_slowly().await {
+            let hops = first_hops.lock().unwrap().clone();
+            if !searches.is_empty() && node.dht_receiving_slowly(&hops).await {
                 hedge_at = Some(Instant::now() + LANE_HEDGE_DELAY);
             } else {
                 hedge_at = None;
                 for lane in (0..publication::LANES).filter(|l| *l != first) {
-                    searches.push(lane_search(lane));
+                    searches.push(lane_search(lane, None));
                 }
             }
         }

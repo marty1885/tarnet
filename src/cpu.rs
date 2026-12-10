@@ -29,8 +29,15 @@ where
     if tokio::runtime::Handle::try_current().is_err() {
         return f();
     }
-    let _permit = permits().acquire().await.expect("cpu permits are never closed");
-    match tokio::task::spawn_blocking(f).await {
+    // The permit moves into the job: if the caller gives up waiting, the job
+    // still runs to the end and keeps its core until then.
+    let permit = permits().clone().acquire_owned().await.expect("cpu permits are never closed");
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    {
         Ok(v) => v,
         Err(e) => std::panic::resume_unwind(e.into_panic()),
     }

@@ -329,12 +329,37 @@ impl std::fmt::Display for Rejected {
 /// A ZoneKey descriptor's value: a rooted identity's certificate (the one
 /// its reference names, accepted into `certs` here), or the marker for a
 /// direct identity.
-fn check_zone_key(value: &[u8], signer_pubkey: &[u8], certs: &crate::identity::CertStore) -> std::result::Result<(), Rejected> {
+///
+/// Checked cheapest first: the certificate's id and SID, then the record's
+/// signature under the certificate's signing key, and only then the roots'
+/// signatures (SLH-DSA, the costly part). A forged descriptor is refused
+/// before the roots are checked, so it can't make this node pay for them.
+fn check_zone_key(
+    value: &[u8],
+    signer_pubkey: &[u8],
+    signable: &[u8],
+    signature: &[u8],
+    certs: &crate::identity::CertStore,
+) -> std::result::Result<(), Rejected> {
     use tarnet_api::bundle::Signer;
     match Signer::parse(signer_pubkey) {
         Some(Signer::Rooted(r)) => {
             if tarnet_api::cert::cert_id(value) != r.cert_id {
                 return Err("zone descriptor doesn't carry its signer's certificate".into());
+            }
+            if !matches!(certs.lookup(&r), crate::identity::Lookup::Found(_)) {
+                let c = tarnet_api::cert::Cert::parse(value)
+                    .map_err(|_| Rejected::Invalid("invalid zone descriptor certificate"))?;
+                if c.sid != r.sid
+                    || !crate::identity::policy::check(
+                        &c.sign_key_refs(),
+                        crate::identity::policy::SIGNING,
+                        signable,
+                        signature,
+                    )
+                {
+                    return Err("not signed by its signer".into());
+                }
             }
             certs.insert(value).map_err(|e| match e {
                 crate::identity::CertError::Stale => Rejected::Invalid("zone descriptor certificate superseded"),
@@ -397,9 +422,6 @@ pub fn verify_incoming_record(
         };
         return Ok(crate::tns::publication::verify_envelope(&record)?);
     }
-    if record_type == RecordType::ZoneKey {
-        check_zone_key(value, signer_pubkey, certs)?;
-    }
     if record_type == RecordType::Content {
         // These fields participate in storage identity and watch deduplication.
         // Unsigned content has exactly one canonical identity and version.
@@ -439,6 +461,9 @@ pub fn verify_incoming_record(
         return Err("hello not stored at its signer's identity key".into());
     }
     let signable = record_signable(key, record_type, sequence, value);
+    if record_type == RecordType::ZoneKey {
+        check_zone_key(value, signer_pubkey, &signable, signature, certs)?;
+    }
     match crate::identity::check_signed(
         certs,
         crate::identity::SignedBy::Signer(&signer.0),

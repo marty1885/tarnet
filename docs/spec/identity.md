@@ -744,8 +744,15 @@ No wire change.
   * handshake, rekey, record and certificate public-key operations run on
     the blocking pool, at most one per core at a time, not on the async
     workers;
-  * partly reassembled messages are capped at 64 MiB per process across all
-    links and streams; a fragment over the cap drops its message.
+  * partly reassembled messages are capped per process: 32 MiB across all
+    links and, separately, 64 MiB across all streams, so streams can't
+    starve link messages. A fragment over its cap drops its message; a
+    reliable stream that loses one this way closes;
+  * certificate fetches are deduplicated, capped per neighbour and per
+    circuit, and bounded by an overall deadline; a node never serves its
+    hidden identities' certificates (they are in the DHT);
+  * a ZoneKey record's signature is checked under its certificate's
+    signing key before the certificate's roots are.
 * **Slow links** (local policy). Very slow links (around 2 KB/s) are no
   longer a target, and their end-to-end test was removed. What remains:
   * certificates are served in 4 KiB chunks with 10 s per chunk;

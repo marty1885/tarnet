@@ -6,8 +6,8 @@ description = "Non-generic wrappers over the signature and KEM primitives tarnet
 
 [dependencies]
 ml-kem = { version = "0.3.3", features = ["zeroize", "hazmat"] }
-ml-dsa = "0.1.2"
-slh-dsa = "=0.2.0"
+ml-dsa = { version = "0.1.2", features = ["zeroize"] }
+slh-dsa = { version = "=0.2.0", features = ["zeroize"] }
 p521 = { version = "0.13.3", default-features = false, features = ["ecdsa", "ecdh", "arithmetic"] }
 ecdsa_core = { package = "ecdsa", version = "0.16", default-features = false }
 elliptic-curve = { version = "0.13", default-features = false, features = ["arithmetic"] }

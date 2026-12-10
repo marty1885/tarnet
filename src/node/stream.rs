@@ -163,6 +163,10 @@ struct FragmentAssembler {
     partials: HashMap<u16, PartialMessage>,
     bytes: usize,
     arrivals: u64,
+    /// A message was dropped because the process-wide reassembly budget was
+    /// spent. A reliable stream can't recover it (its fragments were
+    /// acknowledged) and must close rather than deliver around the hole.
+    lost: bool,
 }
 
 struct PartialMessage {
@@ -207,7 +211,7 @@ impl FragmentAssembler {
             .entry(msg_id)
             .or_insert_with(|| PartialMessage {
                 first_arrival: arrivals,
-                frags: crate::link_frame::Fragments::new(count),
+                frags: crate::link_frame::Fragments::new(count, crate::link_frame::Pool::Stream),
             });
         if partial.frags.count() != count {
             let p = self.partials.remove(&msg_id)?;
@@ -218,6 +222,7 @@ impl FragmentAssembler {
             Some(added) => self.bytes += added,
             None => {
                 // The process-wide reassembly budget is spent.
+                self.lost = true;
                 let p = self.partials.remove(&msg_id)?;
                 self.bytes -= p.frags.bytes();
                 return None;
@@ -448,6 +453,10 @@ impl Node {
                         }
                         _ => None,
                     };
+                    if reliable && fragments.lost {
+                        log::warn!("stream {:?} closed: reassembly memory exhausted, a message was lost", key);
+                        break 'delivery;
+                    }
                     if let Some(message) = message {
                         let tx = delivery_endpoints.data_txs.lock().await.get(&key).cloned();
                         let Some(tx) = tx else { break 'delivery };

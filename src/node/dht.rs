@@ -1429,14 +1429,12 @@ impl Node {
         }
     }
 
-    /// Whether any link is slowly receiving a large message.
-    pub(crate) async fn dht_receiving_slowly(&self) -> bool {
-        self.links
-            .lock()
-            .await
-            .all_links()
-            .iter()
-            .any(|l| l.receiving_slowly(SLOW_REPLY_MIN_AGE, SLOW_REPLY_WINDOW))
+    /// Whether the link to any of `hops` is slowly receiving a large
+    /// message.
+    pub(crate) async fn dht_receiving_slowly(&self, hops: &[PeerId]) -> bool {
+        let links = self.links.lock().await;
+        hops.iter()
+            .any(|hop| links.receiving_slowly(hop, SLOW_REPLY_MIN_AGE, SLOW_REPLY_WINDOW))
     }
 
     /// The records held here at `key` (placed here by walks, or our own),
@@ -1517,6 +1515,14 @@ pub struct DhtSearch {
 }
 
 impl DhtSearch {
+    /// The neighbours this search's walks went out through.
+    pub fn hops(&self) -> Vec<PeerId> {
+        let mut hops: Vec<PeerId> = self.rounds.iter().flat_map(|r| r.hops()).copied().collect();
+        hops.sort_unstable_by_key(|p| p.0);
+        hops.dedup();
+        hops
+    }
+
     /// Nothing is waiting to be yielded right now.
     pub fn is_idle(&self) -> bool {
         self.held.is_empty() && self.rx.is_empty()

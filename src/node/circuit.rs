@@ -701,7 +701,7 @@ impl Node {
                                     .await;
                             }
                             if relay_cell.command == RelayCellCommand::CertData {
-                                return self.handle_circuit_cert_data(circuit_id, &relay_cell.data);
+                                return self.handle_circuit_cert_data(None, circuit_id, &relay_cell.data);
                             }
                             log::debug!(
                                 "Backward relay cell: circuit_id={}, cmd={:?}",
@@ -813,7 +813,7 @@ impl Node {
                 self.handle_circuit_cert_request(super::certs::CircuitEnd::Endpoint { from, circuit_id }, &relay_cell.data)
                     .await
             }
-            RelayCellCommand::CertData => self.handle_circuit_cert_data(circuit_id, &relay_cell.data),
+            RelayCellCommand::CertData => self.handle_circuit_cert_data(Some(from), circuit_id, &relay_cell.data),
             _ => {
                 log::debug!(
                     "Unhandled relay cell command {:?} at endpoint",
@@ -1750,6 +1750,12 @@ impl Node {
         circuit_id: u32,
         service_id: tarnet_api::types::ServiceId,
     ) -> Result<()> {
+        // A registration that waited for a certificate may outlive its
+        // circuit: never register a circuit that is gone.
+        if !self.circuits.hop_backward_keys.lock().await.contains_key(&(circuit_id, from)) {
+            log::debug!("IntroRegister on circuit_id={} dropped: circuit closed", circuit_id);
+            return Ok(());
+        }
         log::info!(
             "IntroRegister: service {:?} registered on circuit_id={}",
             service_id,

@@ -507,9 +507,12 @@ pub const REKEY_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// New rekey requests a peer may have answered in a burst, and per second
 /// after it. Each costs us an encapsulation and a signature; an honest peer
-/// rekeys every [`REKEY_INTERVAL`] frames, far below this even on a fast
-/// link. A request over budget is ignored: the initiator retries it every
-/// [`REKEY_RETRY_INTERVAL`], and retries of an answered request are free.
+/// rekeys every [`REKEY_INTERVAL`] frames, which stays under this up to
+/// about 190 MB/s of full frames. A request over budget is ignored: the
+/// initiator retries it every [`REKEY_RETRY_INTERVAL`], and retries of an
+/// answered request are free. On a faster link keys simply rotate less
+/// often than every [`REKEY_INTERVAL`] frames; nothing depends on that
+/// count being exact.
 const REKEY_BURST: f64 = 4.0;
 const REKEY_PER_SEC: f64 = 2.0;
 

@@ -332,14 +332,16 @@ impl P521Sk {
         use p521::ecdsa::signature::RandomizedSigner as _;
         use rand_core::SeedableRng as _;
         use sha2::Digest as _;
+        let mut sk_bytes = self.sk.to_bytes();
         let seed = Zeroizing::new(
             sha2::Sha512::new()
                 .chain_update(b"tarnet p521 nonce v1")
-                .chain_update(self.sk.to_bytes())
+                .chain_update(&sk_bytes)
                 .chain_update(sha2::Sha512::digest(msg))
                 .chain_update(rnd)
                 .finalize(),
         );
+        zeroize::Zeroize::zeroize(sk_bytes.as_mut_slice());
         let mut rng = rand_chacha::ChaCha20Rng::from_seed(seed[..32].try_into().unwrap());
         let sig: p521::ecdsa::Signature = self.sk.sign_with_rng(&mut rng, msg);
         let sig = sig.normalize_s().unwrap_or(sig);

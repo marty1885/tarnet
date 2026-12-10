@@ -8,10 +8,11 @@
 //! publishes its certificate in its ZoneKey descriptor.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{oneshot, Semaphore};
+use tokio::sync::{oneshot, watch, Semaphore};
 
 use super::Node;
 use crate::identity::{CertStore, Lookup};
@@ -27,6 +28,18 @@ const MAX_FETCHES: usize = 16;
 const FAILED_TTL: Duration = Duration::from_secs(30);
 /// Wait for one chunk from a neighbour.
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Times a chunk is asked for before the fetch gives up on that source.
+const CHUNK_TRIES: u32 = 3;
+/// The whole fetch from one source (a neighbour or a circuit): a 35 KB
+/// certificate at 1 KB/s, with room to spare. Past it the source is dropped
+/// even if it is still trickling bytes, so it can't hold a fetch permit.
+const FETCH_DEADLINE: Duration = Duration::from_secs(60);
+/// Least a chunk must carry unless it is the last: a source can't stretch a
+/// fetch into thousands of round trips.
+const MIN_CHUNK: usize = 1024;
+/// Fetches one neighbour's references may run at once, so one neighbour
+/// can't hold every fetch permit.
+const MAX_FETCHES_PER_PEER: usize = 4;
 /// How much of a certificate one `CertChunk` or `CertData` relay message
 /// carries when we serve it (the wire allows up to
 /// [`crate::wire::CERT_CHUNK`]). Small enough to cross a 1 KB/s
@@ -37,7 +50,143 @@ const SERVE_CHUNK: usize = 4 * 1024;
 const DHT_TIMEOUT: Duration = Duration::from_secs(10);
 
 type ChunkKey = (PeerId, [u8; 32], u32);
-type CircuitChunkKey = (u32, [u8; 32], u32);
+/// The neighbour a circuit runs through (none for a circuit we built: its
+/// ids are ours alone), the circuit id, the certificate id and the offset.
+type CircuitChunkKey = (Option<PeerId>, u32, [u8; 32], u32);
+/// Fetches waiting for a chunk. Two fetches can wait for the same chunk; a
+/// reply goes to the first still waiting.
+type Waiters<K> = StdMutex<HashMap<K, Vec<oneshot::Sender<CertChunkMsg>>>>;
+/// Fetches in progress by certificate id; later fetches of the same
+/// certificate wait for the first one's outcome.
+type InFlight = StdMutex<HashMap<[u8; 32], watch::Receiver<Option<bool>>>>;
+
+fn wait_chunk<K: Hash + Eq>(waiters: &Waiters<K>, key: K) -> oneshot::Receiver<CertChunkMsg> {
+    let (tx, rx) = oneshot::channel();
+    waiters.lock().unwrap().entry(key).or_default().push(tx);
+    rx
+}
+
+/// Remove the waiters whose receiver is gone (call after dropping yours).
+fn forget_waiter<K: Hash + Eq>(waiters: &Waiters<K>, key: &K) {
+    let mut w = waiters.lock().unwrap();
+    if let Some(v) = w.get_mut(key) {
+        v.retain(|tx| !tx.is_closed());
+        if v.is_empty() {
+            w.remove(key);
+        }
+    }
+}
+
+/// Hand a chunk to the first fetch still waiting for it.
+fn deliver<K: Hash + Eq>(waiters: &Waiters<K>, key: &K, mut chunk: CertChunkMsg) {
+    let mut w = waiters.lock().unwrap();
+    let Some(v) = w.get_mut(key) else { return };
+    while !v.is_empty() {
+        match v.remove(0).send(chunk) {
+            Ok(()) => break,
+            Err(back) => chunk = back,
+        }
+    }
+    if v.is_empty() {
+        w.remove(key);
+    }
+}
+
+enum Turn<'a> {
+    Lead(Lead<'a>),
+    Follow(watch::Receiver<Option<bool>>),
+}
+
+/// The first fetch of a certificate. Dropping it (finished or cancelled)
+/// releases those waiting for it.
+struct Lead<'a> {
+    map: &'a InFlight,
+    id: [u8; 32],
+    tx: watch::Sender<Option<bool>>,
+}
+
+impl Lead<'_> {
+    fn finish(self, ok: bool) -> bool {
+        let _ = self.tx.send(Some(ok));
+        ok
+    }
+}
+
+impl Drop for Lead<'_> {
+    fn drop(&mut self) {
+        self.map.lock().unwrap().remove(&self.id);
+    }
+}
+
+fn take_turn(map: &InFlight, id: [u8; 32]) -> Turn<'_> {
+    let mut m = map.lock().unwrap();
+    if let Some(rx) = m.get(&id) {
+        return Turn::Follow(rx.clone());
+    }
+    let (tx, rx) = watch::channel(None);
+    m.insert(id, rx);
+    Turn::Lead(Lead { map, id, tx })
+}
+
+/// A counted share of something per key, released on drop.
+struct Slot<'a, K: Hash + Eq + Copy> {
+    map: &'a StdMutex<HashMap<K, usize>>,
+    key: K,
+}
+
+impl<'a, K: Hash + Eq + Copy> Slot<'a, K> {
+    fn take(map: &'a StdMutex<HashMap<K, usize>>, key: K, max: usize) -> Option<Self> {
+        let mut m = map.lock().unwrap();
+        let n = m.entry(key).or_insert(0);
+        if *n >= max {
+            return None;
+        }
+        *n += 1;
+        Some(Self { map, key })
+    }
+}
+
+impl<K: Hash + Eq + Copy> Drop for Slot<'_, K> {
+    fn drop(&mut self) {
+        let mut m = self.map.lock().unwrap();
+        if let Some(n) = m.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// Collects a certificate chunk by chunk and refuses a source that changes
+/// the total, sends past it, or sends too little at a time.
+#[derive(Default)]
+struct Collect {
+    bytes: Vec<u8>,
+    total: Option<usize>,
+}
+
+impl Collect {
+    fn offset(&self) -> u32 {
+        self.bytes.len() as u32
+    }
+
+    /// Add a chunk. `Err` ends the fetch from this source; `Ok(true)` means
+    /// complete.
+    fn add(&mut self, chunk: &CertChunkMsg) -> std::result::Result<bool, ()> {
+        let total = chunk.total as usize;
+        if total == 0 || total > tarnet_api::cert::MAX_CERT || self.total.is_some_and(|t| t != total) {
+            return Err(());
+        }
+        self.total = Some(total);
+        let remaining = total - self.bytes.len();
+        if chunk.data.len() > remaining || chunk.data.len() < remaining.min(MIN_CHUNK) {
+            return Err(());
+        }
+        self.bytes.extend_from_slice(&chunk.data);
+        Ok(self.bytes.len() == total)
+    }
+}
 
 /// Which end of a circuit we are, to send a certificate message the right
 /// way.
@@ -55,6 +204,13 @@ impl CircuitEnd {
             Self::Endpoint { circuit_id, .. } | Self::Initiator { circuit_id } => *circuit_id,
         }
     }
+
+    fn neighbour(&self) -> Option<PeerId> {
+        match self {
+            Self::Endpoint { from, .. } => Some(*from),
+            Self::Initiator { .. } => None,
+        }
+    }
 }
 
 pub(crate) struct CertFetchState {
@@ -63,8 +219,14 @@ pub(crate) struct CertFetchState {
     published: tokio::sync::Mutex<HashMap<tarnet_api::types::ServiceId, ([u8; 32], Instant)>>,
     permits: Arc<Semaphore>,
     failed: StdMutex<crate::bounded::BoundedMap<[u8; 32], ()>>,
-    waiters: StdMutex<HashMap<ChunkKey, oneshot::Sender<CertChunkMsg>>>,
-    circuit_waiters: StdMutex<HashMap<CircuitChunkKey, oneshot::Sender<CertChunkMsg>>>,
+    waiters: Waiters<ChunkKey>,
+    circuit_waiters: Waiters<CircuitChunkKey>,
+    in_flight: InFlight,
+    circuit_in_flight: InFlight,
+    /// Fetches running per neighbour that handed us the reference.
+    per_peer: StdMutex<HashMap<PeerId, usize>>,
+    /// Circuits with a fetch running (one each).
+    per_circuit: StdMutex<HashMap<(Option<PeerId>, u32), usize>>,
 }
 
 impl Default for CertFetchState {
@@ -75,6 +237,10 @@ impl Default for CertFetchState {
             failed: StdMutex::new(crate::bounded::BoundedMap::new(4096, FAILED_TTL)),
             waiters: StdMutex::new(HashMap::new()),
             circuit_waiters: StdMutex::new(HashMap::new()),
+            in_flight: StdMutex::new(HashMap::new()),
+            circuit_in_flight: StdMutex::new(HashMap::new()),
+            per_peer: StdMutex::new(HashMap::new()),
+            per_circuit: StdMutex::new(HashMap::new()),
         }
     }
 }
@@ -144,13 +310,31 @@ impl Node {
         if self.certs.is_superseded(&r) || self.cert_fetch.failed.lock().unwrap().contains_key(&r.cert_id) {
             return false;
         }
+        let lead = match take_turn(&self.cert_fetch.in_flight, r.cert_id) {
+            Turn::Follow(mut rx) => {
+                let _ = rx.wait_for(|v| v.is_some()).await;
+                return matches!(self.certs.lookup(&r), Lookup::Found(_));
+            }
+            Turn::Lead(lead) => lead,
+        };
+        // References a neighbour handed us are fetched on its share only.
+        let _slot = match from {
+            Some(peer) => match Slot::take(&self.cert_fetch.per_peer, peer, MAX_FETCHES_PER_PEER) {
+                Some(slot) => Some(slot),
+                None => {
+                    log::debug!("certificate fetch for {:?} refused: {:?} has too many in progress", r.sid, peer);
+                    return lead.finish(false);
+                }
+            },
+            None => None,
+        };
         let Ok(_permit) = self.cert_fetch.permits.clone().try_acquire_owned() else {
             log::debug!("certificate fetch for {:?} refused: too many in progress", r.sid);
-            return false;
+            return lead.finish(false);
         };
         if let Some(peer) = from {
             match self.fetch_cert_from(peer, &r).await {
-                Ok(true) => return true,
+                Ok(true) => return lead.finish(true),
                 Ok(false) => {}
                 Err(e) => log::debug!("certificate fetch from {:?} failed: {}", peer, e),
             }
@@ -165,49 +349,50 @@ impl Node {
                 let _ = crate::cpu::offload(move || crate::dht::VerifiedRecord::verify_incoming(rec, &certs)).await;
             }
             if matches!(self.certs.lookup(&r), Lookup::Found(_)) {
-                return true;
+                return lead.finish(true);
             }
         }
         let found = matches!(self.certs.lookup(&r), Lookup::Found(_));
         if !found {
             let _ = self.cert_fetch.failed.lock().unwrap().upsert(r.cert_id, ());
         }
-        found
+        lead.finish(found)
     }
 
     async fn fetch_cert_from(&self, peer: PeerId, r: &RootedRef) -> Result<bool> {
-        let mut bytes = Vec::new();
+        let deadline = tokio::time::Instant::now() + FETCH_DEADLINE;
+        let mut got = Collect::default();
+        let mut misses = 0;
         loop {
-            let offset = bytes.len() as u32;
+            let offset = got.offset();
             let key = (peer, r.cert_id, offset);
-            let (tx, rx) = oneshot::channel();
-            self.cert_fetch.waiters.lock().unwrap().insert(key, tx);
+            let rx = wait_chunk(&self.cert_fetch.waiters, key);
             let req = CertRequestMsg {
                 sid: r.sid.0,
                 cert_id: r.cert_id,
                 offset,
             };
             let sent = self.send_to_peer(&peer, &req.to_wire().encode()).await;
+            let wait = deadline.min(tokio::time::Instant::now() + CHUNK_TIMEOUT);
             let chunk = match sent {
-                Ok(()) => tokio::time::timeout(CHUNK_TIMEOUT, rx).await.ok().and_then(|c| c.ok()),
+                Ok(()) => tokio::time::timeout_at(wait, rx).await.ok().and_then(|c| c.ok()),
                 Err(_) => None,
             };
-            self.cert_fetch.waiters.lock().unwrap().remove(&key);
+            forget_waiter(&self.cert_fetch.waiters, &key);
             let Some(chunk) = chunk else {
-                return Ok(false);
+                misses += 1;
+                if misses >= CHUNK_TRIES || tokio::time::Instant::now() >= deadline {
+                    return Ok(false);
+                }
+                continue;
             };
-            let total = chunk.total as usize;
-            if total == 0 || total > tarnet_api::cert::MAX_CERT || bytes.len() + chunk.data.len() > total {
-                return Ok(false);
-            }
-            if chunk.data.is_empty() && bytes.len() < total {
-                return Ok(false);
-            }
-            bytes.extend_from_slice(&chunk.data);
-            if bytes.len() == total {
-                break;
+            match got.add(&chunk) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(()) => return Ok(false),
             }
         }
+        let bytes = got.bytes;
         if tarnet_api::cert::cert_id(&bytes) != r.cert_id {
             return Ok(false);
         }
@@ -228,31 +413,41 @@ impl Node {
             sid: tarnet_api::types::ServiceId(req.sid),
             cert_id: req.cert_id,
         };
-        let (total, data) = match self.certs.lookup(&r) {
-            Lookup::Found(c) => {
+        let chunk = self.serve_chunk(&req, &r).await;
+        self.send_to_peer_deferred(&from, &chunk.to_wire().encode()).await
+    }
+
+    /// The chunk of a certificate a request asks for, or an empty answer
+    /// (`total` 0) when we don't have it or won't serve it. A hidden
+    /// identity of ours is never served: anyone could otherwise ask a node
+    /// whether it hosts that identity. Its certificate is in the DHT.
+    async fn serve_chunk(&self, req: &CertRequestMsg, r: &RootedRef) -> CertChunkMsg {
+        let hidden = matches!(
+            self.identity_store.lock().await.get_by_service_id(&r.sid).map(|id| &id.privacy),
+            Some(tarnet_api::types::PrivacyLevel::Hidden { .. })
+        );
+        let (total, data) = match self.certs.lookup(r) {
+            Lookup::Found(c) if !hidden => {
                 let start = (req.offset as usize).min(c.bytes.len());
                 let end = (start + SERVE_CHUNK).min(c.bytes.len());
                 (c.bytes.len() as u32, c.bytes[start..end].to_vec())
             }
-            Lookup::Missing => (0, Vec::new()),
+            _ => (0, Vec::new()),
         };
-        let chunk = CertChunkMsg {
+        CertChunkMsg {
             sid: req.sid,
             cert_id: req.cert_id,
             total,
             offset: req.offset,
             data,
-        };
-        self.send_to_peer_deferred(&from, &chunk.to_wire().encode()).await
+        }
     }
 
     /// A chunk we asked for. Unsolicited chunks are dropped.
     pub(super) fn handle_cert_chunk(&self, from: PeerId, payload: &[u8]) -> Result<()> {
         let chunk = CertChunkMsg::from_bytes(payload)?;
         let key = (from, chunk.cert_id, chunk.offset);
-        if let Some(tx) = self.cert_fetch.waiters.lock().unwrap().remove(&key) {
-            let _ = tx.send(chunk);
-        }
+        deliver(&self.cert_fetch.waiters, &key, chunk);
         Ok(())
     }
 
@@ -266,53 +461,77 @@ impl Node {
         if self.certs.is_superseded(&r) {
             return false;
         }
-        {
-            let Ok(_permit) = self.cert_fetch.permits.clone().try_acquire_owned() else {
-                return false;
-            };
-            let mut bytes = Vec::new();
-            loop {
-                let offset = bytes.len() as u32;
-                let key = (end.circuit_id(), r.cert_id, offset);
-                let (tx, rx) = oneshot::channel();
-                self.cert_fetch.circuit_waiters.lock().unwrap().insert(key, tx);
-                let req = CertRequestMsg {
-                    sid: r.sid.0,
-                    cert_id: r.cert_id,
-                    offset,
-                };
-                let sent = self
-                    .send_cert_cell(end, crate::circuit::RelayCellCommand::CertRequest, &req.to_bytes())
-                    .await;
-                let chunk = match sent {
-                    Ok(()) => tokio::time::timeout(CHUNK_TIMEOUT, rx).await.ok().and_then(|c| c.ok()),
-                    Err(_) => None,
-                };
-                self.cert_fetch.circuit_waiters.lock().unwrap().remove(&key);
-                let Some(chunk) = chunk else { break };
-                let total = chunk.total as usize;
-                if total == 0
-                    || total > tarnet_api::cert::MAX_CERT
-                    || chunk.data.is_empty()
-                    || bytes.len() + chunk.data.len() > total
-                {
-                    break;
-                }
-                bytes.extend_from_slice(&chunk.data);
-                if bytes.len() == total {
-                    if tarnet_api::cert::cert_id(&bytes) == r.cert_id {
-                        let certs = self.certs.clone();
-                        match crate::cpu::offload(move || certs.insert(&bytes)).await {
-                            Ok(c) if c.sid == r.sid => return true,
-                            Ok(_) => {}
-                            Err(e) => log::debug!("certificate over circuit refused: {}", e),
-                        }
-                    }
-                    break;
-                }
+        // A retransmitted request, or a second circuit naming the same
+        // certificate, waits for the fetch already running.
+        let lead = match take_turn(&self.cert_fetch.circuit_in_flight, r.cert_id) {
+            Turn::Follow(mut rx) => {
+                let _ = rx.wait_for(|v| v.is_some()).await;
+                return matches!(self.certs.lookup(&r), Lookup::Found(_));
+            }
+            Turn::Lead(lead) => lead,
+        };
+        // One fetch per circuit: a circuit naming certificate after
+        // certificate can't take every permit.
+        let Some(_slot) = Slot::take(&self.cert_fetch.per_circuit, (end.neighbour(), end.circuit_id()), 1) else {
+            return lead.finish(false);
+        };
+        let permit = tokio::time::timeout(CHUNK_TIMEOUT, self.cert_fetch.permits.clone().acquire_owned()).await;
+        if let Ok(Ok(_permit)) = permit {
+            if self.fetch_cert_from_circuit(end, &r).await {
+                return lead.finish(true);
             }
         }
-        self.fetch_cert(r, None).await
+        let found = self.fetch_cert(r, None).await;
+        lead.finish(found)
+    }
+
+    async fn fetch_cert_from_circuit(&self, end: CircuitEnd, r: &RootedRef) -> bool {
+        let deadline = tokio::time::Instant::now() + FETCH_DEADLINE;
+        let mut got = Collect::default();
+        let mut misses = 0;
+        loop {
+            let offset = got.offset();
+            let key = (end.neighbour(), end.circuit_id(), r.cert_id, offset);
+            let rx = wait_chunk(&self.cert_fetch.circuit_waiters, key);
+            let req = CertRequestMsg {
+                sid: r.sid.0,
+                cert_id: r.cert_id,
+                offset,
+            };
+            let sent = self
+                .send_cert_cell(end, crate::circuit::RelayCellCommand::CertRequest, &req.to_bytes())
+                .await;
+            let wait = deadline.min(tokio::time::Instant::now() + CHUNK_TIMEOUT);
+            let chunk = match sent {
+                Ok(()) => tokio::time::timeout_at(wait, rx).await.ok().and_then(|c| c.ok()),
+                Err(_) => return false,
+            };
+            forget_waiter(&self.cert_fetch.circuit_waiters, &key);
+            let Some(chunk) = chunk else {
+                // A lost cell loses the slice; ask again.
+                misses += 1;
+                if misses >= CHUNK_TRIES || tokio::time::Instant::now() >= deadline {
+                    return false;
+                }
+                continue;
+            };
+            match got.add(&chunk) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(()) => return false,
+            }
+        }
+        if tarnet_api::cert::cert_id(&got.bytes) != r.cert_id {
+            return false;
+        }
+        let (certs, bytes, sid) = (self.certs.clone(), got.bytes, r.sid);
+        match crate::cpu::offload(move || certs.insert(&bytes)).await {
+            Ok(c) => c.sid == sid,
+            Err(e) => {
+                log::debug!("certificate over circuit refused: {}", e);
+                false
+            }
+        }
     }
 
     async fn send_cert_cell(&self, end: CircuitEnd, cmd: crate::circuit::RelayCellCommand, data: &[u8]) -> Result<()> {
@@ -330,32 +549,74 @@ impl Node {
             sid: tarnet_api::types::ServiceId(req.sid),
             cert_id: req.cert_id,
         };
-        let (total, data) = match self.certs.lookup(&r) {
-            Lookup::Found(c) => {
-                let start = (req.offset as usize).min(c.bytes.len());
-                let end = (start + SERVE_CHUNK).min(c.bytes.len());
-                (c.bytes.len() as u32, c.bytes[start..end].to_vec())
-            }
-            Lookup::Missing => (0, Vec::new()),
-        };
-        let chunk = CertChunkMsg {
-            sid: req.sid,
-            cert_id: req.cert_id,
-            total,
-            offset: req.offset,
-            data,
-        };
+        let chunk = self.serve_chunk(&req, &r).await;
         self.send_cert_cell(end, crate::circuit::RelayCellCommand::CertData, &chunk.to_bytes())
             .await
     }
 
     /// A certificate slice we asked a circuit for.
-    pub(super) fn handle_circuit_cert_data(&self, circuit_id: u32, payload: &[u8]) -> Result<()> {
+    /// `from` is the neighbour the circuit runs through when we are its
+    /// endpoint, none when we built it.
+    pub(super) fn handle_circuit_cert_data(&self, from: Option<PeerId>, circuit_id: u32, payload: &[u8]) -> Result<()> {
         let chunk = CertChunkMsg::from_bytes(payload)?;
-        let key = (circuit_id, chunk.cert_id, chunk.offset);
-        if let Some(tx) = self.cert_fetch.circuit_waiters.lock().unwrap().remove(&key) {
-            let _ = tx.send(chunk);
-        }
+        let key = (from, circuit_id, chunk.cert_id, chunk.offset);
+        deliver(&self.cert_fetch.circuit_waiters, &key, chunk);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunk(total: u32, offset: u32, len: usize) -> CertChunkMsg {
+        CertChunkMsg {
+            sid: [0; 32],
+            cert_id: [0; 32],
+            total,
+            offset,
+            data: vec![7; len],
+        }
+    }
+
+    #[test]
+    fn collect_refuses_trickles_and_changing_totals() {
+        let mut c = Collect::default();
+        assert_eq!(c.add(&chunk(5000, 0, 4096)), Ok(false));
+        // Less than MIN_CHUNK while more remains: a trickle.
+        assert_eq!(c.add(&chunk(5000, 4096, 10)), Err(()));
+        let mut c = Collect::default();
+        assert_eq!(c.add(&chunk(5000, 0, 4096)), Ok(false));
+        assert_eq!(c.add(&chunk(6000, 4096, 904)), Err(()));
+        let mut c = Collect::default();
+        assert_eq!(c.add(&chunk(5000, 0, 4096)), Ok(false));
+        // The short last chunk completes it.
+        assert_eq!(c.add(&chunk(5000, 4096, 904)), Ok(true));
+        assert_eq!(Collect::default().add(&chunk(10, 0, 11)), Err(()));
+    }
+
+    #[test]
+    fn two_fetches_waiting_for_one_chunk_dont_break_each_other() {
+        let waiters: Waiters<u32> = StdMutex::new(HashMap::new());
+        let mut a = wait_chunk(&waiters, 1);
+        let mut b = wait_chunk(&waiters, 1);
+        // A gives up; B's waiter must survive A's cleanup.
+        a.close();
+        drop(a);
+        forget_waiter(&waiters, &1);
+        deliver(&waiters, &1, chunk(1, 0, 1));
+        assert!(b.try_recv().is_ok());
+        assert!(waiters.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_second_fetch_waits_for_the_first() {
+        let map: InFlight = StdMutex::new(HashMap::new());
+        let Turn::Lead(lead) = take_turn(&map, [1; 32]) else { panic!("first must lead") };
+        let Turn::Follow(mut rx) = take_turn(&map, [1; 32]) else { panic!("second must follow") };
+        lead.finish(true);
+        assert_eq!(*rx.wait_for(|v| v.is_some()).await.unwrap(), Some(true));
+        assert!(map.lock().unwrap().is_empty());
+        assert!(matches!(take_turn(&map, [1; 32]), Turn::Lead(_)));
     }
 }

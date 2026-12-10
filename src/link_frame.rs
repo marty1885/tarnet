@@ -232,39 +232,73 @@ pub(crate) fn pack_frame_with<T: AsRef<[u8]>>(
     Some(frame)
 }
 
-/// Bytes held in partly reassembled messages across the whole process, by
-/// links and streams alike. Each link and stream bounds its own partials;
-/// this bounds their sum, so many peers each staying within their limits
-/// can't together exhaust memory. A fragment that would exceed it drops its
-/// message (the sender's repair or the application recovers, as for loss).
-pub(crate) const REASSEMBLY_BUDGET: usize = 64 * 1024 * 1024;
+/// Bytes held in partly reassembled messages across the whole process.
+/// Each link and stream bounds its own partials; these bound their sum, so
+/// many peers each staying within their limits can't together exhaust
+/// memory. A fragment that would exceed its pool drops its message (the
+/// sender's repair or the application recovers, as for loss).
+///
+/// Links and streams have separate pools: streams are opened by anyone who
+/// can reach a service and hold partials for as long as they stay open, and
+/// must not be able to starve link messages (a rekey, a DHT response) of
+/// reassembly memory.
+pub(crate) const LINK_REASSEMBLY_BUDGET: usize = 32 * 1024 * 1024;
+/// See [`LINK_REASSEMBLY_BUDGET`].
+pub(crate) const STREAM_REASSEMBLY_BUDGET: usize = 64 * 1024 * 1024;
 
-static REASSEMBLY_HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Which reassembly pool a [`Fragments`] draws from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pool {
+    Link,
+    Stream,
+}
 
-fn reserve_reassembly(n: usize) -> bool {
-    use std::sync::atomic::Ordering;
-    REASSEMBLY_HELD
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
-            held.checked_add(n).filter(|&total| total <= REASSEMBLY_BUDGET)
-        })
-        .is_ok()
+static LINK_HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static STREAM_HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl Pool {
+    fn held(self) -> &'static std::sync::atomic::AtomicUsize {
+        match self {
+            Self::Link => &LINK_HELD,
+            Self::Stream => &STREAM_HELD,
+        }
+    }
+
+    fn budget(self) -> usize {
+        match self {
+            Self::Link => LINK_REASSEMBLY_BUDGET,
+            Self::Stream => STREAM_REASSEMBLY_BUDGET,
+        }
+    }
+
+    fn reserve(self, n: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        let budget = self.budget();
+        self.held()
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                held.checked_add(n).filter(|&total| total <= budget)
+            })
+            .is_ok()
+    }
 }
 
 /// The fragments of one message received so far, shared by link and stream
 /// reassembly. Memory grows with what arrives, not with the count the
-/// sender claims, and counts against [`REASSEMBLY_BUDGET`] while held.
+/// sender claims, and counts against its [`Pool`] while held.
 pub(crate) struct Fragments {
     count: u16,
     parts: BTreeMap<u16, Vec<u8>>,
     bytes: usize,
+    pool: Pool,
 }
 
 impl Fragments {
-    pub(crate) fn new(count: u16) -> Self {
+    pub(crate) fn new(count: u16, pool: Pool) -> Self {
         Self {
             count,
             parts: BTreeMap::new(),
             bytes: 0,
+            pool,
         }
     }
 
@@ -282,14 +316,14 @@ impl Fragments {
     }
 
     /// Add fragment `index` (below `count`). Returns the bytes it added: 0
-    /// for a duplicate. `None`: the process-wide reassembly budget is
-    /// spent; the caller drops the message.
+    /// for a duplicate. `None`: the process-wide reassembly pool is spent;
+    /// the caller drops the message.
     pub(crate) fn insert(&mut self, index: u16, bytes: &[u8]) -> Option<usize> {
         debug_assert!(index < self.count);
         if self.parts.contains_key(&index) {
             return Some(0);
         }
-        if !reserve_reassembly(bytes.len()) {
+        if !self.pool.reserve(bytes.len()) {
             return None;
         }
         self.parts.insert(index, bytes.to_vec());
@@ -315,7 +349,7 @@ impl Fragments {
 
 impl Drop for Fragments {
     fn drop(&mut self) {
-        REASSEMBLY_HELD.fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
+        self.pool.held().fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -418,7 +452,7 @@ impl Reassembler {
             self.partials.insert(
                 msg_id,
                 Partial {
-                    frags: Fragments::new(count),
+                    frags: Fragments::new(count, Pool::Link),
                     gap_nacked_below: 0,
                     started: now,
                     last_rx: now,

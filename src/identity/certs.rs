@@ -20,6 +20,9 @@ const MAX_CACHED_BYTES: usize = 32 * 1024 * 1024;
 /// Sequence floors kept. A floor outlives its certificate: it is what stops
 /// an older certificate from being accepted again.
 const MAX_FLOORS: usize = 100_000;
+/// Ids of replaced certificates remembered, so a reference to one is known
+/// to be superseded without fetching it.
+const MAX_SUPERSEDED: usize = 100_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CertError {
@@ -62,10 +65,18 @@ struct Entry {
 struct Inner {
     /// The floor certificate of each SID, when cached.
     certs: HashMap<ServiceId, Entry>,
-    /// `(seq, cert_id)` of the highest certificate accepted per SID.
-    floors: HashMap<ServiceId, (u64, [u8; 32])>,
+    /// The highest certificate accepted per SID.
+    floors: HashMap<ServiceId, Floor>,
+    /// Ids of certificates a newer one replaced, and their SID.
+    superseded: HashMap<[u8; 32], ServiceId>,
     bytes: usize,
     tick: u64,
+}
+
+struct Floor {
+    seq: u64,
+    id: [u8; 32],
+    used: u64,
 }
 
 impl Inner {
@@ -90,26 +101,44 @@ impl Inner {
             }
         }
         if self.floors.len() > MAX_FLOORS {
-            // Drop floors of identities whose certificate isn't cached, an
-            // arbitrary half of them. Rare, and only reopens rollback for
-            // identities this node no longer follows.
-            let drop: Vec<ServiceId> = self
+            // Drop the least recently used half of the floors, never those
+            // of pinned identities. Dropping a floor reopens rollback for
+            // that identity, so the ones this node uses go last: an attacker
+            // must push more fresh identities than the node has seen since
+            // it last used one to make it forget that one's floor.
+            let mut order: Vec<(u64, ServiceId)> = self
                 .floors
-                .keys()
-                .filter(|sid| !self.certs.contains_key(sid))
-                .take(self.floors.len() / 2)
-                .copied()
+                .iter()
+                .filter(|(sid, _)| !self.certs.get(sid).is_some_and(|e| e.pinned))
+                .map(|(sid, f)| (f.used, *sid))
                 .collect();
-            for sid in drop {
+            let n = self.floors.len() - MAX_FLOORS / 2;
+            if n < order.len() {
+                order.select_nth_unstable_by_key(n, |(used, _)| *used);
+                order.truncate(n);
+            }
+            for (_, sid) in order {
                 self.floors.remove(&sid);
+                if let Some(e) = self.certs.remove(&sid) {
+                    self.bytes -= e.cert.bytes.len();
+                }
+            }
+            let floors = &self.floors;
+            self.superseded.retain(|_, sid| floors.contains_key(sid));
+        }
+        if self.superseded.len() > MAX_SUPERSEDED {
+            // Forgetting one only costs a fetch that comes back stale.
+            let drop: Vec<[u8; 32]> = self.superseded.keys().take(MAX_SUPERSEDED / 2).copied().collect();
+            for id in drop {
+                self.superseded.remove(&id);
             }
         }
     }
 
     fn check_floor(&self, sid: &ServiceId, seq: u64, id: &[u8; 32]) -> Result<(), CertError> {
         match self.floors.get(sid) {
-            Some((floor, _)) if *floor > seq => Err(CertError::Stale),
-            Some((floor, fid)) if *floor == seq && fid != id => Err(CertError::Conflict),
+            Some(f) if f.seq > seq => Err(CertError::Stale),
+            Some(f) if f.seq == seq && f.id != *id => Err(CertError::Conflict),
             _ => Ok(()),
         }
     }
@@ -157,7 +186,11 @@ impl CertStore {
                 if e.cert.id() == id {
                     e.used = tick;
                     e.pinned |= pin;
-                    return Ok(e.cert.clone());
+                    let c = e.cert.clone();
+                    if let Some(f) = g.floors.get_mut(&sid) {
+                        f.used = tick;
+                    }
+                    return Ok(c);
                 }
             }
         }
@@ -172,8 +205,12 @@ impl CertStore {
         let mut g = self.inner.lock().unwrap();
         // Checked again: another insert may have raised the floor meanwhile.
         g.check_floor(&c.sid, c.seq, &id)?;
-        g.floors.insert(c.sid, (c.seq, id));
         let used = g.touch();
+        if let Some(old) = g.floors.insert(c.sid, Floor { seq: c.seq, id, used }) {
+            if old.id != id {
+                g.superseded.insert(old.id, c.sid);
+            }
+        }
         let pinned = pin || g.certs.get(&c.sid).is_some_and(|e| e.pinned);
         if let Some(old) = g.certs.insert(c.sid, Entry { cert: c.clone(), used, pinned }) {
             g.bytes -= old.cert.bytes.len();
@@ -188,13 +225,17 @@ impl CertStore {
     pub fn lookup(&self, r: &RootedRef) -> Lookup {
         let mut g = self.inner.lock().unwrap();
         let tick = g.touch();
-        match g.certs.get_mut(&r.sid) {
+        let found = match g.certs.get_mut(&r.sid) {
             Some(e) if e.cert.id() == r.cert_id => {
                 e.used = tick;
                 Lookup::Found(e.cert.clone())
             }
             _ => Lookup::Missing,
+        };
+        if let Some(f) = g.floors.get_mut(&r.sid) {
+            f.used = tick;
         }
+        found
     }
 
     /// An identity's current certificate, if cached.
@@ -202,11 +243,11 @@ impl CertStore {
         self.inner.lock().unwrap().certs.get(sid).map(|e| e.cert.clone())
     }
 
-    /// Whether a reference names a certificate below its identity's floor
-    /// (fetching it again can't help).
+    /// Whether a reference names a certificate a newer one replaced
+    /// (fetching it again can't help). A reference to a certificate this
+    /// store hasn't seen is not superseded: it may be the newer one.
     pub fn is_superseded(&self, r: &RootedRef) -> bool {
-        let g = self.inner.lock().unwrap();
-        g.floors.get(&r.sid).is_some_and(|(_, id)| *id != r.cert_id) && g.certs.contains_key(&r.sid)
+        self.inner.lock().unwrap().superseded.get(&r.cert_id) == Some(&r.sid)
     }
 }
 
@@ -237,6 +278,20 @@ mod tests {
         assert!(matches!(store.lookup(&r), Lookup::Missing));
         assert!(store.is_superseded(&r));
         assert_eq!(store.insert(&c1).unwrap_err(), CertError::Stale);
+    }
+
+    #[test]
+    fn a_newer_certificate_is_not_superseded() {
+        let kp = light();
+        let store = CertStore::new();
+        store.insert(&kp.identity.signing.cert().unwrap().bytes).unwrap();
+        // The identity rotates; this store hasn't seen the new certificate.
+        let kp2 = kp.identity.recertify(&[algo::MLDSA87], 1).unwrap();
+        let r2 = RootedRef::parse(&kp2.signing.signing_pubkey_bytes()).unwrap();
+        assert!(matches!(store.lookup(&r2), Lookup::Missing));
+        assert!(!store.is_superseded(&r2), "a newer certificate must be fetched, not refused");
+        store.insert(&kp2.signing.cert().unwrap().bytes).unwrap();
+        assert!(matches!(store.lookup(&r2), Lookup::Found(_)));
     }
 
     #[test]
