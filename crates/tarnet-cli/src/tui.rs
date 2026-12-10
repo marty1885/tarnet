@@ -1,5 +1,6 @@
-//! Small terminal UI for inspecting the local daemon and its
-//! service configuration. The daemon remains the source of truth for TNS.
+//! Small terminal UI for inspecting and managing the local daemon: its
+//! identities, routing, service configuration, TNS records and DHT. The
+//! daemon remains the source of truth for everything shown.
 
 use std::fs;
 use std::io::{self, IsTerminal};
@@ -8,10 +9,13 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::DefaultTerminal;
 use tarnet_api::service::{ServiceApi, TnsRecord, TnsResolution};
-use tarnet_api::types::{ContentHandle, LinkStatus, NodeStatus, PeerId, PrivacyLevel, ServiceId};
+use tarnet_api::types::{
+    ContentHandle, IdentityScheme, KemAlgo, LinkStatus, NodeStatus, PeerId, PeerStatus,
+    PrivacyLevel, ServiceId, SigningAlgo,
+};
 use tarnet_client::IpcServiceApi;
 use tarnet_expose::expose::ServiceConfig;
 
@@ -21,12 +25,13 @@ use crate::{connect_daemon, Cli};
 
 // Tab indices, in display order.
 const NODE: usize = 0;
-const ROUTING: usize = 1;
-const SERVICES: usize = 2;
-const TNS: usize = 3;
-const LOOKUP: usize = 4;
-const DHT: usize = 5;
-const TAB_COUNT: usize = 6;
+const IDENTITIES: usize = 1;
+const ROUTING: usize = 2;
+const SERVICES: usize = 3;
+const TNS: usize = 4;
+const LOOKUP: usize = 5;
+const DHT: usize = 6;
+const TAB_COUNT: usize = 7;
 
 /// How often the node status (peers, routing table) is re-polled.
 const STATUS_REFRESH: Duration = Duration::from_secs(2);
@@ -34,7 +39,22 @@ const STATUS_REFRESH: Duration = Duration::from_secs(2);
 const DHT_GET_TIMEOUT_SECS: u32 = 15;
 const DHT_HISTORY: usize = 50;
 
-type Identity = (String, ServiceId);
+/// Bounds the identity form offers. The daemon takes any value; past these
+/// circuits only get slower, and an intro point needs one each.
+const MAX_HOPS: u8 = 6;
+const MAX_INTRO_POINTS: u8 = 10;
+
+/// A named identity as the daemon lists it.
+struct Identity {
+    name: String,
+    sid: ServiceId,
+    privacy: PrivacyLevel,
+    hops: u8,
+    scheme: IdentityScheme,
+    signing: SigningAlgo,
+    kem: KemAlgo,
+}
+
 type Label = (String, Vec<TnsRecord>, bool);
 
 struct ServiceFile {
@@ -49,10 +69,9 @@ struct App {
     tab: usize,
     selected: usize,
     detail_scroll: u16,
+    /// The identity whose zone TNS edits and lookups start from.
     identity: usize,
     identities: Vec<Identity>,
-    /// Per-identity (inbound privacy, outbound hops), parallel to `identities`.
-    identity_privacy: Vec<(PrivacyLevel, u8)>,
     labels: Vec<Label>,
     services: Vec<ServiceFile>,
     status: Option<NodeStatus>,
@@ -60,6 +79,7 @@ struct App {
     lookup_task: Option<LookupTask>,
     message: String,
     input: Option<Input>,
+    form: Option<IdentityForm>,
     last_refresh: Instant,
     dht_ops: Vec<DhtOp>,
     pending: Option<Pending>,
@@ -88,6 +108,7 @@ struct DhtOp {
 enum Pending {
     DhtPut(Vec<u8>),
     DhtGet([u8; 64]),
+    SaveIdentity(IdentityForm),
 }
 
 enum Input {
@@ -111,6 +132,11 @@ enum Input {
     Remove(String),
     DhtPut(String),
     DhtGet(String),
+    /// Type the identity's name to delete it.
+    DeleteIdentity {
+        name: String,
+        typed: String,
+    },
 }
 
 impl Input {
@@ -119,7 +145,7 @@ impl Input {
             Self::SetName(_) => "Give a Tarnet identity or service a name you can remember. A ServiceId is its long address; a zone is an identity's list of names.\nNames start from your selected identity's list, not a shared DNS root. Your alice can differ from someone else's alice.\nEnter one name, e.g. alice or ssh. Use @ for this identity itself.\nAn existing name's records will be replaced.",
             Self::SetType { .. } => "Choose what you want this name to do:\nzone: save someone's address book; reach their names as ssh.alice.\nidentity: give an identity's long address a short name.\nvhost: name a hosted service, such as a website.\nalias: give an existing name another name.\ntext: save a note, not a connection address.\nExample: enter zone to add someone as alice.",
             Self::SetValue { kind, .. } => match kind.to_ascii_lowercase().as_str() {
-                "identity" => "Use this for a direct nickname for one identity. It does not let you look up names inside that identity's zone; use zone for that.\nExample: label alice + this value makes alice resolve to that identity.\nFormat: paste its full 52-character ServiceId, without quotes. Find your own on the Node tab; ask the other person for theirs.\nExample: K8SGMKEVVV0R4C9SRFKN92RS4RTKWTTCTK146RYSQZEJ0K63AXSG",
+                "identity" => "Use this for a direct nickname for one identity. It does not let you look up names inside that identity's zone; use zone for that.\nExample: label alice + this value makes alice resolve to that identity.\nFormat: paste its full 52-character ServiceId, without quotes. Find your own on the Identities tab; ask the other person for theirs.\nExample: K8SGMKEVVV0R4C9SRFKN92RS4RTKWTTCTK146RYSQZEJ0K63AXSG",
                 "zone" => "Use this to reach names someone else manages.\nExample: label alice + Alice's ServiceId lets ssh.alice look up ssh in Alice's records. Alice must publish ssh for you to find it.\nThere is no global DNS root. a.b.c.d is read d -> c -> b -> a: adding d is not enough. d, c and b must each lead to a zone with the next record.\nalice alone looks for @ in Alice's zone; it does not create a service there.\nFormat: paste the other identity's full 52-character ServiceId, without quotes.\nExample: K8SGMKEVVV0R4C9SRFKN92RS4RTKWTTCTK146RYSQZEJ0K63AXSG",
                 "vhost" => "Use this to name a service hosted by an identity, such as blog.\nThe host must run a service configured for this exact record label. Adding the record does not start a server or expose a local port.\nAn alias can give it another name while keeping the original service destination.\nFormat: paste the hosting identity's full 52-character ServiceId, without quotes.\nExample: K8SGMKEVVV0R4C9SRFKN92RS4RTKWTTCTK146RYSQZEJ0K63AXSG",
                 "alias" => "Use this to give an existing name another name.\nExample: label blog + value @ sends blog to this zone's @ record. This is one-way: @ does not point back to blog.\nFormat: @, a name such as ssh.alice, or ssh.<ServiceId> to start in an explicit zone. Replace <ServiceId> with the full address; no quotes.\nTargets start in the alias's zone, not the caller's zone. You cannot jump back to a caller's private nicknames or a parent with '..'.\nNames to the left are kept: ssh.friend with friend -> alice becomes ssh.alice. The target must support that lookup.\nThe target must exist and be readable by the resolver. Publishing an alias does not publish its target; loops fail.",
@@ -127,6 +153,7 @@ impl Input {
                 _ => "Choose identity, zone, vhost, alias, or text. Press Esc to cancel and start again.",
             },
             Self::SetPublic { .. } => "Should other people be able to look up this record?\ny or yes: save here and share through Tarnet's distributed network (DHT).\nn or blank: save only here. Useful for your own nicknames for other people.\nSharing does not reserve a global name. Others still need a path to your zone or your ServiceId. They also need access to each target record.\nAnyone who knows your ServiceId and guesses this label can read a shared record.",
+            Self::DeleteIdentity { .. } => "Deleting an identity destroys its keys. Its ServiceId stops working for good: nobody can reach it, and it can never be recreated.\nIts TNS labels and published records are withdrawn, and services configured for it stop being reachable.\nType the identity's name exactly to confirm.",
             _ => "",
         }
     }
@@ -140,21 +167,238 @@ impl Input {
             | Self::DhtGet(v) => v,
             Self::SetType { value, .. } | Self::SetValue { value, .. } => value,
             Self::SetPublic { answer, .. } => answer,
+            Self::DeleteIdentity { typed, .. } => typed,
         }
     }
 
-    fn label(&self) -> &'static str {
+    fn label(&self) -> String {
         match self {
-            Self::Resolve(_) => "Resolve name",
-            Self::SetName(_) => "Record label (@, ssh, alice)",
-            Self::SetType { .. } => "Type (identity, zone, vhost, alias, text)",
-            Self::SetValue { .. } => "Value (ServiceId or text)",
-            Self::SetPublic { .. } => "Publish to DHT? (y/N)",
-            Self::Remove(_) => "Remove selected record? (y/N)",
-            Self::DhtPut(_) => "Put content (text, or @path to a file)",
-            Self::DhtGet(_) => "Get content handle (128 hex chars)",
+            Self::Resolve(_) => "Resolve name".into(),
+            Self::SetName(_) => "Record label (@, ssh, alice)".into(),
+            Self::SetType { .. } => "Type (identity, zone, vhost, alias, text)".into(),
+            Self::SetValue { .. } => "Value (ServiceId or text)".into(),
+            Self::SetPublic { .. } => "Publish to DHT? (y/N)".into(),
+            Self::Remove(_) => "Remove selected record? (y/N)".into(),
+            Self::DhtPut(_) => "Put content (text, or @path to a file)".into(),
+            Self::DhtGet(_) => "Get content handle (128 hex chars)".into(),
+            Self::DeleteIdentity { name, .. } => format!("Delete identity '{name}'? Type its name"),
         }
     }
+
+    fn title(&self) -> &'static str {
+        match self {
+            Self::Resolve(_) => "Lookup",
+            Self::SetName(_) | Self::SetType { .. } | Self::SetValue { .. } | Self::SetPublic { .. } => {
+                "Add TNS record"
+            }
+            Self::Remove(_) => "Remove record",
+            Self::DhtPut(_) | Self::DhtGet(_) => "DHT",
+            Self::DeleteIdentity { .. } => "Delete identity",
+        }
+    }
+
+    /// Destructive prompts are drawn in the warning colour.
+    fn destructive(&self) -> bool {
+        matches!(self, Self::Remove(_) | Self::DeleteIdentity { .. })
+    }
+}
+
+/// Ready-made privacy settings: (name, summary, hidden, intro points, hops).
+const PRESETS: [(&str, &str, bool, u8, u8); 4] = [
+    ("Public · direct", "fastest; this node's address is visible both ways", false, 0, 0),
+    ("Public · relayed", "findable, but outgoing connections go through a relay", false, 0, 1),
+    ("Hidden", "reached only by rendezvous; outgoing through 3 relays", true, 3, 3),
+    ("Hidden · max", "more intro points and relays; slowest", true, 5, 5),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Field {
+    Name,
+    Preset,
+    Inbound,
+    IntroPoints,
+    Hops,
+    Submit,
+}
+
+/// The create / change-privacy form for an identity.
+#[derive(Clone)]
+struct IdentityForm {
+    /// The identity being changed and its current (privacy, hops); none
+    /// when creating one.
+    editing: Option<(String, PrivacyLevel, u8)>,
+    name: String,
+    hidden: bool,
+    intro_points: u8,
+    hops: u8,
+    field: Field,
+    /// The anonymity reduction was shown; the next submit goes ahead.
+    confirmed: bool,
+    error: Option<String>,
+}
+
+impl IdentityForm {
+    fn create() -> Self {
+        let (_, _, hidden, intro_points, hops) = PRESETS[2];
+        Self {
+            editing: None,
+            name: String::new(),
+            hidden,
+            intro_points,
+            hops,
+            field: Field::Name,
+            confirmed: false,
+            error: None,
+        }
+    }
+
+    fn edit(identity: &Identity) -> Self {
+        let (hidden, intro_points) = match identity.privacy {
+            PrivacyLevel::Public => (false, 3),
+            PrivacyLevel::Hidden { intro_points } => (true, intro_points),
+        };
+        Self {
+            editing: Some((identity.name.clone(), identity.privacy, identity.hops)),
+            name: identity.name.clone(),
+            hidden,
+            intro_points,
+            hops: identity.hops,
+            field: Field::Preset,
+            confirmed: false,
+            error: None,
+        }
+    }
+
+    fn privacy(&self) -> PrivacyLevel {
+        if self.hidden {
+            PrivacyLevel::Hidden { intro_points: self.intro_points }
+        } else {
+            PrivacyLevel::Public
+        }
+    }
+
+    /// The fields shown, in order.
+    fn fields(&self) -> Vec<Field> {
+        let mut fields = Vec::with_capacity(6);
+        if self.editing.is_none() {
+            fields.push(Field::Name);
+        }
+        fields.extend([Field::Preset, Field::Inbound]);
+        if self.hidden {
+            fields.push(Field::IntroPoints);
+        }
+        fields.extend([Field::Hops, Field::Submit]);
+        fields
+    }
+
+    fn preset(&self) -> Option<usize> {
+        preset_of(self.privacy(), self.hops)
+    }
+
+    fn step_field(&mut self, forward: bool) {
+        let fields = self.fields();
+        let at = fields.iter().position(|f| *f == self.field).unwrap_or(0);
+        let next = if forward {
+            (at + 1).min(fields.len() - 1)
+        } else {
+            at.saturating_sub(1)
+        };
+        self.field = fields[next];
+    }
+
+    /// Change the focused field's value one step (←/→).
+    fn adjust(&mut self, up: bool) {
+        match self.field {
+            Field::Preset => {
+                let n = PRESETS.len();
+                let next = match (self.preset(), up) {
+                    (Some(i), true) => (i + 1) % n,
+                    (Some(i), false) => (i + n - 1) % n,
+                    (None, true) => 0,
+                    (None, false) => n - 1,
+                };
+                let (_, _, hidden, intro, hops) = PRESETS[next];
+                self.hidden = hidden;
+                if hidden {
+                    self.intro_points = intro;
+                }
+                self.hops = hops;
+            }
+            Field::Inbound => {
+                self.hidden = !self.hidden;
+                if self.hidden && self.intro_points == 0 {
+                    self.intro_points = 3;
+                }
+            }
+            Field::IntroPoints => {
+                self.intro_points = if up {
+                    (self.intro_points + 1).min(MAX_INTRO_POINTS)
+                } else {
+                    self.intro_points.saturating_sub(1).max(1)
+                }
+            }
+            Field::Hops => {
+                self.hops = if up {
+                    (self.hops + 1).min(MAX_HOPS)
+                } else {
+                    self.hops.saturating_sub(1)
+                }
+            }
+            Field::Name | Field::Submit => return,
+        }
+        self.confirmed = false;
+        self.error = None;
+    }
+
+    /// What this change gives up, compared with the identity's current
+    /// settings; empty when nothing (or when creating).
+    fn reductions(&self) -> Vec<String> {
+        let Some((_, old_privacy, old_hops)) = &self.editing else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        match (old_privacy, self.privacy()) {
+            (PrivacyLevel::Hidden { .. }, PrivacyLevel::Public) => {
+                out.push("hidden → public: this node's address becomes findable".to_string())
+            }
+            (PrivacyLevel::Hidden { intro_points: old }, PrivacyLevel::Hidden { intro_points: new })
+                if new < *old =>
+            {
+                out.push(format!("intro points {old} → {new}: easier to take offline"))
+            }
+            _ => {}
+        }
+        if self.hops < *old_hops {
+            out.push(format!("outbound hops {old_hops} → {}: fewer relays between you and destinations", self.hops));
+        }
+        out
+    }
+}
+
+/// The preset matching these settings, if any.
+fn preset_of(privacy: PrivacyLevel, hops: u8) -> Option<usize> {
+    PRESETS.iter().position(|&(_, _, hidden, intro, h)| {
+        h == hops
+            && match privacy {
+                PrivacyLevel::Public => !hidden,
+                PrivacyLevel::Hidden { intro_points } => hidden && intro == intro_points,
+            }
+    })
+}
+
+/// Identity labels the TUI accepts: what a TNS label and a services file
+/// can name without quoting.
+fn valid_identity_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("Give the identity a name");
+    }
+    if name.len() > 63 {
+        return Err("Names are at most 63 characters");
+    }
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("Use letters, digits, - and _ only");
+    }
+    Ok(())
 }
 
 pub(super) async fn run(cli: &Cli, services_dir: Option<&Path>) {
@@ -169,7 +413,6 @@ pub(super) async fn run(cli: &Cli, services_dir: Option<&Path>) {
         detail_scroll: 0,
         identity: 0,
         identities: Vec::new(),
-        identity_privacy: Vec::new(),
         labels: Vec::new(),
         services: Vec::new(),
         status: None,
@@ -177,6 +420,7 @@ pub(super) async fn run(cli: &Cli, services_dir: Option<&Path>) {
         lookup_task: None,
         message: String::new(),
         input: None,
+        form: None,
         last_refresh: Instant::now(),
         dht_ops: Vec::new(),
         pending: None,
@@ -204,24 +448,12 @@ impl App {
     fn identity_name(&self) -> &str {
         self.identities
             .get(self.identity)
-            .map(|(n, _)| n.as_str())
+            .map(|i| i.name.as_str())
             .unwrap_or("default")
     }
 
     async fn refresh(&mut self) {
-        let old_name = self.identity_name().to_string();
-        match self.client.list_identities().await {
-            Ok(ids) => {
-                self.identity_privacy = ids.iter().map(|e| (e.2, e.3)).collect();
-                self.identities = ids.into_iter().map(|(name, sid, ..)| (name, sid)).collect();
-                self.identity = self
-                    .identities
-                    .iter()
-                    .position(|(name, _)| *name == old_name)
-                    .unwrap_or(0);
-            }
-            Err(e) => self.message = format!("Identity lookup failed: {e}"),
-        }
+        self.refresh_identities().await;
         self.refresh_labels().await;
         self.refresh_status().await;
         self.services = read_services(&self.services_dir);
@@ -231,16 +463,50 @@ impl App {
         self.selected = self.selected.min(self.item_count().saturating_sub(1));
     }
 
-    /// Re-poll the daemon status. On the routing tab the selection follows
-    /// its destination, so a re-sorted table doesn't move the cursor.
+    /// Re-list identities, keeping the active zone by name.
+    async fn refresh_identities(&mut self) {
+        let old_name = self.identity_name().to_string();
+        match self.client.list_identities().await {
+            Ok(ids) => {
+                self.identities = ids
+                    .into_iter()
+                    .map(|(name, sid, privacy, hops, scheme, signing, kem)| Identity {
+                        name,
+                        sid,
+                        privacy,
+                        hops,
+                        scheme,
+                        signing,
+                        kem,
+                    })
+                    .collect();
+                self.identity = self
+                    .identities
+                    .iter()
+                    .position(|i| i.name == old_name)
+                    .or_else(|| self.identities.iter().position(|i| i.name == "default"))
+                    .unwrap_or(0);
+            }
+            Err(e) => self.message = format!("Identity lookup failed: {e}"),
+        }
+    }
+
+    /// Re-poll the daemon status. On the routing and node tabs the selection
+    /// follows its peer, so a re-sorted table doesn't move the cursor.
     async fn refresh_status(&mut self) {
-        let keep = (self.tab == ROUTING)
-            .then(|| self.sorted_routes().get(self.selected).map(|r| r.0))
-            .flatten();
+        let keep = match self.tab {
+            ROUTING => self.sorted_routes().get(self.selected).map(|r| r.0),
+            NODE => self.sorted_peers().get(self.selected).map(|p| p.peer_id),
+            _ => None,
+        };
         self.status = Some(self.client.node_status().await);
         self.last_refresh = Instant::now();
-        if let Some(dest) = keep {
-            if let Some(i) = self.sorted_routes().iter().position(|r| r.0 == dest) {
+        if let Some(peer) = keep {
+            let found = match self.tab {
+                ROUTING => self.sorted_routes().iter().position(|r| r.0 == peer),
+                _ => self.sorted_peers().iter().position(|p| p.peer_id == peer),
+            };
+            if let Some(i) = found {
                 self.selected = i;
             }
         }
@@ -259,6 +525,20 @@ impl App {
         routes
     }
 
+    /// Connected peers, fastest active link first.
+    fn sorted_peers(&self) -> Vec<&PeerStatus> {
+        let mut peers: Vec<_> = self
+            .status
+            .as_ref()
+            .map(|s| s.peers.iter().collect())
+            .unwrap_or_default();
+        peers.sort_by_key(|p| {
+            let rtt = best_link(p).map_or(u64::MAX, |l| if l.rtt_us == 0 { u64::MAX - 1 } else { l.rtt_us });
+            (rtt, p.peer_id)
+        });
+        peers
+    }
+
     /// The link a packet to `next_hop` leaves on: its active link, or any.
     fn link_to(&self, next_hop: &PeerId) -> Option<&LinkStatus> {
         let peer = self
@@ -267,15 +547,12 @@ impl App {
             .peers
             .iter()
             .find(|p| p.peer_id == *next_hop)?;
-        peer.links
-            .iter()
-            .find(|l| l.state == "active")
-            .or_else(|| peer.links.first())
+        best_link(peer)
     }
 
     fn set_tab(&mut self, tab: usize) {
         self.tab = tab % TAB_COUNT;
-        self.selected = 0;
+        self.selected = if self.tab == IDENTITIES { self.identity } else { 0 };
         self.detail_scroll = 0;
     }
 
@@ -295,12 +572,22 @@ impl App {
 
     fn item_count(&self) -> usize {
         match self.tab {
-            NODE => self.identities.len(),
+            NODE => self.status.as_ref().map_or(0, |s| s.peers.len()),
+            IDENTITIES => self.identities.len(),
             ROUTING => self.status.as_ref().map_or(0, |s| s.routes.len()),
             SERVICES => self.services.len(),
             TNS => self.labels.len(),
             DHT => self.dht_ops.len(),
             _ => 0,
+        }
+    }
+
+    /// Make identity `index` the zone TNS edits and lookups start from.
+    async fn use_identity(&mut self, index: usize) {
+        if index < self.identities.len() {
+            self.identity = index;
+            self.message = format!("Zone is now {}", self.identity_name());
+            self.refresh_labels().await;
         }
     }
 
@@ -325,6 +612,13 @@ impl App {
             if key.kind != KeyEventKind::Press && key.kind != KeyEventKind::Repeat {
                 continue;
             }
+            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                break;
+            }
+            if self.form.is_some() {
+                self.form_key(key);
+                continue;
+            }
             if self.input.is_some() {
                 match key.code {
                     KeyCode::Esc => self.input = None,
@@ -343,8 +637,7 @@ impl App {
             }
             match key.code {
                 KeyCode::Char('q') => break,
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
-                KeyCode::Char(c @ '1'..='6') => self.set_tab((c as u8 - b'1') as usize),
+                KeyCode::Char(c @ '1'..='7') => self.set_tab((c as u8 - b'1') as usize),
                 KeyCode::Tab | KeyCode::Right => self.set_tab(self.tab + 1),
                 KeyCode::BackTab | KeyCode::Left => self.set_tab(self.tab + TAB_COUNT - 1),
                 KeyCode::Char('j') | KeyCode::Down => {
@@ -355,18 +648,22 @@ impl App {
                     self.selected = self.selected.saturating_sub(1);
                     self.detail_scroll = 0;
                 }
+                KeyCode::Home => self.selected = 0,
+                KeyCode::End => self.selected = self.item_count().saturating_sub(1),
                 KeyCode::PageDown => self.detail_scroll = self.detail_scroll.saturating_add(5),
                 KeyCode::PageUp => self.detail_scroll = self.detail_scroll.saturating_sub(5),
                 KeyCode::Char('r') => {
                     self.message = "Refreshed".into();
                     self.refresh().await;
                 }
-                KeyCode::Char('i') => {
+                KeyCode::Char('z') => {
                     if !self.identities.is_empty() {
-                        self.identity = (self.identity + 1) % self.identities.len();
-                        self.selected = 0;
+                        let next = (self.identity + 1) % self.identities.len();
+                        self.use_identity(next).await;
+                        if self.tab != IDENTITIES {
+                            self.selected = 0;
+                        }
                         self.detail_scroll = 0;
-                        self.refresh_labels().await;
                     }
                 }
                 KeyCode::Char('/') => {
@@ -374,6 +671,38 @@ impl App {
                     self.detail_scroll = 0;
                     self.input = Some(Input::Resolve(String::new()));
                 }
+                // Identities
+                KeyCode::Char('n') if self.tab == IDENTITIES => {
+                    self.form = Some(IdentityForm::create());
+                }
+                KeyCode::Char('e') if self.tab == IDENTITIES => {
+                    if let Some(identity) = self.identities.get(self.selected) {
+                        if identity.scheme == IdentityScheme::Throwaway {
+                            self.message = "Throwaway identities are configured when created".into();
+                        } else {
+                            self.form = Some(IdentityForm::edit(identity));
+                        }
+                    }
+                }
+                KeyCode::Char('x') | KeyCode::Delete if self.tab == IDENTITIES => {
+                    match self.identities.get(self.selected) {
+                        Some(i) if i.name == "default" => {
+                            self.message = "The default identity can't be deleted (failed)".into()
+                        }
+                        Some(i) => {
+                            self.detail_scroll = 0;
+                            self.input = Some(Input::DeleteIdentity {
+                                name: i.name.clone(),
+                                typed: String::new(),
+                            })
+                        }
+                        None => {}
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char(' ') if self.tab == IDENTITIES => {
+                    self.use_identity(self.selected).await
+                }
+                // TNS
                 KeyCode::Char('a') if self.tab == TNS => {
                     self.detail_scroll = 0;
                     self.input = Some(Input::SetName(String::new()))
@@ -381,6 +710,7 @@ impl App {
                 KeyCode::Char('d') if self.tab == TNS && self.selected < self.labels.len() => {
                     self.input = Some(Input::Remove(String::new()))
                 }
+                // Services
                 KeyCode::Char('e')
                     if self.tab == SERVICES && self.selected < self.services.len() =>
                 {
@@ -392,6 +722,7 @@ impl App {
                     }
                     Err(e) => self.message = format!("Reload failed: {e}"),
                 },
+                // DHT
                 KeyCode::Char('p') if self.tab == DHT => {
                     self.input = Some(Input::DhtPut(String::new()))
                 }
@@ -414,6 +745,57 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// A key while the identity form is open.
+    fn form_key(&mut self, key: KeyEvent) {
+        let form = self.form.as_mut().unwrap();
+        match key.code {
+            KeyCode::Esc => self.form = None,
+            KeyCode::Tab | KeyCode::Down => form.step_field(true),
+            KeyCode::BackTab | KeyCode::Up => form.step_field(false),
+            KeyCode::Left => form.adjust(false),
+            KeyCode::Right => form.adjust(true),
+            KeyCode::Char(' ') if form.field != Field::Name => form.adjust(true),
+            KeyCode::Char('-') if form.field != Field::Name => form.adjust(false),
+            KeyCode::Char('+') if form.field != Field::Name => form.adjust(true),
+            KeyCode::Backspace if form.field == Field::Name => {
+                form.name.pop();
+                form.error = None;
+            }
+            KeyCode::Char(c)
+                if form.field == Field::Name && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                form.name.push(c);
+                form.error = None;
+            }
+            KeyCode::Enter => {
+                if form.editing.is_none() {
+                    if let Err(e) = valid_identity_name(&form.name) {
+                        form.error = Some(e.into());
+                        form.field = Field::Name;
+                        return;
+                    }
+                    if self.identities.iter().any(|i| i.name == form.name) {
+                        form.error = Some(format!("An identity named '{}' already exists", form.name));
+                        form.field = Field::Name;
+                        return;
+                    }
+                }
+                if !form.reductions().is_empty() && !form.confirmed {
+                    form.confirmed = true;
+                    form.field = Field::Submit;
+                    return;
+                }
+                let form = self.form.take().unwrap();
+                self.message = match &form.editing {
+                    None => format!("Creating identity '{}' (generating post-quantum keys)…", form.name),
+                    Some((name, ..)) => format!("Updating '{name}'…"),
+                };
+                self.pending = Some(Pending::SaveIdentity(form));
+            }
+            _ => {}
+        }
     }
 
     async fn submit(&mut self) {
@@ -509,6 +891,21 @@ impl App {
                     }
                 }
             }
+            Input::DeleteIdentity { name, typed } => {
+                if typed != name {
+                    self.message = format!("Not deleted: the name didn't match '{name}'");
+                    return;
+                }
+                match self.client.delete_identity(&name).await {
+                    Ok(()) => {
+                        self.message = format!("Deleted identity '{name}'");
+                        self.refresh_identities().await;
+                        self.refresh_labels().await;
+                        self.selected = self.selected.min(self.identities.len().saturating_sub(1));
+                    }
+                    Err(e) => self.message = format!("Delete failed: {e}"),
+                }
+            }
             _ => {}
         }
     }
@@ -520,6 +917,7 @@ impl App {
 
     async fn run_pending(&mut self, pending: Pending) {
         let op = match pending {
+            Pending::SaveIdentity(form) => return self.save_identity(form).await,
             Pending::DhtPut(data) => match self.client.dht_put(&data).await {
                 Ok(handle) => DhtOp {
                     kind: "PUT",
@@ -570,6 +968,44 @@ impl App {
         self.tab = DHT;
     }
 
+    /// Create or update the identity the form describes. On failure the
+    /// form comes back with the daemon's error.
+    async fn save_identity(&mut self, mut form: IdentityForm) {
+        let privacy = form.privacy();
+        let result = match &form.editing {
+            None => self
+                .client
+                .create_identity(&form.name, privacy, form.hops, IdentityScheme::DEFAULT)
+                .await
+                .map(|_| format!("Created identity '{}'", form.name)),
+            Some((name, ..)) => self
+                .client
+                .update_identity(name, privacy, form.hops)
+                .await
+                .map(|_| format!("Updated '{name}': {}", describe_privacy(privacy, form.hops))),
+        };
+        match result {
+            Ok(message) => {
+                self.message = message;
+                self.refresh_identities().await;
+                if let Some(i) = self.identities.iter().position(|i| i.name == form.name) {
+                    self.selected = i;
+                    if form.editing.is_none() {
+                        self.use_identity(i).await;
+                        self.message = format!("Created identity '{}'; it is now the active zone", form.name);
+                    }
+                }
+                self.tab = IDENTITIES;
+            }
+            Err(e) => {
+                self.message = format!("Saving the identity failed: {e}");
+                form.error = Some(e.to_string());
+                form.confirmed = false;
+                self.form = Some(form);
+            }
+        }
+    }
+
     fn start_lookup<F>(&mut self, title: String, work: F)
     where
         F: std::future::Future<Output = String> + Send + 'static,
@@ -603,7 +1039,7 @@ impl App {
     }
 
     fn resolve(&mut self, name: &str) {
-        let zone = self.identities.get(self.identity).map(|(_, sid)| *sid);
+        let zone = self.identities.get(self.identity).map(|i| i.sid);
         let client = Arc::clone(&self.client);
         let name = name.to_string();
         self.start_lookup(name.clone(), async move {
@@ -641,7 +1077,7 @@ impl App {
         }
         let name = cfg.subdomain.clone().unwrap_or_else(|| "@".into());
         let zone_name = cfg.identity.as_deref().unwrap_or("default");
-        let Some((_, zone)) = self.identities.iter().find(|(n, _)| n == zone_name) else {
+        let Some(zone) = self.identities.iter().find(|i| i.name == zone_name).map(|i| i.sid) else {
             self.message = format!("Identity '{zone_name}' is absent on this daemon");
             return;
         };
@@ -653,7 +1089,7 @@ impl App {
                     return;
                 }
             },
-            None => *zone,
+            None => zone,
         };
         let expected_kind = if cfg.subdomain.is_none() || cfg.record.as_deref() == Some("identity")
         {
@@ -662,7 +1098,6 @@ impl App {
             "VHOST"
         };
         let use_default = zone_name == "default";
-        let zone = *zone;
         let title = format!("{}.{} (service {})", name, zone_name, file.name);
         let client = Arc::clone(&self.client);
         self.start_lookup(title, async move {
@@ -699,6 +1134,29 @@ impl App {
         terminal.draw(|frame| layout::render(frame, self))?;
         Ok(())
     }
+}
+
+/// A peer's active link, or any.
+fn best_link(peer: &PeerStatus) -> Option<&LinkStatus> {
+    peer.links
+        .iter()
+        .filter(|l| l.state == "active")
+        .min_by_key(|l| l.rtt_us)
+        .or_else(|| peer.links.first())
+}
+
+/// One line on what these settings mean, e.g. "hidden (3 intro points), 3 hops".
+fn describe_privacy(privacy: PrivacyLevel, hops: u8) -> String {
+    let inbound = match privacy {
+        PrivacyLevel::Public => "public".to_string(),
+        PrivacyLevel::Hidden { intro_points } => format!("hidden ({intro_points} intro points)"),
+    };
+    let outbound = match hops {
+        0 => "direct".to_string(),
+        1 => "1 hop".to_string(),
+        n => format!("{n} hops"),
+    };
+    format!("{inbound}, {outbound}")
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -979,6 +1437,7 @@ fn input_text(input: &Input) -> &str {
         | Input::DhtGet(s) => s,
         Input::SetType { value, .. } | Input::SetValue { value, .. } => value,
         Input::SetPublic { answer, .. } => answer,
+        Input::DeleteIdentity { typed, .. } => typed,
     }
 }
 
@@ -1071,6 +1530,55 @@ mod tests {
         let result = resolve_lookup(&lookup, zone, "bad..name", 0, &mut steps).await;
         assert!(matches!(result, TnsResolution::Error(_)));
         assert!(steps.is_empty());
+    }
+
+    #[test]
+    fn identity_form_presets_round_trip_and_flag_reductions() {
+        let mut form = IdentityForm::create();
+        assert_eq!(form.preset(), Some(2), "new identities start hidden");
+        assert_eq!(form.fields().first(), Some(&Field::Name));
+        form.field = Field::Preset;
+        form.adjust(true);
+        assert_eq!(form.preset(), Some(3));
+        form.adjust(true);
+        assert_eq!(form.preset(), Some(0));
+        assert!(!form.hidden && form.hops == 0);
+        assert!(!form.fields().contains(&Field::IntroPoints), "no intro points when public");
+        form.field = Field::Hops;
+        form.adjust(true);
+        assert_eq!(form.preset(), Some(1));
+        form.adjust(true);
+        assert_eq!(form.preset(), None, "custom settings match no preset");
+
+        let identity = Identity {
+            name: "svc".into(),
+            sid: ServiceId([1; 32]),
+            privacy: PrivacyLevel::Hidden { intro_points: 3 },
+            hops: 3,
+            scheme: IdentityScheme::Rooted,
+            signing: SigningAlgo::Rooted,
+            kem: KemAlgo::MlKem1024P521,
+        };
+        let mut edit = IdentityForm::edit(&identity);
+        assert!(!edit.fields().contains(&Field::Name), "a name can't be changed");
+        assert!(edit.reductions().is_empty());
+        edit.field = Field::Inbound;
+        edit.adjust(true);
+        edit.field = Field::Hops;
+        edit.adjust(false);
+        assert_eq!(edit.reductions().len(), 2);
+        for _ in 0..20 {
+            edit.adjust(true);
+        }
+        assert_eq!(edit.hops, MAX_HOPS);
+    }
+
+    #[test]
+    fn identity_names_are_checked_before_the_daemon() {
+        assert!(valid_identity_name("entry-1").is_ok());
+        assert!(valid_identity_name("").is_err());
+        assert!(valid_identity_name("has space").is_err());
+        assert!(valid_identity_name(&"a".repeat(64)).is_err());
     }
 
     #[test]

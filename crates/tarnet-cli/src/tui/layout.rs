@@ -1,159 +1,242 @@
+//! Drawing. Only the 16 basic terminal colours and no filled backgrounds
+//! outside popups, so a redraw over a slow SSH link stays a few bytes per
+//! changed cell.
+
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
-};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
-use tarnet_api::types::{LinkStatus, PrivacyLevel};
+use tarnet_api::types::{IdentityScheme, LinkStatus, PrivacyLevel};
 
-use super::{short_record, App, DHT, LOOKUP, NODE, ROUTING, SERVICES, TNS};
+use super::{
+    best_link, describe_privacy, preset_of, short_record, App, Field, IdentityForm, Input, DHT,
+    IDENTITIES, LOOKUP, MAX_HOPS, MAX_INTRO_POINTS, NODE, PRESETS, ROUTING, SERVICES, TNS,
+};
 
-// Basic terminal colors keep escape sequences short on slow SSH links.
+const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::Gray;
-const CYAN: Color = Color::Cyan;
-const GREEN: Color = Color::Green;
-const YELLOW: Color = Color::Yellow;
-const RED: Color = Color::Red;
+const FAINT: Color = Color::DarkGray;
+const OK: Color = Color::Green;
+const WARN: Color = Color::Yellow;
+const BAD: Color = Color::Red;
+
+/// Width of the key column in key/value rows.
+const KEY_W: usize = 14;
+
+const TABS: [(&str, &str); 7] = [
+    ("Node", "Node"),
+    ("Identities", "Ids"),
+    ("Routing", "Route"),
+    ("Services", "Svcs"),
+    ("TNS", "TNS"),
+    ("Lookup", "Find"),
+    ("DHT", "DHT"),
+];
+
+fn muted() -> Style {
+    Style::default().fg(MUTED)
+}
+
+fn faint() -> Style {
+    Style::default().fg(FAINT)
+}
+
+fn bold() -> Style {
+    Style::default().add_modifier(Modifier::BOLD)
+}
+
+fn fg(color: Color) -> Style {
+    Style::default().fg(color)
+}
 
 pub(super) fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
     if area.width < 30 || area.height < 8 {
         frame.render_widget(
             Paragraph::new(format!(
-                "Terminal too small ({}x{}). Need 30x8; resize or press <q> to quit.",
+                "Terminal too small ({}x{}). Need 30x8; resize or press q to quit.",
                 area.width, area.height
             ))
-            .style(Style::default().fg(YELLOW))
+            .style(fg(WARN))
             .wrap(Wrap { trim: true }),
             area,
         );
         return;
     }
-    // Two footer rows on short terminals (hints + status), three when there
-    // is room to separate contextual keys from global ones.
-    let footer_height = if area.height >= 20 { 3 } else { 2 };
     let sections = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(3),
-            Constraint::Length(footer_height),
-        ])
+        .constraints([Constraint::Length(2), Constraint::Min(3), Constraint::Length(2)])
         .split(area);
     render_header(frame, app, sections[0]);
     render_body(frame, app, sections[1]);
     render_footer(frame, app, sections[2]);
-    if let Some(input) = &app.input {
+    if let Some(form) = &app.form {
+        render_identity_form(frame, form);
+    } else if let Some(input) = &app.input {
         render_input_popup(frame, input, app.detail_scroll);
     }
 }
 
+// ── Header and footer ──
+
 fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     let top = Rect { height: 1, ..area };
-    let title = Line::from(vec![
-        Span::styled(
-            " tarnet ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(CYAN)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("  zone ", Style::default().fg(MUTED)),
-        Span::styled(
-            app.identity_name().to_string(),
-            Style::default().add_modifier(Modifier::BOLD),
-        ),
-    ]);
-    frame.render_widget(Paragraph::new(title), top);
-    if let (Some(s), true) = (&app.status, area.width >= 56) {
-        let (color, text) = if s.peers.is_empty() {
-            (YELLOW, "no peers".to_string())
-        } else {
-            (
-                GREEN,
-                format!("{} peers · {} routes", s.peers.len(), s.routes.len()),
-            )
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("● ", Style::default().fg(color)),
-                Span::styled(format!("{text} "), Style::default().fg(MUTED)),
-            ]))
-            .alignment(Alignment::Right),
-            top,
-        );
+    let mut left = vec![
+        Span::styled(" ◆ tarnet", fg(ACCENT).add_modifier(Modifier::BOLD)),
+        Span::styled("   zone ", muted()),
+        Span::styled(app.identity_name().to_string(), bold()),
+    ];
+    if let Some(identity) = app.identities.get(app.identity) {
+        let (text, color) = privacy_badge(identity.privacy);
+        left.push(Span::styled(format!(" {text}"), fg(color)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(left)), top);
+    if let Some(s) = &app.status {
+        let (dot, color) = if s.peers.is_empty() { ("○", WARN) } else { ("●", OK) };
+        let mut text = format!("{} peers · {} routes", s.peers.len(), s.routes.len());
+        if area.width >= 80 {
+            text.push_str(&format!(" · up {}", format_uptime(s.uptime_secs)));
+        }
+        if area.width >= 60 {
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(format!("{dot} "), fg(color)),
+                    Span::styled(format!("{text} "), muted()),
+                ]))
+                .alignment(Alignment::Right),
+                top,
+            );
+        }
     }
 
-    let full = [
-        "Node",
-        "Routing",
-        "Services",
-        "TNS records",
-        "Lookup",
-        "DHT",
-    ];
-    let short = ["Node", "Route", "Svcs", "TNS", "Find", "DHT"];
-    let width_of =
-        |names: &[&str; 6]| -> usize { names.iter().map(|n| n.len() + 5).sum::<usize>() + 1 };
-    let names = if width_of(&full) <= area.width as usize {
-        Some(&full)
-    } else if width_of(&short) <= area.width as usize {
-        Some(&short)
+    // Tabs: full names, then short ones, then numbers with only the
+    // active tab named.
+    let width_of = |short: bool| -> usize {
+        TABS.iter().map(|(f, s)| if short { s.len() } else { f.len() } + 4).sum::<usize>() + 1
+    };
+    let names = if width_of(false) <= area.width as usize {
+        Some(false)
+    } else if width_of(true) <= area.width as usize {
+        Some(true)
     } else {
         None
     };
     let mut spans = vec![Span::raw(" ")];
-    for idx in 0..full.len() {
+    for (idx, (full, short)) in TABS.iter().enumerate() {
         let active = idx == app.tab;
-        let style = if active {
-            Style::default()
-                .fg(Color::Black)
-                .bg(CYAN)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(MUTED)
+        let number = Span::styled(format!("{}", idx + 1), if active { fg(ACCENT) } else { faint() });
+        let name = match names {
+            Some(false) => full,
+            Some(true) => short,
+            None if active => full,
+            None => "",
         };
-        let label = match names {
-            Some(n) => format!(" {} {} ", idx + 1, n[idx]),
-            // Very narrow: only the active tab keeps its name.
-            None if active => format!(" {} {} ", idx + 1, full[idx]),
-            None => format!(" {} ", idx + 1),
-        };
-        spans.push(Span::styled(label, style));
-        spans.push(Span::raw(" "));
+        spans.push(number);
+        if !name.is_empty() {
+            spans.push(Span::styled(
+                format!(" {name}"),
+                if active {
+                    fg(ACCENT).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                } else {
+                    muted()
+                },
+            ));
+        }
+        spans.push(Span::raw("  "));
     }
     frame.render_widget(
         Paragraph::new(Line::from(spans)),
-        Rect {
-            y: area.y + 1,
-            height: 1,
-            ..area
-        },
+        Rect { y: area.y + 1, height: 1, ..area },
     );
 }
 
+fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
+    let (icon, style, text) = if app.message.is_empty() {
+        ("·", faint(), "Ready".to_string())
+    } else if is_bad(&app.message) {
+        ("✗", fg(BAD), app.message.clone())
+    } else if app.message.ends_with('…') {
+        ("…", fg(WARN), app.message.clone())
+    } else {
+        ("✓", fg(OK), app.message.clone())
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(format!(" {icon} "), style.add_modifier(Modifier::BOLD)),
+            Span::styled(text, style),
+        ])),
+        Rect { height: 1, ..area },
+    );
+
+    let contextual: &[(&str, &str)] = match app.tab {
+        NODE => &[("↑↓", "peer")],
+        IDENTITIES => &[("n", "new"), ("e", "privacy"), ("x", "delete"), ("enter", "use as zone")],
+        ROUTING => &[("↑↓", "route")],
+        SERVICES => &[("enter", "check"), ("e", "edit"), ("R", "reload")],
+        TNS => &[("a", "add"), ("d", "remove"), ("enter", "resolve")],
+        DHT => &[("p", "put"), ("g", "get"), ("enter", "re-get")],
+        _ => &[("/", "lookup")],
+    };
+    let global: &[(&str, &str)] = &[
+        ("z", "zone"),
+        ("/", "lookup"),
+        ("r", "refresh"),
+        ("1-7", "tabs"),
+        ("PgUp/Dn", "scroll"),
+        ("q", "quit"),
+    ];
+    let all: Vec<_> = contextual
+        .iter()
+        .chain(global.iter().filter(|g| !contextual.iter().any(|c| c.0 == g.0)))
+        .copied()
+        .collect();
+    frame.render_widget(
+        Paragraph::new(hint_line(&all, area.width)),
+        Rect { y: area.y + 1, height: 1, ..area },
+    );
+}
+
+fn is_bad(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    ["failed", "invalid", "not found", "not deleted", "can't", "cannot", "error"]
+        .iter()
+        .any(|w| m.contains(w))
+}
+
+/// Pack as many `key desc` hints as fit in `width` columns, keeping the
+/// first ones.
+fn hint_line(items: &[(&str, &str)], width: u16) -> Line<'static> {
+    let mut spans = vec![Span::raw(" ")];
+    let mut used = 1usize;
+    for (key, desc) in items {
+        let need = key.chars().count() + desc.chars().count() + 3;
+        if used + need > width as usize {
+            break;
+        }
+        used += need;
+        spans.push(Span::styled(key.to_string(), fg(ACCENT).add_modifier(Modifier::BOLD)));
+        spans.push(Span::styled(format!(" {desc}  "), muted()));
+    }
+    Line::from(spans)
+}
+
+// ── Body ──
+
 fn render_body(frame: &mut Frame, app: &App, area: Rect) {
     let (left, right) = panel_areas(area);
+    let count = app.item_count();
     let (list_title, detail_title) = match app.tab {
-        NODE => ("Identities".to_string(), "Node status".to_string()),
+        NODE => (format!("Peers · {count}"), "Node".to_string()),
+        IDENTITIES => (format!("Identities · {count}"), "Identity".to_string()),
         ROUTING => (
-            format!("Routes ({})", app.item_count()),
-            format!(
-                "Route details · live, updated {}s ago",
-                app.last_refresh.elapsed().as_secs()
-            ),
+            format!("Routes · {count}"),
+            format!("Route · updated {}s ago", app.last_refresh.elapsed().as_secs()),
         ),
-        SERVICES => (
-            "Service files".to_string(),
-            "Deployment details".to_string(),
-        ),
-        TNS => ("Local labels".to_string(), "Record details".to_string()),
-        LOOKUP => ("Lookup context".to_string(), "Resolution".to_string()),
-        _ => (
-            format!("Operations ({})", app.item_count()),
-            "Content".to_string(),
-        ),
+        SERVICES => (format!("Service files · {count}"), "Deployment".to_string()),
+        TNS => (format!("Labels in {} · {count}", app.identity_name()), "Record".to_string()),
+        LOOKUP => ("Context".to_string(), "Resolution".to_string()),
+        _ => (format!("DHT operations · {count}"), "Content".to_string()),
     };
     render_left(frame, app, left, &list_title);
     render_right(frame, app, right, &detail_title);
@@ -170,9 +253,7 @@ fn panel_areas(area: Rect) -> (Rect, Rect) {
     } else {
         // Stacked: the list gets roughly a third of the height, but always
         // enough rows for a border pair plus a few entries.
-        let top = (area.height / 3)
-            .clamp(4, 10)
-            .min(area.height.saturating_sub(4));
+        let top = (area.height / 3).clamp(4, 10).min(area.height.saturating_sub(4));
         let parts = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(top), Constraint::Min(0)])
@@ -181,15 +262,204 @@ fn panel_areas(area: Rect) -> (Rect, Rect) {
     }
 }
 
-fn pane(title: &str) -> Block<'_> {
+fn pane(title: &str, focused: bool) -> Block<'_> {
     Block::default()
         .title(Span::styled(
             format!(" {title} "),
-            Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+            if focused { fg(ACCENT).add_modifier(Modifier::BOLD) } else { bold() },
         ))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(MUTED))
+        .border_style(if focused { fg(ACCENT) } else { faint() })
+}
+
+fn render_left(frame: &mut Frame, app: &App, area: Rect, title: &str) {
+    if app.tab == LOOKUP {
+        render_paragraph(frame, area, title, lookup_context(app), 0, false);
+        return;
+    }
+    // Columns inside the border and the 2-char highlight symbol.
+    let inner = (area.width as usize).saturating_sub(4);
+    let items: Vec<ListItem> = match app.tab {
+        NODE => peer_items(app, inner),
+        IDENTITIES => identity_items(app, inner),
+        ROUTING => route_items(app, inner),
+        SERVICES => {
+            let name_w = inner.saturating_sub(8).max(4);
+            app.services
+                .iter()
+                .map(|file| {
+                    let (badge, color) = match &file.config {
+                        Err(_) => ("invalid", BAD),
+                        Ok(c) if c.publish => ("public", OK),
+                        Ok(_) => ("local", WARN),
+                    };
+                    ListItem::new(Line::from(vec![
+                        Span::raw(format!("{:<name_w$} ", truncate(&file.name, name_w))),
+                        Span::styled(badge, fg(color)),
+                    ]))
+                })
+                .collect()
+        }
+        TNS => {
+            let name_w = inner.saturating_sub(12).max(4);
+            app.labels
+                .iter()
+                .map(|(name, records, public)| {
+                    ListItem::new(Line::from(vec![
+                        Span::raw(format!("{:<name_w$} ", truncate(name, name_w))),
+                        Span::styled(
+                            if *public { "public " } else { "private" },
+                            fg(if *public { OK } else { WARN }),
+                        ),
+                        Span::styled(format!(" {}", records.len()), faint()),
+                    ]))
+                })
+                .collect()
+        }
+        _ => app
+            .dht_ops
+            .iter()
+            .map(|op| {
+                let color = if op.ok { OK } else { BAD };
+                let id = if op.handle.is_empty() {
+                    "-".to_string()
+                } else {
+                    // The first half of a handle is the secret key; list the
+                    // blob-hash half, which identifies the record.
+                    let hash = &op.handle[64..];
+                    format!("{}…", &hash[..hash.len().min(inner.saturating_sub(10)).min(12)])
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(if op.ok { "✓ " } else { "✗ " }, fg(color)),
+                    Span::styled(format!("{} ", op.kind), bold()),
+                    Span::styled(id, muted()),
+                ]))
+            })
+            .collect(),
+    };
+    let empty = items.is_empty();
+    let list = List::new(items)
+        .block(pane(title, true))
+        .highlight_symbol("▌ ")
+        .highlight_style(fg(ACCENT).add_modifier(Modifier::BOLD));
+    let mut state = ListState::default().with_selected(if empty { None } else { Some(app.selected) });
+    frame.render_stateful_widget(list, area, &mut state);
+    if empty && area.height > 2 {
+        let hint = match app.tab {
+            NODE => "No peers connected yet.",
+            IDENTITIES => "No identities. Press n to create one.",
+            TNS => "No labels. Press a to add one.",
+            DHT => "Press p to put or g to get.",
+            _ => "Nothing here yet.",
+        };
+        frame.render_widget(
+            Paragraph::new(hint).style(muted()),
+            Rect { x: area.x + 2, y: area.y + 1, width: area.width.saturating_sub(4), height: 1 },
+        );
+    }
+}
+
+fn render_right(frame: &mut Frame, app: &App, area: Rect, title: &str) {
+    // Inside the border and the one-column padding each side.
+    let width = (area.width as usize).saturating_sub(4);
+    let mut lines = Vec::new();
+    match app.tab {
+        NODE => node_details(app, width, &mut lines),
+        IDENTITIES => identity_details(app, &mut lines),
+        ROUTING => routing_details(app, width, &mut lines),
+        SERVICES => service_details(app, &mut lines),
+        TNS => label_details(app, &mut lines),
+        LOOKUP => lookup_details(app, &mut lines),
+        _ => dht_details(app, &mut lines),
+    }
+    render_paragraph(frame, area, title, lines, app.detail_scroll, false);
+}
+
+fn render_paragraph(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    lines: Vec<Line<'static>>,
+    scroll: u16,
+    focused: bool,
+) {
+    let lines_len = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(pane(title, focused).padding(ratatui::widgets::Padding::horizontal(1)))
+            .scroll((scroll.min(lines_len.saturating_sub(1)), 0))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+// ── Building blocks ──
+
+fn kv(label: &str, value: impl Into<String>) -> Line<'static> {
+    kv_styled(label, value, Style::default())
+}
+
+fn kv_styled(label: &str, value: impl Into<String>, style: Style) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{label:<KEY_W$}"), muted()),
+        Span::styled(value.into(), style),
+    ])
+}
+
+fn section(label: &str) -> Line<'static> {
+    Line::styled(label.to_uppercase(), fg(ACCENT).add_modifier(Modifier::BOLD))
+}
+
+fn note(text: impl Into<String>) -> Line<'static> {
+    Line::styled(text.into(), muted())
+}
+
+fn blank() -> Line<'static> {
+    Line::raw("")
+}
+
+/// Key hints inside a detail pane: `enter use as zone  e privacy`.
+fn actions(items: &[(&str, &str)]) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (key, desc) in items {
+        spans.push(Span::styled(key.to_string(), fg(ACCENT).add_modifier(Modifier::BOLD)));
+        spans.push(Span::styled(format!(" {desc}   "), muted()));
+    }
+    Line::from(spans)
+}
+
+/// Word-wrap `text` to `width` columns, every line indented by `indent`.
+fn wrap_indented(text: &str, width: usize, indent: usize, style: Style) -> Vec<Line<'static>> {
+    let room = width.saturating_sub(indent).max(10);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > room {
+            lines.push(Line::from(vec![Span::raw(" ".repeat(indent)), Span::styled(std::mem::take(&mut line), style)]));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        lines.push(Line::from(vec![Span::raw(" ".repeat(indent)), Span::styled(line, style)]));
+    }
+    lines
+}
+
+/// A key/value row whose value is cut in the middle to fit `width`.
+fn kv_fit(label: &str, value: &str, width: usize) -> Line<'static> {
+    let room = width.saturating_sub(KEY_W).max(12);
+    let n = value.chars().count();
+    if n <= room {
+        return kv(label, value);
+    }
+    let keep = room - 1;
+    let head: String = value.chars().take(keep - keep / 2).collect();
+    let tail: String = value.chars().skip(n - keep / 2).collect();
+    kv(label, format!("{head}…{tail}"))
 }
 
 /// Shorten `s` to at most `max` characters, marking the cut with an ellipsis.
@@ -203,12 +473,16 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+fn short_id(id: &impl std::fmt::Display, len: usize) -> String {
+    id.to_string().chars().take(len).collect()
+}
+
 fn format_uptime(secs: u64) -> String {
     let (d, h, m, s) = (secs / 86400, secs / 3600 % 24, secs / 60 % 60, secs % 60);
     if d > 0 {
-        format!("{d}d {h}h {m}m")
+        format!("{d}d {h}h")
     } else if h > 0 {
-        format!("{h}h {m}m {s}s")
+        format!("{h}h {m}m")
     } else if m > 0 {
         format!("{m}m {s}s")
     } else {
@@ -216,355 +490,10 @@ fn format_uptime(secs: u64) -> String {
     }
 }
 
-fn render_left(frame: &mut Frame, app: &App, area: Rect, title: &str) {
-    if app.tab == LOOKUP {
-        let mut lines = vec![kv("Starting zone", app.identity_name())];
-        if let Some((_, sid)) = app.identities.get(app.identity) {
-            lines.push(Line::styled(sid.to_string(), Style::default().fg(MUTED)));
-        }
-        lines.push(Line::raw(""));
-        if let Some((name, _)) = &app.lookup {
-            lines.push(kv("Queried name", name));
-            if let Some(root) = name.rsplit('.').next() {
-                if let Some((_, records, public)) = app.labels.iter().find(|(n, _, _)| n == root) {
-                    lines.push(Line::raw(""));
-                    lines.push(kv("Local root", root));
-                    lines.push(Line::styled(
-                        if *public { "published" } else { "private" },
-                        Style::default().fg(if *public { GREEN } else { YELLOW }),
-                    ));
-                    for record in records {
-                        lines.push(Line::raw(short_record(record)));
-                    }
-                }
-            }
-        } else {
-            lines.push(Line::styled(
-                "Press </> to enter a name.",
-                Style::default().fg(MUTED),
-            ));
-        }
-        render_paragraph(frame, area, title, lines, app.detail_scroll);
-        return;
-    }
-
-    // Columns inside the border and the 2-char highlight symbol.
-    let inner = (area.width as usize).saturating_sub(4);
-    let items: Vec<ListItem> = match app.tab {
-        NODE => {
-            let show_id = inner >= 30;
-            let name_w = if show_id {
-                inner - 14
-            } else {
-                inner.saturating_sub(2)
-            };
-            app.identities
-                .iter()
-                .map(|(name, sid)| {
-                    let active = name == app.identity_name();
-                    let mut spans = vec![
-                        Span::styled(if active { "● " } else { "  " }, Style::default().fg(GREEN)),
-                        Span::styled(
-                            format!("{:<w$}", truncate(name, name_w), w = name_w),
-                            Style::default().add_modifier(Modifier::BOLD),
-                        ),
-                    ];
-                    if show_id {
-                        spans.push(Span::styled(
-                            format!(" {}…", &sid.to_string()[..10]),
-                            Style::default().fg(MUTED),
-                        ));
-                    }
-                    ListItem::new(Line::from(spans))
-                })
-                .collect()
-        }
-        ROUTING => route_items(app, inner),
-        DHT => app
-            .dht_ops
-            .iter()
-            .map(|op| {
-                let color = if op.ok { GREEN } else { RED };
-                let id = if op.handle.is_empty() {
-                    "-".to_string()
-                } else {
-                    // The first half of a handle is the secret key; list the
-                    // blob-hash half, which identifies the record.
-                    let hash = &op.handle[64..];
-                    format!(
-                        "{}…",
-                        &hash[..hash.len().min(inner.saturating_sub(8)).min(12)]
-                    )
-                };
-                ListItem::new(Line::from(vec![
-                    Span::styled(
-                        format!("{} ", op.kind),
-                        Style::default().fg(color).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        if op.ok { "ok  " } else { "FAIL" },
-                        Style::default().fg(color),
-                    ),
-                    Span::styled(format!(" {id}"), Style::default().fg(MUTED)),
-                ]))
-            })
-            .collect(),
-        SERVICES => {
-            let name_w = inner.saturating_sub(9).max(4);
-            app.services
-                .iter()
-                .map(|file| {
-                    let (badge, color) = match &file.config {
-                        Err(_) => ("INVALID", RED),
-                        Ok(c) if c.publish => ("PUBLIC ", GREEN),
-                        Ok(_) => ("LOCAL  ", YELLOW),
-                    };
-                    ListItem::new(Line::from(vec![
-                        Span::raw(format!("{:<w$} ", truncate(&file.name, name_w), w = name_w)),
-                        Span::styled(badge, Style::default().fg(color)),
-                    ]))
-                })
-                .collect()
-        }
-        _ => {
-            let name_w = inner.saturating_sub(12).max(4);
-            app.labels
-                .iter()
-                .map(|(name, records, public)| {
-                    ListItem::new(Line::from(vec![
-                        Span::raw(format!("{:<w$} ", truncate(name, name_w), w = name_w)),
-                        Span::styled(
-                            if *public { "PUBLIC " } else { "PRIVATE" },
-                            Style::default().fg(if *public { GREEN } else { YELLOW }),
-                        ),
-                        Span::styled(format!(" {}", records.len()), Style::default().fg(MUTED)),
-                    ]))
-                })
-                .collect()
-        }
-    };
-    let empty = items.is_empty();
-    let list = List::new(items)
-        .block(pane(title))
-        .highlight_symbol("> ")
-        .highlight_style(
-            Style::default()
-                .fg(Color::Black)
-                .bg(CYAN)
-                .add_modifier(Modifier::BOLD),
-        );
-    let mut state =
-        ListState::default().with_selected(if empty { None } else { Some(app.selected) });
-    frame.render_stateful_widget(list, area, &mut state);
-    if empty && area.height > 2 {
-        frame.render_widget(
-            Paragraph::new("Nothing here yet.").style(Style::default().fg(MUTED)),
-            Rect {
-                x: area.x + 2,
-                y: area.y + 1,
-                width: area.width.saturating_sub(4),
-                height: 1,
-            },
-        );
-    }
-}
-
-fn render_right(frame: &mut Frame, app: &App, area: Rect, title: &str) {
-    let mut lines = Vec::new();
-    match app.tab {
-        ROUTING => routing_details(app, (area.width as usize).saturating_sub(2), &mut lines),
-        DHT => dht_details(app, &mut lines),
-        NODE => {
-            if let Some((name, sid)) = app.identities.get(app.selected) {
-                lines.push(section("SELECTED IDENTITY"));
-                lines.push(kv("Name", name));
-                lines.push(kv("Service ID", sid.to_string()));
-                if let Some((privacy, hops)) = app.identity_privacy.get(app.selected) {
-                    lines.push(Line::raw(""));
-                    lines.push(section("PRIVACY"));
-                    let (inbound, color) = match privacy {
-                        PrivacyLevel::Public => ("public (direct or circuit)".to_string(), YELLOW),
-                        PrivacyLevel::Hidden { intro_points } => {
-                            (format!("hidden ({intro_points} intro points)"), GREEN)
-                        }
-                    };
-                    lines.push(Line::from(vec![
-                        Span::styled("In   ", Style::default().fg(MUTED)),
-                        Span::styled(inbound, Style::default().fg(color)),
-                    ]));
-                    let out = match hops {
-                        0 => "direct (no relay hops)".to_string(),
-                        n => format!("{n} relay hop{}", if *n == 1 { "" } else { "s" }),
-                    };
-                    lines.push(Line::from(vec![
-                        Span::styled("Out  ", Style::default().fg(MUTED)),
-                        Span::styled(
-                            out,
-                            Style::default().fg(if *hops == 0 { YELLOW } else { GREEN }),
-                        ),
-                    ]));
-                }
-                lines.push(Line::raw(""));
-            }
-            if let Some(s) = &app.status {
-                lines.push(section("DAEMON"));
-                lines.push(kv("Peer ID", s.peer_id.to_string()));
-                lines.push(kv("Uptime", format_uptime(s.uptime_secs)));
-                lines.push(kv("Connected peers", s.peers.len().to_string()));
-                lines.push(kv("Routes", s.routes.len().to_string()));
-                lines.push(Line::raw(""));
-                lines.push(section("NETWORK"));
-                lines.push(kv("DHT records", s.dht.stored_records.to_string()));
-                lines.push(kv("DHT keys", s.dht.stored_keys.to_string()));
-                lines.push(kv(
-                    "Outbound circuits",
-                    s.circuits.outbound_circuits.to_string(),
-                ));
-                if !s.peers.is_empty() {
-                    lines.push(Line::raw(""));
-                    lines.push(section("PEERS"));
-                    for peer in &s.peers {
-                        lines.push(Line::from(vec![
-                            Span::raw(peer.peer_id.to_string()),
-                            Span::styled(
-                                format!("  {} link(s)", peer.links.len()),
-                                Style::default().fg(MUTED),
-                            ),
-                        ]));
-                    }
-                }
-            }
-        }
-        SERVICES => {
-            if let Some(file) = app.services.get(app.selected) {
-                match &file.config {
-                    Err(e) => {
-                        lines.push(kv("File", file.path.display().to_string()));
-                        lines.push(Line::styled(
-                            format!("INVALID TOML: {e}"),
-                            Style::default().fg(RED),
-                        ));
-                    }
-                    Ok(c) => {
-                        lines.push(section("NAME & DESTINATION"));
-                        lines.push(kv(
-                            "Identity zone",
-                            c.identity.as_deref().unwrap_or("default"),
-                        ));
-                        lines.push(kv(
-                            "TNS label",
-                            c.subdomain.as_deref().unwrap_or("@ (apex)"),
-                        ));
-                        lines.push(kv(
-                            "Record",
-                            if c.subdomain.is_none() {
-                                "identity"
-                            } else {
-                                c.record.as_deref().unwrap_or("vhost")
-                            },
-                        ));
-                        lines.push(kv(
-                            "Destination",
-                            c.target.as_deref().unwrap_or("own identity"),
-                        ));
-                        lines.push(Line::styled(
-                            if c.publish {
-                                "Published to TNS"
-                            } else {
-                                "TNS publication disabled"
-                            },
-                            Style::default().fg(if c.publish { GREEN } else { YELLOW }),
-                        ));
-                        lines.push(Line::raw(""));
-                        lines.push(section("EXPOSURE"));
-                        lines.push(kv("Local target", &c.local));
-                        lines.push(kv("Protocol", &c.protocol));
-                        lines.push(kv(
-                            "Port",
-                            c.port
-                                .map(|p| p.to_string())
-                                .unwrap_or_else(|| "from local address".into()),
-                        ));
-                        if let Some(pool) = &c.pool {
-                            lines.push(kv("Pool", pool));
-                        }
-                        lines.push(Line::raw(""));
-                        lines.push(kv("File", file.path.display().to_string()));
-                        lines.push(Line::styled(
-                            "<enter>: compare configured target with live TNS",
-                            Style::default().fg(MUTED),
-                        ));
-                    }
-                }
-            }
-        }
-        TNS => {
-            if let Some((name, records, public)) = app.labels.get(app.selected) {
-                lines.push(kv("Label", name));
-                lines.push(Line::styled(
-                    if *public {
-                        "PUBLIC · published to DHT"
-                    } else {
-                        "PRIVATE · local only"
-                    },
-                    Style::default().fg(if *public { GREEN } else { YELLOW }),
-                ));
-                lines.push(Line::raw(""));
-                lines.push(section("RECORDS"));
-                for record in records {
-                    lines.push(Line::raw(short_record(record)));
-                }
-                lines.push(Line::raw(""));
-                lines.push(Line::styled(
-                    "<enter>: resolve this label from the active zone",
-                    Style::default().fg(MUTED),
-                ));
-            } else {
-                lines.push(Line::styled(
-                    "Service publications can exist in the DHT without a local label here.",
-                    Style::default().fg(MUTED),
-                ));
-            }
-        }
-        _ => {
-            if let Some((name, result)) = &app.lookup {
-                lines.push(kv("Name", name));
-                lines.push(Line::raw(""));
-                lines.push(section("ANSWER"));
-                for line in result.lines() {
-                    let color = if line.starts_with("MATCH:") {
-                        GREEN
-                    } else if line.starts_with("MISMATCH:")
-                        || line.contains("Not found")
-                        || line.contains("failed")
-                    {
-                        RED
-                    } else if line.starts_with("Expected:") || line.starts_with("Note:") {
-                        YELLOW
-                    } else {
-                        Color::Reset
-                    };
-                    lines.push(Line::styled(line.to_string(), Style::default().fg(color)));
-                }
-            } else {
-                lines.push(Line::styled(
-                    "No lookup yet. Press </> and enter a TNS name.",
-                    Style::default().fg(MUTED),
-                ));
-            }
-        }
-    }
-    render_paragraph(frame, area, title, lines, app.detail_scroll);
-}
-
-fn short_id(id: &impl std::fmt::Display, len: usize) -> String {
-    id.to_string().chars().take(len).collect()
-}
-
 fn format_rtt(rtt_us: u64) -> String {
     match rtt_us {
         0 => "-".into(),
-        us if us < 1_000 => format!("{us}us"),
+        us if us < 1_000 => format!("{us}µs"),
         us if us < 1_000_000 => format!("{:.1}ms", us as f64 / 1_000.0),
         us => format!("{:.1}s", us as f64 / 1_000_000.0),
     }
@@ -579,6 +508,354 @@ fn format_secs(secs: u64) -> String {
     }
 }
 
+fn format_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = n as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{n} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// A short privacy tag and its colour: green the more private.
+fn privacy_badge(privacy: PrivacyLevel) -> (&'static str, Color) {
+    match privacy {
+        PrivacyLevel::Public => ("public", WARN),
+        PrivacyLevel::Hidden { .. } => ("hidden", OK),
+    }
+}
+
+// ── Node ──
+
+fn peer_items(app: &App, inner: usize) -> Vec<ListItem<'static>> {
+    let id_w = if inner >= 40 { 12 } else { 8 };
+    let show_transport = inner >= 34;
+    app.sorted_peers()
+        .into_iter()
+        .map(|peer| {
+            let link = best_link(peer);
+            let active = link.is_some_and(|l| l.state == "active");
+            let mut spans = vec![
+                Span::styled(if active { "● " } else { "○ " }, fg(if active { OK } else { FAINT })),
+                Span::raw(format!("{} ", short_id(&peer.peer_id, id_w))),
+                Span::styled(format!("{:>8}", link.map_or("-".into(), |l| format_rtt(l.rtt_us))), muted()),
+            ];
+            if show_transport {
+                if let Some(l) = link {
+                    spans.push(Span::styled(
+                        format!("  {}", truncate(&l.transport, inner.saturating_sub(id_w + 13))),
+                        fg(ACCENT),
+                    ));
+                }
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect()
+}
+
+fn node_details(app: &App, width: usize, lines: &mut Vec<Line<'static>>) {
+    let Some(s) = &app.status else {
+        lines.push(note("Waiting for daemon status…"));
+        return;
+    };
+    lines.push(section("This node"));
+    lines.push(kv_fit("Peer ID", &s.peer_id.to_string(), width));
+    lines.push(kv("Uptime", format_uptime(s.uptime_secs)));
+    lines.push(kv("Network size", format!("~{} nodes", s.dht.nse)));
+    lines.push(blank());
+
+    lines.push(section("Relay role"));
+    let c = &s.circuits;
+    lines.push(kv("Forwarding", format!("{} circuits", c.relay_forwards)));
+    lines.push(kv("Endpoint for", format!("{} circuits", c.relay_endpoints)));
+    lines.push(kv("Intro point", format!("{} services", c.intro_points)));
+    lines.push(kv("Rendezvous", format!("{} meetings", c.rendezvous_points)));
+    lines.push(kv("Own circuits", c.outbound_circuits.to_string()));
+    lines.push(blank());
+
+    lines.push(section("Traffic (5 min · total)"));
+    let t = &s.traffic;
+    lines.push(kv("Sent", format!("{} · {}", format_bytes(t.bytes_up.last_5min), format_bytes(t.bytes_up.total))));
+    lines.push(kv(
+        "Received",
+        format!("{} · {}", format_bytes(t.bytes_down.last_5min), format_bytes(t.bytes_down.total)),
+    ));
+    lines.push(kv("Cells relayed", format!("{} · {}", t.cells_relayed.last_5min, t.cells_relayed.total)));
+    lines.push(blank());
+
+    lines.push(section("DHT"));
+    lines.push(kv("Records", format!("{} under {} keys", s.dht.stored_records, s.dht.stored_keys)));
+    lines.push(kv("Watches", format!("{} local · {} remote", s.dht.local_watches, s.dht.remote_watches)));
+
+    if let Some(peer) = app.sorted_peers().get(app.selected) {
+        lines.push(blank());
+        lines.push(section("Selected peer"));
+        lines.push(kv_fit("Peer ID", &peer.peer_id.to_string(), width));
+        let mut links: Vec<_> = peer.links.iter().collect();
+        links.sort_by_key(|l| l.state != "active");
+        link_table(&links, width, lines);
+    }
+}
+
+// ── Identities ──
+
+fn identity_items(app: &App, inner: usize) -> Vec<ListItem<'static>> {
+    // marker(2) name badge(7) hops(4)
+    let name_w = inner.saturating_sub(13).max(4);
+    app.identities
+        .iter()
+        .enumerate()
+        .map(|(i, identity)| {
+            let active = i == app.identity;
+            let (badge, color) = if identity.scheme == IdentityScheme::Throwaway {
+                ("temp", FAINT)
+            } else {
+                privacy_badge(identity.privacy)
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(if active { "◆ " } else { "  " }, fg(ACCENT)),
+                Span::styled(format!("{:<name_w$} ", truncate(&identity.name, name_w)), bold()),
+                Span::styled(format!("{badge:<7}"), fg(color)),
+                Span::styled(format!("{}h", identity.hops), faint()),
+            ]))
+        })
+        .collect()
+}
+
+fn identity_details(app: &App, lines: &mut Vec<Line<'static>>) {
+    let Some(identity) = app.identities.get(app.selected) else {
+        lines.push(note("No identity selected."));
+        lines.push(blank());
+        lines.push(actions(&[("n", "new identity")]));
+        return;
+    };
+    lines.push(section("Identity"));
+    let mut name = vec![
+        Span::styled(format!("{:<KEY_W$}", "Name"), muted()),
+        Span::styled(identity.name.clone(), bold()),
+    ];
+    if app.selected == app.identity {
+        name.push(Span::styled("  ◆ active zone", fg(ACCENT)));
+    }
+    lines.push(Line::from(name));
+    lines.push(kv("Service ID", identity.sid.to_string()));
+    let keys = match identity.scheme {
+        IdentityScheme::Rooted => "rooted · post-quantum (SLH-DSA + ML-DSA roots)",
+        IdentityScheme::Throwaway => "throwaway · single P-521 key",
+    };
+    lines.push(kv("Keys", keys));
+    let kem = match identity.kem {
+        tarnet_api::types::KemAlgo::MlKem1024P521 => "ML-KEM-1024 + P-521",
+    };
+    let signing = match identity.signing {
+        tarnet_api::types::SigningAlgo::Rooted => "keys named by its certificate",
+        tarnet_api::types::SigningAlgo::Direct => "P-521",
+        tarnet_api::types::SigningAlgo::Machine => "machine keys",
+    };
+    lines.push(kv("Signing", signing));
+    lines.push(kv("Encryption", kem));
+    lines.push(blank());
+
+    lines.push(section("Privacy"));
+    let preset = preset_of(identity.privacy, identity.hops)
+        .map_or("custom", |i| PRESETS[i].0);
+    lines.push(kv_styled("Level", preset, bold()));
+    let (badge, color) = privacy_badge(identity.privacy);
+    let inbound = match identity.privacy {
+        PrivacyLevel::Public => badge.to_string(),
+        PrivacyLevel::Hidden { intro_points } => format!("{badge} · {intro_points} intro points"),
+    };
+    lines.push(kv_styled("Inbound", inbound, fg(color)));
+    let outbound = match identity.hops {
+        0 => "direct · no relays".to_string(),
+        1 => "1 relay hop".to_string(),
+        n => format!("{n} relay hops"),
+    };
+    lines.push(kv_styled("Outbound", outbound, fg(if identity.hops == 0 { WARN } else { OK })));
+    lines.push(blank());
+    for line in privacy_explanation(identity.privacy, identity.hops) {
+        lines.push(note(line));
+    }
+    lines.push(blank());
+    let mut keys = vec![("enter", "use as zone")];
+    if identity.scheme != IdentityScheme::Throwaway {
+        keys.push(("e", "privacy"));
+    }
+    if identity.name != "default" {
+        keys.push(("x", "delete"));
+    }
+    keys.push(("n", "new"));
+    lines.push(actions(&keys));
+}
+
+/// Plain-language consequences of a privacy setting.
+fn privacy_explanation(privacy: PrivacyLevel, hops: u8) -> Vec<String> {
+    let inbound = match privacy {
+        PrivacyLevel::Public => "Inbound: the zone publishes this node's address. Anyone who resolves it can connect directly and learn where it runs.".to_string(),
+        PrivacyLevel::Hidden { intro_points } => format!(
+            "Inbound: reached only through {intro_points} introduction point{} and a rendezvous; this node's address is never published. More intro points keep it reachable, not more anonymous.",
+            if intro_points == 1 { "" } else { "s" }
+        ),
+    };
+    let outbound = match hops {
+        0 => "Outbound: connections go straight to the destination, which sees this node's address.".to_string(),
+        n => format!(
+            "Outbound: connections pass {n} relay{} first. More hops hide you better but add latency.",
+            if n == 1 { "" } else { "s" }
+        ),
+    };
+    vec![inbound, outbound]
+}
+
+fn render_identity_form(frame: &mut Frame, form: &IdentityForm) {
+    let screen = frame.area();
+    let width = screen.width.saturating_sub(4).min(72);
+    let inner_w = width.saturating_sub(4) as usize;
+    let explanation = privacy_explanation(form.privacy(), form.hops);
+    let reductions = form.reductions();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    let row = |field: Field, label: &str, value: String, selector: bool, style: Style| {
+        let focused = form.field == field;
+        let marker = Span::styled(if focused { "▌ " } else { "  " }, fg(ACCENT));
+        let label = Span::styled(
+            format!("{label:<15}"),
+            if focused { fg(ACCENT).add_modifier(Modifier::BOLD) } else { muted() },
+        );
+        let value = if selector && focused {
+            vec![
+                Span::styled("‹ ", fg(ACCENT)),
+                Span::styled(value, style.add_modifier(Modifier::BOLD)),
+                Span::styled(" ›", fg(ACCENT)),
+            ]
+        } else {
+            vec![Span::styled(value, style)]
+        };
+        let mut spans = vec![marker, label];
+        spans.extend(value);
+        Line::from(spans)
+    };
+
+    let mut cursor = None;
+    lines.push(blank());
+    if form.editing.is_none() {
+        let mut name = row(Field::Name, "Name", form.name.clone(), false, bold());
+        if form.field == Field::Name {
+            cursor = Some((2 + 15 + form.name.chars().count()) as u16);
+            if form.name.is_empty() {
+                name.spans.push(Span::styled("e.g. entry, blog, alice", faint()));
+            }
+        }
+        lines.push(name);
+    }
+    let preset = form.preset();
+    let preset_text = preset.map_or("Custom".to_string(), |i| PRESETS[i].0.to_string());
+    lines.push(row(Field::Preset, "Preset", preset_text, true, Style::default()));
+    if let Some(i) = preset {
+        lines.extend(wrap_indented(PRESETS[i].1, inner_w, 17, faint()));
+    }
+    let (badge, color) = privacy_badge(form.privacy());
+    lines.push(row(Field::Inbound, "Inbound", badge.to_string(), true, fg(color)));
+    if form.hidden {
+        lines.push(row(
+            Field::IntroPoints,
+            "Intro points",
+            format!("{} of {MAX_INTRO_POINTS}", form.intro_points),
+            true,
+            Style::default(),
+        ));
+    }
+    let hops = match form.hops {
+        0 => "0 · direct".to_string(),
+        n => format!("{n} of {MAX_HOPS}"),
+    };
+    lines.push(row(Field::Hops, "Outbound hops", hops, true, fg(if form.hops == 0 { WARN } else { OK })));
+    let mut explain: Vec<Line<'static>> = vec![blank()];
+    explain.extend(explanation.iter().flat_map(|line| wrap_indented(line, inner_w, 2, muted())));
+    if form.editing.is_none() {
+        explain.extend(wrap_indented(
+            "Keys: a rooted post-quantum identity. Generating them takes a few seconds.",
+            inner_w,
+            2,
+            faint(),
+        ));
+    }
+    // The fields, warnings and buttons come first: on a short screen the
+    // explanation gives way.
+    let warning_rows = if form.confirmed && !reductions.is_empty() { reductions.len() * 2 + 3 } else { 0 };
+    let error_rows = if form.error.is_some() { 3 } else { 0 };
+    let tail_rows = 6 + warning_rows + error_rows;
+    if lines.len() + explain.len() + tail_rows <= screen.height as usize {
+        lines.extend(explain);
+    }
+    if form.confirmed && !reductions.is_empty() {
+        lines.push(blank());
+        lines.push(Line::styled("  This reduces anonymity:", fg(WARN).add_modifier(Modifier::BOLD)));
+        for r in &reductions {
+            lines.extend(wrap_indented(&format!("• {r}"), inner_w, 3, fg(WARN)));
+        }
+        lines.push(Line::styled("  Press Enter again to apply, Esc to cancel.", fg(WARN)));
+    }
+    if let Some(e) = &form.error {
+        lines.push(blank());
+        lines.extend(wrap_indented(&format!("✗ {e}"), inner_w, 2, fg(BAD)));
+    }
+    lines.push(blank());
+    let submit = match (&form.editing, form.confirmed && !reductions.is_empty()) {
+        (None, _) => "[ Create identity ]",
+        (Some(_), false) => "[ Apply ]",
+        (Some(_), true) => "[ Apply anyway ]",
+    };
+    let focused = form.field == Field::Submit;
+    lines.push(Line::from(vec![
+        Span::styled(if focused { "▌ " } else { "  " }, fg(ACCENT)),
+        Span::styled(
+            submit,
+            if focused { fg(ACCENT).add_modifier(Modifier::BOLD | Modifier::REVERSED) } else { fg(ACCENT) },
+        ),
+    ]));
+    lines.push(blank());
+    lines.push(Line::styled("  ↑↓ field   ←→ change   enter confirm   esc cancel", faint()));
+
+    // Wrapped height of the content, plus the border.
+    let height = lines
+        .iter()
+        .map(|l| (l.width().max(1) as usize).div_ceil(inner_w.max(1)) as u16)
+        .sum::<u16>()
+        + 2;
+    let height = height.min(screen.height);
+    let area = Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    );
+    let title = match &form.editing {
+        None => " New identity ".to_string(),
+        Some((name, ..)) => format!(" Privacy · {name} "),
+    };
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .title(Span::styled(title, fg(ACCENT).add_modifier(Modifier::BOLD)))
+        .border_type(BorderType::Rounded)
+        .border_style(fg(ACCENT))
+        .padding(ratatui::widgets::Padding::horizontal(1));
+    let inner = block.inner(area);
+    frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), area);
+    if let Some(col) = cursor {
+        // The name row is the second line (after a blank).
+        frame.set_cursor_position((inner.x + col.min(inner.width.saturating_sub(1)), inner.y + 1));
+    }
+}
+
+// ── Routing ──
+
 fn route_items(app: &App, inner: usize) -> Vec<ListItem<'static>> {
     let compact = inner < 30;
     let dest_w = if compact { 8 } else { 12 };
@@ -587,24 +864,21 @@ fn route_items(app: &App, inner: usize) -> Vec<ListItem<'static>> {
         .into_iter()
         .map(|(dest, next_hop, cost)| {
             let (via, via_color) = match (dest == next_hop, compact) {
-                (true, _) => ("direct".to_string(), GREEN),
-                (false, true) => ("relay".to_string(), YELLOW),
-                (false, false) => (format!("via {}", short_id(next_hop, 8)), YELLOW),
+                (true, _) => ("direct".to_string(), OK),
+                (false, true) => ("relay".to_string(), WARN),
+                (false, false) => (format!("via {}", short_id(next_hop, 8)), WARN),
             };
             let via_w = if compact { 6 } else { 12 };
             let mut spans = vec![
                 Span::raw(format!("{} ", short_id(dest, dest_w))),
-                Span::styled(format!("{via:<via_w$} "), Style::default().fg(via_color)),
-                Span::styled(format!("{cost:>3}"), Style::default().fg(MUTED)),
+                Span::styled(format!("{via:<via_w$} "), fg(via_color)),
+                Span::styled(format!("{cost:>3}"), muted()),
             ];
             if show_transport {
-                let transport = app
-                    .link_to(next_hop)
-                    .map(|l| l.transport.clone())
-                    .unwrap_or_else(|| "-".into());
+                let transport = app.link_to(next_hop).map(|l| l.transport.clone()).unwrap_or_else(|| "-".into());
                 spans.push(Span::styled(
                     format!("  {}", truncate(&transport, inner.saturating_sub(34))),
-                    Style::default().fg(CYAN),
+                    fg(ACCENT),
                 ));
             }
             ListItem::new(Line::from(spans))
@@ -612,35 +886,24 @@ fn route_items(app: &App, inner: usize) -> Vec<ListItem<'static>> {
         .collect()
 }
 
-/// One row per link: `● TCP/IPv4  ->  12.3ms  2s  4m10s`. Active links get a
-/// green dot; idle and age columns drop out when the pane is narrow.
+/// One row per link: `● TCP/IPv4  ->  12.3ms  2s  4m10s`. Idle and age
+/// columns drop out when the pane is narrow.
 fn link_table(links: &[&LinkStatus], width: usize, lines: &mut Vec<Line<'static>>) {
-    const RTT_W: usize = 8;
-    const TIME_W: usize = 7;
-    let transport_w = links
-        .iter()
-        .map(|l| l.transport.chars().count())
-        .max()
-        .unwrap_or(0)
-        .clamp(9, 16);
-    // marker(2) + transport + dir(4) + rtt
+    const RTT_W: usize = 9;
+    const LOSS_W: usize = 6;
+    const TIME_W: usize = 8;
+    let transport_w = links.iter().map(|l| l.transport.chars().count()).max().unwrap_or(0).clamp(9, 16);
     let base = 2 + transport_w + 1 + 4 + RTT_W;
-    let show_idle = width >= base + TIME_W;
-    let show_age = width >= base + 2 * TIME_W;
-    let transport_w = if width < base {
-        transport_w.saturating_sub(base - width).max(6)
-    } else {
-        transport_w
-    };
+    let show_loss = width >= base + LOSS_W;
+    let show_idle = width >= base + LOSS_W + TIME_W;
+    let show_age = width >= base + LOSS_W + 2 * TIME_W;
+    let transport_w = if width < base { transport_w.saturating_sub(base - width).max(6) } else { transport_w };
 
-    let head =
-        |text: &str, w: usize| Span::styled(format!("{text:<w$}"), Style::default().fg(MUTED));
-    let mut header = vec![
-        head("", 2),
-        head("TRANSPORT", transport_w + 1),
-        head("DIR", 4),
-        head("RTT", RTT_W),
-    ];
+    let head = |text: &str, w: usize| Span::styled(format!("{text:<w$}"), faint());
+    let mut header = vec![head("", 2), head("TRANSPORT", transport_w + 1), head("DIR", 4), head("RTT", RTT_W)];
+    if show_loss {
+        header.push(head("LOSS", LOSS_W));
+    }
     if show_idle {
         header.push(head("IDLE", TIME_W));
     }
@@ -651,97 +914,71 @@ fn link_table(links: &[&LinkStatus], width: usize, lines: &mut Vec<Line<'static>
 
     for link in links {
         let active = link.state == "active";
-        let arrow = if link.direction == "outbound" {
-            "->"
-        } else {
-            "<-"
-        };
+        let arrow = if link.direction == "outbound" { "→" } else { "←" };
         let mut row = vec![
+            Span::styled(if active { "● " } else { "○ " }, fg(if active { OK } else { FAINT })),
             Span::styled(
-                if active { "● " } else { "○ " },
-                Style::default().fg(if active { GREEN } else { MUTED }),
-            ),
-            Span::styled(
-                format!(
-                    "{:<w$} ",
-                    truncate(&link.transport, transport_w),
-                    w = transport_w
-                ),
-                if active {
-                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(MUTED)
-                },
+                format!("{:<transport_w$} ", truncate(&link.transport, transport_w)),
+                if active { fg(ACCENT) } else { muted() },
             ),
             Span::raw(format!("{arrow:<4}")),
             Span::raw(format!("{:<RTT_W$}", format_rtt(link.rtt_us))),
         ];
-        let dim = Style::default().fg(MUTED);
+        if show_loss {
+            let color = match link.loss_rate {
+                0 => FAINT,
+                1..=5 => WARN,
+                _ => BAD,
+            };
+            row.push(Span::styled(format!("{:<LOSS_W$}", format!("{}%", link.loss_rate)), fg(color)));
+        }
         if show_idle {
-            row.push(Span::styled(
-                format!("{:<TIME_W$}", format_secs(link.idle_secs)),
-                dim,
-            ));
+            row.push(Span::styled(format!("{:<TIME_W$}", format_secs(link.idle_secs)), muted()));
         }
         if show_age {
-            row.push(Span::styled(
-                format!("{:<TIME_W$}", format_secs(link.age_secs)),
-                dim,
-            ));
+            row.push(Span::styled(format!("{:<TIME_W$}", format_secs(link.age_secs)), muted()));
         }
         lines.push(Line::from(row));
     }
     let standby = links.iter().filter(|l| l.state != "active").count();
     if standby > 0 {
-        lines.push(Line::styled(
-            format!("● active  ○ standby ({standby})"),
-            Style::default().fg(MUTED),
-        ));
+        lines.push(note(format!("● active  ○ standby ({standby})")));
     }
 }
 
 fn routing_details(app: &App, width: usize, lines: &mut Vec<Line<'static>>) {
     let Some(status) = &app.status else {
-        lines.push(Line::styled(
-            "Waiting for daemon status…",
-            Style::default().fg(MUTED),
-        ));
+        lines.push(note("Waiting for daemon status…"));
         return;
     };
     let routes = app.sorted_routes();
     if let Some((dest, next_hop, cost)) = routes.get(app.selected) {
-        lines.push(section("SELECTED ROUTE"));
-        lines.push(kv("Destination", dest.to_string()));
+        lines.push(section("Selected route"));
+        lines.push(kv_fit("Destination", &dest.to_string(), width));
         if dest == next_hop {
-            lines.push(Line::styled("Direct neighbour", Style::default().fg(GREEN)));
+            lines.push(kv_styled("Next hop", "direct neighbour", fg(OK)));
         } else {
-            lines.push(kv("Next hop", next_hop.to_string()));
+            lines.push(kv_fit("Next hop", &next_hop.to_string(), width));
         }
         lines.push(kv("Cost", cost.to_string()));
-        lines.push(Line::raw(""));
-        lines.push(section("FIRST-HOP TRANSPORT"));
+        lines.push(blank());
+        lines.push(section("First-hop transport"));
         match status.peers.iter().find(|p| p.peer_id == *next_hop) {
             Some(peer) => {
                 let mut links: Vec<_> = peer.links.iter().collect();
                 links.sort_by_key(|l| l.state != "active");
                 link_table(&links, width, lines);
             }
-            None => lines.push(Line::styled(
-                "Next hop is not a connected peer (route may be stale)",
-                Style::default().fg(YELLOW),
-            )),
+            None => lines.push(Line::styled("Next hop is not a connected peer (route may be stale)", fg(WARN))),
         }
-        lines.push(Line::raw(""));
+        lines.push(blank());
     } else {
-        lines.push(Line::styled(
-            "No routes yet. Routes appear as the node learns of other peers.",
-            Style::default().fg(MUTED),
-        ));
-        lines.push(Line::raw(""));
+        lines.push(note("No routes yet. Routes appear as the node learns of other peers."));
+        lines.push(blank());
     }
 
     let direct = status.routes.iter().filter(|(d, n, _)| d == n).count();
-    lines.push(section("TABLE"));
+    lines.push(section("Table"));
     lines.push(kv("Routes", status.routes.len().to_string()));
     lines.push(kv("Direct", direct.to_string()));
     lines.push(kv("Via relay", (status.routes.len() - direct).to_string()));
@@ -756,65 +993,172 @@ fn routing_details(app: &App, width: usize, lines: &mut Vec<Line<'static>>) {
         }
     }
     if !by_transport.is_empty() {
-        lines.push(Line::raw(""));
-        lines.push(section("TRANSPORTS"));
+        lines.push(blank());
+        lines.push(section("Transports"));
         for (name, (active, standby)) in by_transport {
-            lines.push(Line::from(vec![
-                Span::styled(format!("{name}: "), Style::default().fg(MUTED)),
-                Span::styled(
-                    format!("{active} active"),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!(", {standby} standby"), Style::default().fg(MUTED)),
-            ]));
+            lines.push(kv(name, format!("{active} active · {standby} standby")));
         }
     }
 }
+
+// ── Services, TNS, lookup ──
+
+fn service_details(app: &App, lines: &mut Vec<Line<'static>>) {
+    let Some(file) = app.services.get(app.selected) else {
+        lines.push(note("No service files. Add one to the services directory, then press r."));
+        lines.push(kv("Directory", app.services_dir.display().to_string()));
+        return;
+    };
+    let c = match &file.config {
+        Err(e) => {
+            lines.push(kv("File", file.path.display().to_string()));
+            lines.push(blank());
+            lines.push(Line::styled(format!("Invalid TOML: {e}"), fg(BAD)));
+            lines.push(blank());
+            lines.push(actions(&[("e", "edit")]));
+            return;
+        }
+        Ok(c) => c,
+    };
+    lines.push(section("Name & destination"));
+    lines.push(kv("Identity", c.identity.as_deref().unwrap_or("default")));
+    lines.push(kv("TNS label", c.subdomain.as_deref().unwrap_or("@ (apex)")));
+    lines.push(kv(
+        "Record",
+        if c.subdomain.is_none() { "identity" } else { c.record.as_deref().unwrap_or("vhost") },
+    ));
+    lines.push(kv("Destination", c.target.as_deref().unwrap_or("own identity")));
+    lines.push(kv_styled(
+        "Published",
+        if c.publish { "yes · in TNS" } else { "no · local only" },
+        fg(if c.publish { OK } else { WARN }),
+    ));
+    if let Some(identity) = app.identities.iter().find(|i| i.name == c.identity.as_deref().unwrap_or("default")) {
+        let (badge, color) = privacy_badge(identity.privacy);
+        lines.push(kv_styled("Privacy", describe_privacy(identity.privacy, identity.hops), fg(color)));
+        if badge == "public" && c.publish {
+            lines.push(note("Its identity is public: resolving this service reveals the node's address."));
+        }
+    } else {
+        lines.push(kv_styled("Privacy", "identity missing on this daemon", fg(BAD)));
+    }
+    lines.push(blank());
+    lines.push(section("Exposure"));
+    lines.push(kv("Local target", &c.local));
+    lines.push(kv("Protocol", &c.protocol));
+    lines.push(kv("Port", c.port.map(|p| p.to_string()).unwrap_or_else(|| "from local address".into())));
+    if let Some(pool) = &c.pool {
+        lines.push(kv("Pool", pool));
+    }
+    lines.push(blank());
+    lines.push(kv("File", file.path.display().to_string()));
+    lines.push(blank());
+    lines.push(actions(&[("enter", "compare with live TNS"), ("e", "edit"), ("R", "reload daemon")]));
+}
+
+fn label_details(app: &App, lines: &mut Vec<Line<'static>>) {
+    let Some((name, records, public)) = app.labels.get(app.selected) else {
+        lines.push(note("Service publications can exist in the DHT without a local label here."));
+        lines.push(blank());
+        lines.push(actions(&[("a", "add a record"), ("z", "switch zone")]));
+        return;
+    };
+    lines.push(section("Label"));
+    lines.push(kv_styled("Name", name.clone(), bold()));
+    lines.push(kv("Zone", app.identity_name()));
+    lines.push(kv_styled(
+        "Visibility",
+        if *public { "public · published to the DHT" } else { "private · this node only" },
+        fg(if *public { OK } else { WARN }),
+    ));
+    lines.push(blank());
+    lines.push(section("Records"));
+    for record in records {
+        lines.push(Line::raw(short_record(record)));
+    }
+    lines.push(blank());
+    lines.push(actions(&[("enter", "resolve"), ("d", "remove")]));
+}
+
+fn lookup_context(app: &App) -> Vec<Line<'static>> {
+    let mut lines = vec![kv("Starting zone", app.identity_name())];
+    if let Some(identity) = app.identities.get(app.identity) {
+        lines.push(Line::styled(identity.sid.to_string(), faint()));
+    }
+    lines.push(blank());
+    if let Some((name, _)) = &app.lookup {
+        lines.push(kv("Queried", name.clone()));
+        if let Some(root) = name.rsplit('.').next() {
+            if let Some((_, records, public)) = app.labels.iter().find(|(n, _, _)| n == root) {
+                lines.push(blank());
+                lines.push(kv("Local root", root));
+                lines.push(Line::styled(
+                    if *public { "published" } else { "private" },
+                    fg(if *public { OK } else { WARN }),
+                ));
+                for record in records {
+                    lines.push(Line::raw(short_record(record)));
+                }
+            }
+        }
+    } else {
+        lines.push(actions(&[("/", "enter a name")]));
+    }
+    lines
+}
+
+fn lookup_details(app: &App, lines: &mut Vec<Line<'static>>) {
+    let Some((name, result)) = &app.lookup else {
+        lines.push(note("No lookup yet. Press / and enter a TNS name."));
+        return;
+    };
+    lines.push(kv_styled("Name", name.clone(), bold()));
+    lines.push(blank());
+    for line in result.lines() {
+        let style = if line.starts_with("MATCH:") {
+            fg(OK).add_modifier(Modifier::BOLD)
+        } else if line.starts_with("MISMATCH:") || line.contains("Not found") || line.contains("failed") {
+            fg(BAD)
+        } else if line.starts_with("Expected:") || line.starts_with("Note:") {
+            fg(WARN)
+        } else if line.starts_with("Result:") || line.starts_with("Recursive") {
+            fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::styled(line.to_string(), style));
+    }
+}
+
+// ── DHT ──
 
 /// Render at most this many bytes of retrieved content.
 const DHT_PREVIEW_BYTES: usize = 4096;
 
 fn dht_details(app: &App, lines: &mut Vec<Line<'static>>) {
     let Some(op) = app.dht_ops.get(app.selected) else {
-        lines.push(section("DHT PLAYGROUND"));
-        lines.push(Line::raw(
-            "Store and fetch content-addressed records in the DHT.",
-        ));
-        lines.push(Line::raw(""));
-        lines.push(kv("p", "put text, or @path to put a file"));
-        lines.push(kv("g", "get content by its 128-char handle"));
-        lines.push(Line::raw(""));
-        lines.push(Line::styled(
-            "A handle is the decryption key plus the blob hash: whoever holds it can read the content.",
-            Style::default().fg(MUTED),
-        ));
+        lines.push(section("DHT playground"));
+        lines.push(Line::raw("Store and fetch content-addressed records in the DHT."));
+        lines.push(blank());
+        lines.push(actions(&[("p", "put text, or @path for a file"), ("g", "get by handle")]));
+        lines.push(blank());
+        lines.push(note("A handle is the decryption key plus the blob hash: whoever holds it can read the content."));
         return;
     };
     lines.push(section(op.kind));
-    lines.push(Line::styled(
-        op.note.clone(),
-        Style::default().fg(if op.ok { GREEN } else { RED }),
-    ));
+    lines.push(Line::styled(op.note.clone(), fg(if op.ok { OK } else { BAD })));
     if !op.handle.is_empty() {
-        lines.push(Line::raw(""));
-        lines.push(Line::styled(
-            "Handle (select to copy):",
-            Style::default().fg(MUTED),
-        ));
-        lines.push(Line::styled(
-            op.handle.clone(),
-            Style::default().add_modifier(Modifier::BOLD),
-        ));
-        lines.push(Line::styled(
-            "<enter> fetch this handle again from the network",
-            Style::default().fg(MUTED),
-        ));
+        lines.push(blank());
+        lines.push(note("Handle (select to copy):"));
+        lines.push(Line::styled(op.handle.clone(), bold()));
+        lines.push(blank());
+        lines.push(actions(&[("enter", "fetch again from the network")]));
     }
     let Some(data) = &op.data else { return };
-    lines.push(Line::raw(""));
-    lines.push(section("CONTENT"));
-    lines.push(kv("Size", format!("{} bytes", data.len())));
-    lines.push(Line::raw(""));
+    lines.push(blank());
+    lines.push(section("Content"));
+    lines.push(kv("Size", format_bytes(data.len() as u64)));
+    lines.push(blank());
     let shown = &data[..data.len().min(DHT_PREVIEW_BYTES)];
     let text_len = match std::str::from_utf8(shown) {
         Ok(_) => Some(shown.len()),
@@ -823,263 +1167,150 @@ fn dht_details(app: &App, lines: &mut Vec<Line<'static>>) {
         Err(_) => None,
     };
     match text_len {
-        Some(n) => lines.extend(
-            String::from_utf8_lossy(&shown[..n])
-                .lines()
-                .map(|l| Line::raw(l.to_string())),
-        ),
+        Some(n) => lines.extend(String::from_utf8_lossy(&shown[..n]).lines().map(|l| Line::raw(l.to_string()))),
         None => {
-            lines.push(Line::styled(
-                "binary · hex dump",
-                Style::default().fg(MUTED),
-            ));
+            lines.push(note("binary · hex dump"));
             for (i, chunk) in shown.chunks(16).enumerate() {
                 let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
-                let ascii: String = chunk
-                    .iter()
-                    .map(|&b| {
-                        if (0x20..0x7f).contains(&b) {
-                            b as char
-                        } else {
-                            '.'
-                        }
-                    })
-                    .collect();
-                lines.push(Line::raw(format!(
-                    "{:04x}  {:<47}  {ascii}",
-                    i * 16,
-                    hex.join(" ")
-                )));
+                let ascii: String =
+                    chunk.iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect();
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{:04x}  ", i * 16), faint()),
+                    Span::raw(format!("{:<47}  ", hex.join(" "))),
+                    Span::styled(ascii, muted()),
+                ]));
             }
         }
     }
     if data.len() > shown.len() {
-        lines.push(Line::styled(
-            format!("… {} more bytes not shown", data.len() - shown.len()),
-            Style::default().fg(MUTED),
-        ));
+        lines.push(note(format!("… {} more bytes not shown", data.len() - shown.len())));
     }
 }
 
-fn render_paragraph(
-    frame: &mut Frame,
-    area: Rect,
-    title: &str,
-    lines: Vec<Line<'static>>,
-    scroll: u16,
-) {
-    let lines_len = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(pane(title))
-            .scroll((scroll.min(lines_len.saturating_sub(1)), 0))
-            .wrap(Wrap { trim: false }),
-        area,
-    );
-}
+// ── Text prompt ──
 
-fn kv(label: &str, value: impl Into<String>) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(format!("{label}: "), Style::default().fg(MUTED)),
-        Span::styled(value.into(), Style::default().add_modifier(Modifier::BOLD)),
-    ])
-}
-
-fn section(label: &str) -> Line<'static> {
-    Line::styled(
-        format!("─ {label} ─"),
-        Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
-    )
-}
-
-/// Pack as many `<key> description` hints as fit in `width` columns, dropping
-/// from the end so the most important hints come first in `items`.
-fn hint_line(items: &[(&str, &str)], width: u16) -> Line<'static> {
-    let mut spans = vec![Span::raw(" ")];
-    let mut used = 1usize;
-    for (key, desc) in items {
-        let need = key.chars().count() + desc.chars().count() + 4;
-        if used + need > width as usize {
-            break;
-        }
-        used += need;
-        spans.push(Span::styled(
-            format!(" {key} "),
-            Style::default().fg(Color::Black).bg(MUTED),
-        ));
-        spans.push(Span::styled(
-            format!(" {desc} "),
-            Style::default().fg(MUTED),
-        ));
-    }
-    Line::from(spans)
-}
-
-fn render_input_popup(frame: &mut Frame, input: &super::Input, help_scroll: u16) {
+fn render_input_popup(frame: &mut Frame, input: &Input, help_scroll: u16) {
     let screen = frame.area();
     let width = screen.width.saturating_sub(4).min(80);
     let help = input.help();
-    let help_width = width.saturating_sub(4).max(1) as usize;
+    let help_width = width.saturating_sub(6).max(1) as usize;
     // Allow for word wrapping as well as explicit line breaks.
     let help_height = if help.is_empty() {
         0
     } else {
-        help.lines()
-            .map(|line| line.chars().count() / help_width + 2)
-            .sum::<usize>() as u16
-            + 1
+        help.lines().map(|line| line.chars().count() / help_width + 1).sum::<usize>() as u16 + 1
     };
-    let height = screen.height.min(8 + help_height);
+    let height = screen.height.min(7 + help_height);
     let area = Rect::new(
         screen.x + (screen.width - width) / 2,
         screen.y + (screen.height - height) / 2,
         width,
         height,
     );
+    let accent = if input.destructive() { BAD } else { ACCENT };
     frame.render_widget(Clear, area);
     let block = Block::bordered()
-        .title(" Input ")
+        .title(Span::styled(format!(" {} ", input.title()), fg(accent).add_modifier(Modifier::BOLD)))
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(CYAN))
-        .style(Style::default().fg(Color::White).bg(Color::Black));
-    let inner = block.inner(area);
+        .border_style(fg(accent))
+        .padding(ratatui::widgets::Padding::horizontal(1));
+    let content = block.inner(area);
     frame.render_widget(block, area);
-    let content = Rect::new(
-        inner.x + 1,
-        inner.y,
-        inner.width.saturating_sub(2),
-        inner.height,
-    );
     frame.render_widget(
-        Paragraph::new(input.label())
-            .style(Style::default().fg(CYAN).add_modifier(Modifier::BOLD))
-            .wrap(Wrap { trim: false }),
-        Rect {
-            height: 2,
-            ..content
-        },
+        Paragraph::new(input.label()).style(bold()).wrap(Wrap { trim: false }),
+        Rect { y: content.y + 1, height: 1, ..content },
     );
     let field = Rect::new(content.x, content.y + 2, content.width, 1);
     // Reserve a cell for the cursor and scroll long values by terminal columns.
     let text = super::input_text(input);
+    let prompt = "› ";
+    let room = field.width.saturating_sub(prompt.len() as u16 + 1) as usize;
     let mut start = text.len();
     let mut used = 0;
     for (index, ch) in text.char_indices().rev() {
         let width = Span::raw(ch.to_string()).width();
-        if used + width > field.width.saturating_sub(1) as usize {
+        if used + width > room {
             break;
         }
         start = index;
         used += width;
     }
     frame.render_widget(
-        Paragraph::new(&text[start..]).style(Style::default().fg(Color::White).bg(Color::DarkGray)),
+        Paragraph::new(Line::from(vec![
+            Span::styled(prompt, fg(accent).add_modifier(Modifier::BOLD)),
+            Span::raw(text[start..].to_string()),
+        ])),
         field,
     );
-    frame.set_cursor_position((field.x + used as u16, field.y));
+    frame.set_cursor_position((field.x + 2 + used as u16, field.y));
     frame.render_widget(
         Paragraph::new(if help.is_empty() {
-            "Enter: confirm · Esc: cancel"
+            "enter confirm   esc cancel"
         } else {
-            "Enter: confirm · Esc: cancel · PgUp/Dn: help"
+            "enter confirm   esc cancel   PgUp/Dn help"
         })
-            .style(Style::default().fg(MUTED))
-            .wrap(Wrap { trim: false }),
-        Rect::new(
-            content.x,
-            content.y + 4,
-            content.width,
-            1,
-        ),
+        .style(faint()),
+        Rect::new(content.x, content.y + 4, content.width, 1),
     );
     if !help.is_empty() && content.height > 6 {
         frame.render_widget(
             Paragraph::new(help)
-                .style(Style::default().fg(MUTED))
+                .style(muted())
                 .scroll((help_scroll.min(help_height.saturating_sub(2)), 0))
                 .wrap(Wrap { trim: false }),
-            Rect::new(
-                content.x,
-                content.y + 6,
-                content.width,
-                content.height.saturating_sub(6),
-            ),
+            Rect::new(content.x, content.y + 6, content.width, content.height.saturating_sub(6)),
         );
     }
-}
-
-fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let contextual: &[(&str, &str)] = match app.tab {
-        NODE => &[("i", "zone")],
-        ROUTING => &[("↑↓", "select route")],
-        SERVICES => &[("enter", "check"), ("e", "edit"), ("R", "reload")],
-        TNS => &[("enter", "resolve"), ("a", "add"), ("d", "remove")],
-        DHT => &[("p", "put"), ("g", "get"), ("enter", "re-get")],
-        _ => &[("/", "lookup"), ("i", "zone")],
-    };
-    let global: &[(&str, &str)] = &[
-        ("q", "quit"),
-        ("r", "refresh"),
-        ("←→", "tabs"),
-        ("1-6", "jump"),
-        ("↑↓", "select"),
-        ("PgUp/Dn", "scroll"),
-    ];
-    let row = |n: u16| Rect {
-        y: area.y + n,
-        height: 1,
-        ..area
-    };
-    if area.height >= 3 {
-        frame.render_widget(Paragraph::new(hint_line(contextual, area.width)), row(0));
-        frame.render_widget(Paragraph::new(hint_line(global, area.width)), row(1));
-    } else {
-        let all: Vec<_> = contextual.iter().chain(global).copied().collect();
-        frame.render_widget(Paragraph::new(hint_line(&all, area.width)), row(0));
-    }
-    let (message, style) = if app.message.is_empty() {
-        (" Ready".to_string(), Style::default().fg(MUTED))
-    } else {
-        let bad = app.message.contains("failed")
-            || app.message.contains("Invalid")
-            || app.message.contains("not found");
-        (
-            format!(" {}", app.message),
-            Style::default().fg(if bad { RED } else { GREEN }),
-        )
-    };
-    frame.render_widget(Paragraph::new(message).style(style), row(area.height - 1));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn rendered(terminal: &Terminal<TestBackend>) -> String {
+        terminal.backend().buffer().content().iter().map(|cell| cell.symbol()).collect()
+    }
 
     #[test]
     fn record_value_popup_shows_example_and_controls() {
-        use ratatui::{backend::TestBackend, Terminal};
-
         for kind in ["identity", "zone", "vhost", "alias", "text"] {
             let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-            let input = super::super::Input::SetValue {
-                name: "example".into(),
-                kind: kind.into(),
-                value: String::new(),
-            };
-            terminal
-                .draw(|frame| render_input_popup(frame, &input, 0))
-                .unwrap();
-            let rendered = terminal
-                .backend()
-                .buffer()
-                .content()
-                .iter()
-                .map(|cell| cell.symbol())
-                .collect::<String>();
+            let input = Input::SetValue { name: "example".into(), kind: kind.into(), value: String::new() };
+            terminal.draw(|frame| render_input_popup(frame, &input, 0)).unwrap();
+            let rendered = rendered(&terminal);
             assert!(rendered.contains("Example:"), "{kind}: {rendered}");
             assert!(rendered.contains("Format:"), "{kind}: {rendered}");
-            assert!(rendered.contains("Enter: confirm"), "{kind}: {rendered}");
+            assert!(rendered.contains("enter confirm"), "{kind}: {rendered}");
         }
+    }
+
+    #[test]
+    fn identity_form_renders_fields_and_warns_on_downgrade() {
+        let mut form = IdentityForm::create();
+        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        terminal.draw(|frame| render_identity_form(frame, &form)).unwrap();
+        let text = rendered(&terminal);
+        for want in ["New identity", "Name", "Preset", "Hidden", "Intro points", "Outbound hops", "Create identity"] {
+            assert!(text.contains(want), "missing {want}: {text}");
+        }
+
+        form.editing = Some(("svc".into(), PrivacyLevel::Hidden { intro_points: 3 }, 3));
+        form.hidden = false;
+        form.confirmed = true;
+        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        terminal.draw(|frame| render_identity_form(frame, &form)).unwrap();
+        let text = rendered(&terminal);
+        assert!(text.contains("This reduces anonymity"), "{text}");
+        assert!(text.contains("Apply anyway"), "{text}");
+        assert!(!text.contains("Intro points"), "public identities have no intro points");
+    }
+
+    #[test]
+    fn small_form_still_fits_the_screen() {
+        let form = IdentityForm::create();
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        terminal.draw(|frame| render_identity_form(frame, &form)).unwrap();
     }
 
     #[test]
@@ -1090,5 +1321,12 @@ mod tests {
         let (a, b) = panel_areas(Rect::new(0, 0, 60, 20));
         assert_eq!(a.x, b.x);
         assert!(a.y < b.y);
+    }
+
+    #[test]
+    fn byte_counts_read_naturally() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1.5 KiB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MiB");
     }
 }
