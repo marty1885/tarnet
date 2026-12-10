@@ -373,6 +373,11 @@ pub trait ServiceApi: Send + Sync {
     /// Returns the default ServiceId if the input is empty or "default".
     async fn resolve_identity(&self, label_or_sid: &str) -> ApiResult<ServiceId>;
 
+    /// Resolve a named local identity for clients that do not own throwaway identities.
+    async fn resolve_named_identity(&self, label_or_sid: &str) -> ApiResult<ServiceId> {
+        self.resolve_identity(label_or_sid).await
+    }
+
     // ── Circuit connections (onion-routed, tunnel-encrypted) ──
 
     /// Connect to a remote service. Builds an onion circuit, establishes a tunnel,
@@ -393,9 +398,10 @@ pub trait ServiceApi: Send + Sync {
         port: &str,
         source_identity: Option<ServiceId>,
     ) -> ApiResult<Connection> {
-        // Default implementation ignores source_identity.
-        let _ = source_identity;
-        self.connect(service_id, mode, port).await
+        match source_identity {
+            None => self.connect(service_id, mode, port).await,
+            Some(_) => Err(ApiError::Protocol("connecting as an identity not supported".into())),
+        }
     }
 
     /// Listen for incoming connections on the given ServiceId and port.
@@ -613,6 +619,26 @@ pub trait ServiceApi: Send + Sync {
         scheme: crate::types::IdentityScheme,
     ) -> ApiResult<ServiceId>;
 
+    /// Create a rooted identity whose certificate is signed by `roots` and
+    /// names one everyday key per `signing` algorithm (ids from
+    /// [`crate::bundle::algo`]). Empty lists take the defaults. The daemon
+    /// refuses algorithms its trust policy doesn't trust for the role.
+    async fn create_identity_with_keys(
+        &self,
+        label: &str,
+        privacy: crate::types::PrivacyLevel,
+        outbound_hops: u8,
+        roots: &[u32],
+        signing: &[u32],
+    ) -> ApiResult<ServiceId> {
+        if roots.is_empty() && signing.is_empty() {
+            return self
+                .create_identity(label, privacy, outbound_hops, crate::types::IdentityScheme::Rooted)
+                .await;
+        }
+        Err(ApiError::Protocol("choosing identity algorithms is not supported".into()))
+    }
+
     /// List all identities: (label, service_id, privacy, outbound_hops, scheme, signing_algo, kem_algo).
     async fn list_identities(
         &self,
@@ -695,6 +721,21 @@ pub trait ServiceApi: Send + Sync {
     ) -> ApiResult<Connection> {
         let _ = peer_hint;
         self.connect_as(service_id, mode, port, None).await
+    }
+
+    /// Connect with a routing hint and an optional explicit source identity.
+    async fn connect_via_as(
+        &self,
+        service_id: ServiceId,
+        mode: PortMode,
+        port: &str,
+        peer_hint: Option<PeerId>,
+        source: Option<ServiceId>,
+    ) -> ApiResult<Connection> {
+        match source {
+            None => self.connect_via(service_id, mode, port, peer_hint).await,
+            Some(_) => self.connect_as(service_id, mode, port, source).await,
+        }
     }
 
     // ── Resource pools (virtual clusters) ──

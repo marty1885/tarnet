@@ -1037,7 +1037,7 @@ mod tests {
         };
         put.signature = kp.sign(&put.signable_bytes());
 
-        assert!(identity::verify_signed(
+        assert!(identity::verify_peer(
             identity::SignedBy::Peer(&put.signer),
             Some(put.signer_algo),
             &put.signer_pubkey,
@@ -1090,7 +1090,7 @@ mod tests {
             "signer_pubkey must match signer PeerId"
         );
         assert!(
-            identity::verify_signed(
+            identity::verify_peer(
                 identity::SignedBy::Peer(&forwarded_put.signer),
                 Some(algo as u8),
                 &forwarded_put.signer_pubkey,

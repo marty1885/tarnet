@@ -1191,9 +1191,9 @@ mod tests {
             hidden_sid,
             PrivacyLevel::Hidden { intro_points: 3 },
             2,
-            IdentityScheme::Ed25519,
-            SigningAlgo::Ed25519,
-            KemAlgo::MlkemX25519,
+            IdentityScheme::Rooted,
+            SigningAlgo::Rooted,
+            KemAlgo::MlKem1024P521,
         )]));
 
         let svc = make_service("myblog", Some("hidden-blog"), None);
@@ -1223,9 +1223,9 @@ mod tests {
             public_sid,
             PrivacyLevel::Public,
             1,
-            IdentityScheme::Ed25519,
-            SigningAlgo::Ed25519,
-            KemAlgo::MlkemX25519,
+            IdentityScheme::Rooted,
+            SigningAlgo::Rooted,
+            KemAlgo::MlKem1024P521,
         )]));
 
         let svc = make_service("mysite", None, None);
@@ -1251,9 +1251,9 @@ mod tests {
             public_sid,
             PrivacyLevel::Public,
             1,
-            IdentityScheme::Ed25519,
-            SigningAlgo::Ed25519,
-            KemAlgo::MlkemX25519,
+            IdentityScheme::Rooted,
+            SigningAlgo::Rooted,
+            KemAlgo::MlKem1024P521,
         )]));
 
         let svc = make_service("blog", None, Some("blog"));
@@ -1272,9 +1272,9 @@ mod tests {
             public_sid,
             PrivacyLevel::Public,
             1,
-            IdentityScheme::Ed25519,
-            SigningAlgo::Ed25519,
-            KemAlgo::MlkemX25519,
+            IdentityScheme::Rooted,
+            SigningAlgo::Rooted,
+            KemAlgo::MlKem1024P521,
         )]));
 
         let mut svc = make_service("blog", None, Some("blog"));
@@ -1299,9 +1299,9 @@ mod tests {
             public_sid,
             PrivacyLevel::Public,
             1,
-            IdentityScheme::Ed25519,
-            SigningAlgo::Ed25519,
-            KemAlgo::MlkemX25519,
+            IdentityScheme::Rooted,
+            SigningAlgo::Rooted,
+            KemAlgo::MlKem1024P521,
         )]));
 
         let svc = make_service("blog", None, Some("blog"));
@@ -1324,9 +1324,9 @@ mod tests {
             self_sid,
             PrivacyLevel::Public,
             1,
-            IdentityScheme::Ed25519,
-            SigningAlgo::Ed25519,
-            KemAlgo::MlkemX25519,
+            IdentityScheme::Rooted,
+            SigningAlgo::Rooted,
+            KemAlgo::MlKem1024P521,
         )]));
 
         let mut svc = make_service("relay", None, Some("relay"));
@@ -1356,18 +1356,18 @@ mod tests {
                 public_sid,
                 PrivacyLevel::Public,
                 1,
-                IdentityScheme::Ed25519,
-                SigningAlgo::Ed25519,
-                KemAlgo::MlkemX25519,
+                IdentityScheme::Rooted,
+                SigningAlgo::Rooted,
+                KemAlgo::MlKem1024P521,
             ),
             (
                 "secret".into(),
                 hidden_sid,
                 PrivacyLevel::Hidden { intro_points: 2 },
                 3,
-                IdentityScheme::Ed25519,
-                SigningAlgo::Ed25519,
-                KemAlgo::MlkemX25519,
+                IdentityScheme::Rooted,
+                SigningAlgo::Rooted,
+                KemAlgo::MlKem1024P521,
             ),
         ]));
 
@@ -1395,9 +1395,9 @@ mod tests {
             sid,
             PrivacyLevel::Public,
             1,
-            IdentityScheme::Ed25519,
-            SigningAlgo::Ed25519,
-            KemAlgo::MlkemX25519,
+            IdentityScheme::Rooted,
+            SigningAlgo::Rooted,
+            KemAlgo::MlKem1024P521,
         )]));
 
         let mut svc = make_service("nopub", None, None);

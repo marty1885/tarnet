@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex, Semaphore};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
@@ -14,6 +15,21 @@ use crate::types::{Error, Result};
 
 const MAX_PENDING_UPGRADES: usize = 64;
 const UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Messages read ahead of the link per connection. With the size cap below,
+/// a connection pins at most about 1 MB before anyone has authenticated.
+const READ_AHEAD: usize = 16;
+
+/// Nothing above the link sends a WebSocket message larger than one link
+/// frame. tungstenite's defaults (64 MB messages, 16 MB frames) would let an
+/// unauthenticated peer make us buffer that much per message before the
+/// link layer could refuse it.
+fn ws_config() -> WebSocketConfig {
+    WebSocketConfig {
+        max_message_size: Some(crate::link::MAX_LINK_FRAME),
+        max_frame_size: Some(crate::link::MAX_LINK_FRAME),
+        ..WebSocketConfig::default()
+    }
+}
 
 /// WebSocket transport — uses binary WebSocket frames for message delivery.
 /// WebSocket handles framing natively, so no length-prefix is needed.
@@ -22,6 +38,7 @@ pub struct WsTransport {
     rx: Mutex<mpsc::Receiver<Vec<u8>>>,
     reader: tokio::task::JoinHandle<()>,
     writer: tokio::task::JoinHandle<()>,
+    remote: Option<std::net::IpAddr>,
 }
 
 impl WsTransport {
@@ -32,7 +49,7 @@ impl WsTransport {
     {
         let (mut sink, mut stream) = ws.split();
         let (write_tx, mut write_rx) = mpsc::channel::<Vec<u8>>(64);
-        let (read_tx, read_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (read_tx, read_rx) = mpsc::channel::<Vec<u8>>(READ_AHEAD);
 
         let writer = tokio::spawn(async move {
             while let Some(data) = write_rx.recv().await {
@@ -61,6 +78,7 @@ impl WsTransport {
             rx: Mutex::new(read_rx),
             reader,
             writer,
+            remote: None,
         }
     }
 }
@@ -74,6 +92,10 @@ impl Drop for WsTransport {
 
 #[async_trait]
 impl Transport for WsTransport {
+    fn remote_ip(&self) -> Option<std::net::IpAddr> {
+        self.remote
+    }
+
     async fn send(&self, data: &[u8]) -> Result<()> {
         self.tx
             .send(data.to_vec())
@@ -150,7 +172,9 @@ impl WsDiscovery {
                             let result = tokio::time::timeout(UPGRADE_TIMEOUT, async {
                                 let ws = ws_accept(stream, &path).await?;
                                 if let Ok(slot) = tx.reserve().await {
-                                    let transport: Box<dyn Transport> = Box::new(WsTransport::wrap(ws));
+                                    let mut ws = WsTransport::wrap(ws);
+                                    ws.remote = Some(peer_addr.ip());
+                                    let transport: Box<dyn Transport> = Box::new(ws);
                                     slot.send(transport);
                                 }
                                 Ok::<(), Error>(())
@@ -190,7 +214,7 @@ impl WsDiscovery {
 /// Perform WebSocket upgrade with path validation.
 async fn ws_accept(stream: TcpStream, expected_path: &str) -> Result<WebSocketStream<TcpStream>> {
     let expected = expected_path.to_string();
-    tokio_tungstenite::accept_hdr_async(
+    tokio_tungstenite::accept_hdr_async_with_config(
         stream,
         |req: &tokio_tungstenite::tungstenite::http::Request<()>, resp| {
             if req.uri().path() != expected {
@@ -201,6 +225,7 @@ async fn ws_accept(stream: TcpStream, expected_path: &str) -> Result<WebSocketSt
             }
             Ok(resp)
         },
+        Some(ws_config()),
     )
     .await
     .map_err(|e| Error::Wire(format!("WebSocket handshake: {}", e)))
@@ -253,7 +278,7 @@ async fn ws_connect(addr: &str) -> Result<Box<dyn Transport>> {
     if !addr.starts_with("ws://") && !addr.starts_with("wss://") {
         return Err(Error::Wire("not a WebSocket URL".into()));
     }
-    let (ws, _) = tokio_tungstenite::connect_async(addr)
+    let (ws, _) = tokio_tungstenite::connect_async_with_config(addr, Some(ws_config()), false)
         .await
         .map_err(|e| match e {
             tokio_tungstenite::tungstenite::Error::Http(response) => Error::Protocol(format!(
@@ -307,5 +332,30 @@ mod tests {
         .expect("stalled upgrade stayed open")
         .unwrap();
         assert_eq!(bytes_read, 0);
+    }
+
+    /// A peer using tungstenite's defaults can send 64 MB messages. We accept
+    /// a full link frame and close the connection on anything larger, before
+    /// buffering it.
+    #[tokio::test]
+    async fn messages_larger_than_a_link_frame_close_the_connection() {
+        let discovery = WsDiscovery::bind("127.0.0.1:0", "/tarnet".into()).await.unwrap();
+        let url = format!("ws://{}/tarnet", discovery.local_addr());
+        let (client, server) = tokio::join!(tokio_tungstenite::connect_async(url), discovery.accept());
+        let (mut client, _) = client.unwrap();
+        let server = server.unwrap();
+        // Room for the oversized message, so only the transport's cap can
+        // refuse it, not the caller's buffer.
+        let mut buf = vec![0u8; 2 * crate::link::MAX_LINK_FRAME];
+
+        client.send(Message::Binary(vec![7; crate::link::MAX_LINK_FRAME])).await.unwrap();
+        let n = server.recv(&mut buf).await.unwrap();
+        assert_eq!(n, crate::link::MAX_LINK_FRAME);
+
+        client.send(Message::Binary(vec![7; crate::link::MAX_LINK_FRAME + 1])).await.unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(2), server.recv(&mut buf))
+            .await
+            .expect("oversized message neither delivered nor refused");
+        assert!(r.is_err(), "oversized message was delivered");
     }
 }

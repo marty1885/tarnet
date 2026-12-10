@@ -2,10 +2,16 @@
 name = "tarnet-pq"
 version = "0.1.0"
 edition = "2021"
-description = "Non-generic wrappers over the post-quantum primitives tarnet uses, so they compile optimised in every profile"
+description = "Non-generic wrappers over the signature and KEM primitives tarnet uses, so they compile optimised in every profile"
 
 [dependencies]
 ml-kem = { version = "0.3.3", features = ["zeroize", "hazmat"] }
-ml-dsa = "0.1.1"
-slh-dsa = "=0.2.0-rc.5"
+ml-dsa = "0.1.2"
+slh-dsa = "=0.2.0"
+p521 = { version = "0.13.3", default-features = false, features = ["ecdsa", "ecdh", "arithmetic"] }
+ecdsa_core = { package = "ecdsa", version = "0.16", default-features = false }
+elliptic-curve = { version = "0.13", default-features = false, features = ["arithmetic"] }
 zeroize = "1"
+sha2 = "0.10"
+rand_core = "0.6"
+rand_chacha = "0.3"

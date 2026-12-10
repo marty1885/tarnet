@@ -13,14 +13,14 @@ This makes names **subjective** - your `alice` and someone else's `alice` can po
 ## Privacy
 
 Published labels are stored as independent encrypted records in four DHT
-locations. Their outer signatures use blinded Ed25519 keys, so a node handling
+locations. Their outer signatures use blinded P-521 keys, so a node handling
 a label record does not receive its zone's public key, SID, label, or record
-values. Readers decrypt and check the full identity signature, including Falcon
-for hybrid identities. There is no uploaded directory of the zone's labels.
+values. Readers decrypt and check the identity's post-quantum signature.
+There is no uploaded directory of the zone's labels.
 
 Your addresses remain `label.<ServiceId>`. On the first lookup in a zone, the
-resolver fetches a small public-key descriptor and checks that its complete key
-hashes to the SID. The descriptor's storage nodes learn that SID and can guess
+resolver fetches a public-key descriptor, which carries the identity's
+certificate, and checks that its complete key hashes to the SID. The descriptor's storage nodes learn that SID and can guess
 labels, just like anyone else who knows it. Public keys can then be cached.
 
 Anyone who knows your SID and guesses a label such as `@`, `ssh`, or `www` can
@@ -32,7 +32,7 @@ activity. Ephemeral reply-routing tokens do not conceal all traffic patterns.
 Storage checks a cheap ECC signature and a hash puzzle, and retains bounded
 candidate history. Independent placements and source budgets mitigate squatting
 and flooding. A quantum attacker who breaks ECC may disrupt availability;
-readers still reject records without the required Falcon signature. See the
+readers still reject records without the identity's post-quantum signature. See the
 [TNS protocol](../spec/tns.md) for the security boundary.
 
 ## Record Types

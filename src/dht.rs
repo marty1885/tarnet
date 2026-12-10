@@ -293,6 +293,66 @@ fn sign_record(
     }
 }
 
+/// Why an inbound record was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rejected {
+    /// The record is invalid (reason, suitable for logging).
+    Invalid(&'static str),
+    /// Signed by a rooted identity whose certificate this node doesn't have.
+    /// The node that sent the record must serve it (link `CertRequest`).
+    NeedCert(tarnet_api::bundle::RootedRef),
+}
+
+impl From<&'static str> for Rejected {
+    fn from(why: &'static str) -> Self {
+        Self::Invalid(why)
+    }
+}
+
+impl Rejected {
+    /// A short reason, for logging and for callers that treat a missing
+    /// certificate as a failure.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::Invalid(why) => why,
+            Self::NeedCert(_) => "signer's certificate unknown",
+        }
+    }
+}
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason())
+    }
+}
+
+/// A ZoneKey descriptor's value: a rooted identity's certificate (the one
+/// its reference names, accepted into `certs` here), or the marker for a
+/// direct identity.
+fn check_zone_key(value: &[u8], signer_pubkey: &[u8], certs: &crate::identity::CertStore) -> std::result::Result<(), Rejected> {
+    use tarnet_api::bundle::Signer;
+    match Signer::parse(signer_pubkey) {
+        Some(Signer::Rooted(r)) => {
+            if tarnet_api::cert::cert_id(value) != r.cert_id {
+                return Err("zone descriptor doesn't carry its signer's certificate".into());
+            }
+            certs.insert(value).map_err(|e| match e {
+                crate::identity::CertError::Stale => Rejected::Invalid("zone descriptor certificate superseded"),
+                crate::identity::CertError::Conflict => Rejected::Invalid("zone descriptor certificate conflicts"),
+                _ => Rejected::Invalid("invalid zone descriptor certificate"),
+            })?;
+            Ok(())
+        }
+        Some(Signer::Bundle(b)) if b.kind == tarnet_api::bundle::Kind::Direct => {
+            if value != crate::tns::publication::KEY_MARKER {
+                return Err("invalid TNS public key descriptor".into());
+            }
+            Ok(())
+        }
+        _ => Err("zone descriptor not signed by an identity".into()),
+    }
+}
+
 /// The single gate every inbound signed record must pass before it is trusted or
 /// stored. Returns `Err(reason)` (suitable for logging) when the record must be
 /// dropped.
@@ -312,13 +372,14 @@ pub fn verify_incoming_record(
     signer_algo: u8,
     signer_pubkey: &[u8],
     signature: &[u8],
-) -> std::result::Result<(), &'static str> {
+    certs: &crate::identity::CertStore,
+) -> std::result::Result<(), Rejected> {
     if record_type == RecordType::ZoneRoot {
-        return Err("legacy TNS zone roots are disabled");
+        return Err("legacy TNS zone roots are disabled".into());
     }
     if record_type == RecordType::TnsLabel {
         if value.len() > crate::tns::publication::MAX_VALUE_BYTES {
-            return Err("TNS candidate exceeds the publication limit");
+            return Err("TNS candidate exceeds the publication limit".into());
         }
         // Candidate ids name immutable ciphertext, not the signing key.
         // Keep this exception confined to the explicit TNS admission gate.
@@ -334,10 +395,10 @@ pub fn verify_incoming_record(
             expires: Instant::now(),
             stored_at: Instant::now(),
         };
-        return crate::tns::publication::verify_envelope(&record);
+        return Ok(crate::tns::publication::verify_envelope(&record)?);
     }
-    if record_type == RecordType::ZoneKey && value != crate::tns::publication::KEY_MARKER {
-        return Err("invalid TNS public key descriptor");
+    if record_type == RecordType::ZoneKey {
+        check_zone_key(value, signer_pubkey, certs)?;
     }
     if record_type == RecordType::Content {
         // These fields participate in storage identity and watch deduplication.
@@ -348,16 +409,16 @@ pub fn verify_incoming_record(
             || !signer_pubkey.is_empty()
             || !signature.is_empty()
         {
-            return Err("noncanonical unsigned content metadata");
+            return Err("noncanonical unsigned content metadata".into());
         }
         // Unsigned but self-certifying: the blob's hash fixes its key.
         if content_key_of_blob(value).as_bytes() != key {
-            return Err("content not stored at its own key");
+            return Err("content not stored at its own key".into());
         }
         return Ok(());
     }
     if signer_pubkey.is_empty() {
-        return Err("missing signer pubkey");
+        return Err("missing signer pubkey".into());
     }
     // Public-key descriptors must live at the hash of their own
     // signer's ServiceId. This is the anti-flood / anti-squat invariant: a
@@ -367,7 +428,7 @@ pub fn verify_incoming_record(
     if record_type.is_self_addressed() {
         let expected = zone_key(&ServiceId::from_signing_pubkey(signer_pubkey));
         if expected.as_bytes() != key {
-            return Err("self-addressed record not stored at its own key");
+            return Err("self-addressed record not stored at its own key".into());
         }
     }
     // Hellos are identity-addressed: every hello this node mints lives at
@@ -375,19 +436,21 @@ pub fn verify_incoming_record(
     // stops anyone stacking hellos at another peer's key to crowd its real one
     // out (the store also never evicts a hello for other records at its key).
     if record_type == RecordType::Hello && identity_address_key(signer).as_bytes() != key {
-        return Err("hello not stored at its signer's identity key");
+        return Err("hello not stored at its signer's identity key".into());
     }
     let signable = record_signable(key, record_type, sequence, value);
-    if !crate::identity::verify_signed(
-        crate::identity::SignedBy::Peer(signer),
+    match crate::identity::check_signed(
+        certs,
+        crate::identity::SignedBy::Signer(&signer.0),
         Some(signer_algo),
         signer_pubkey,
         &signable,
         signature,
     ) {
-        return Err("not signed by its signer");
+        crate::identity::Verdict::Valid => Ok(()),
+        crate::identity::Verdict::Invalid => Err("not signed by its signer".into()),
+        crate::identity::Verdict::NeedCert(r) => Err(Rejected::NeedCert(r)),
     }
-    Ok(())
 }
 
 /// A [`DhtRecord`] that is safe to store: it either passed the trust gate
@@ -408,7 +471,13 @@ impl VerifiedRecord {
     /// [`verify_incoming_record`]; returns `Err(reason)` (suitable for logging)
     /// when the record must be dropped. This is the ONLY way an inbound,
     /// attacker-influenced record can become storable.
-    pub fn verify_incoming(record: DhtRecord) -> std::result::Result<Self, &'static str> {
+    pub fn verify_incoming(record: DhtRecord, certs: &crate::identity::CertStore) -> std::result::Result<Self, &'static str> {
+        Self::check_incoming(record, certs).map_err(|e| e.reason())
+    }
+
+    /// [`verify_incoming`](Self::verify_incoming), telling a missing
+    /// certificate apart from an invalid record.
+    pub fn check_incoming(record: DhtRecord, certs: &crate::identity::CertStore) -> std::result::Result<Self, Rejected> {
         verify_incoming_record(
             record.key.as_bytes(),
             record.record_type,
@@ -418,6 +487,7 @@ impl VerifiedRecord {
             record.signer_algo,
             &record.signer_pubkey,
             &record.signature,
+            certs,
         )?;
         Ok(Self(record))
     }
@@ -497,29 +567,15 @@ impl VerifiedRecord {
         ))
     }
 
-    /// A small public-key bootstrap descriptor with no label data.
+    /// An identity's descriptor at `zone_key(sid)`: its certificate (rooted
+    /// identities; how any node learns it), or a marker (direct identities).
     pub fn new_zone_key(zone_keypair: &Keypair, sequence: u64, ttl: Duration) -> Self {
         let key = zone_key(&zone_keypair.identity.service_id());
-        Self(sign_record(
-            zone_keypair,
-            key,
-            RecordType::ZoneKey,
-            sequence,
-            crate::tns::publication::KEY_MARKER.to_vec(),
-            ttl,
-        ))
-    }
-
-    /// Migration adapter: publishes ONLY the public-key marker. The former
-    /// whole-zone payload is deliberately discarded and is never uploaded.
-    #[deprecated(note = "whole-zone publication was removed; use new_zone_key for bootstrap and tns::publish for labels")]
-    pub fn new_zone_root(
-        zone_keypair: &Keypair,
-        _legacy_value: &[u8],
-        sequence: u64,
-        ttl: Duration,
-    ) -> Self {
-        Self::new_zone_key(zone_keypair, sequence, ttl)
+        let value = match zone_keypair.identity.signing.cert() {
+            Some(c) => c.bytes.clone(),
+            None => crate::tns::publication::KEY_MARKER.to_vec(),
+        };
+        Self(sign_record(zone_keypair, key, RecordType::ZoneKey, sequence, value, ttl))
     }
 
     /// Mint a Hello record at the identity-addressed key for `identity`. The
@@ -548,8 +604,9 @@ impl VerifiedRecord {
     /// Build and verify a record from an inbound [`DhtPutMsg`](crate::wire::DhtPutMsg).
     pub fn from_put_msg(
         put: &crate::wire::DhtPutMsg,
-    ) -> std::result::Result<Self, &'static str> {
-        Self::verify_incoming(DhtRecord {
+        certs: &crate::identity::CertStore,
+    ) -> std::result::Result<Self, Rejected> {
+        Self::check_incoming(DhtRecord {
             key: DhtId(put.key),
             record_type: put.record_type,
             sequence: put.sequence,
@@ -560,7 +617,7 @@ impl VerifiedRecord {
             expires: expires_in(clamp_ttl(put.record_type, put.ttl)),
             stored_at: Instant::now(),
             signature: put.signature.clone(),
-        })
+        }, certs)
     }
 
     /// Build and verify a record from an inbound
@@ -568,8 +625,9 @@ impl VerifiedRecord {
     pub fn from_response_record(
         key: DhtId,
         rec: &crate::wire::DhtResponseRecord,
-    ) -> std::result::Result<Self, &'static str> {
-        Self::verify_incoming(DhtRecord {
+        certs: &crate::identity::CertStore,
+    ) -> std::result::Result<Self, Rejected> {
+        Self::check_incoming(DhtRecord {
             key,
             record_type: rec.record_type,
             sequence: rec.sequence,
@@ -580,7 +638,7 @@ impl VerifiedRecord {
             expires: expires_in(clamp_ttl(rec.record_type, rec.ttl)),
             stored_at: Instant::now(),
             signature: rec.signature.clone(),
-        })
+        }, certs)
     }
 
     /// Borrow the inner record (e.g. to persist it).
@@ -861,14 +919,19 @@ impl DhtStore {
     /// A store mirrored in `db`, loaded from it. Rows the store no longer
     /// admits (expired, failing verification, over the limits, or written
     /// under a clock that has since gone back) are deleted.
-    pub fn open(local_peer: &PeerId, limits: StorageLimits, db: std::sync::Arc<crate::state::StateDb>) -> Self {
+    pub fn open(
+        local_peer: &PeerId,
+        limits: StorageLimits,
+        db: std::sync::Arc<crate::state::StateDb>,
+        certs: &crate::identity::CertStore,
+    ) -> Self {
         let mut store = Self::with_limits(local_peer, limits);
         if let Err(e) = db.delete_expired_dht_records() {
             log::warn!("Failed to delete expired DHT records: {}", e);
         }
         let rows = db.load_dht_records().unwrap_or_default();
         store.db = Some(db);
-        store.import_records(rows);
+        store.import_records(rows, certs);
         store
     }
 
@@ -1228,7 +1291,12 @@ impl DhtStore {
     /// corruption or tampering): signed fields round-trip faithfully, so a
     /// record that passed when first accepted passes again. Rows no longer
     /// stored are deleted from the mirror.
-    pub fn import_records(&mut self, records: Vec<PersistedRecord>) {
+    pub fn import_records(&mut self, records: Vec<PersistedRecord>, certs: &crate::identity::CertStore) {
+        // Descriptors first: they carry the certificates the other records'
+        // rooted signers need.
+        let (mut records, rest): (Vec<_>, Vec<_>) =
+            records.into_iter().partition(|r| RecordType::from_u8(r.record_type) == RecordType::ZoneKey);
+        records.extend(rest);
         for row in records {
             let (key, signer) = (row.key, row.signer);
             // Each record comes back with who handed it to us: a replica a
@@ -1236,7 +1304,7 @@ impl DhtStore {
             // republished as ours.
             let stored = match row.into_stored() {
                 None => false,
-                Some((live, source)) => match VerifiedRecord::verify_incoming(live) {
+                Some((live, source)) => match VerifiedRecord::verify_incoming(live, certs) {
                     Ok(verified) => self.put_record(verified, source).stored,
                     Err(reason) => {
                         log::warn!("dropping persisted DHT record on load: {}", reason);
@@ -2013,7 +2081,7 @@ mod tests {
     fn verify_incoming_accepts_genuine_signed_record() {
         let kp = Keypair::generate();
         let rec = signed_record(&kp, DhtId([0x01; 64]), RecordType::SignedContent, 1, b"payload".to_vec());
-        assert!(VerifiedRecord::verify_incoming(rec).is_ok());
+        assert!(VerifiedRecord::verify_incoming(rec, &crate::identity::CertStore::new()).is_ok());
     }
 
     #[test]
@@ -2024,7 +2092,7 @@ mod tests {
         let mut rec = signed_record(&kp, DhtId([0x02; 64]), RecordType::SignedContent, 1, b"x".to_vec());
         rec.signer_pubkey = Vec::new();
         assert_eq!(
-            VerifiedRecord::verify_incoming(rec).err(),
+            VerifiedRecord::verify_incoming(rec, &crate::identity::CertStore::new()).err(),
             Some("missing signer pubkey")
         );
     }
@@ -2038,7 +2106,7 @@ mod tests {
         let mut rec = signed_record(&attacker, DhtId([0x03; 64]), RecordType::SignedContent, 1, b"x".to_vec());
         rec.signer = victim.peer_id();
         assert_eq!(
-            VerifiedRecord::verify_incoming(rec).err(),
+            VerifiedRecord::verify_incoming(rec, &crate::identity::CertStore::new()).err(),
             Some("not signed by its signer")
         );
     }
@@ -2047,10 +2115,10 @@ mod tests {
     fn zone_root_accepts_owner_at_self_address() {
         // A zone root signed by the zone key and stored at zone_key(its sid)
         // passes the gate — the legitimate publish path.
-        let zone = Keypair::generate();
+        let zone = Keypair::generate_throwaway();
         let key = zone_key(&zone.identity.service_id());
         let rec = signed_record(&zone, key, RecordType::ZoneKey, 1, crate::tns::publication::KEY_MARKER.to_vec());
-        assert!(VerifiedRecord::verify_incoming(rec).is_ok());
+        assert!(VerifiedRecord::verify_incoming(rec, &crate::identity::CertStore::new()).is_ok());
     }
 
     #[test]
@@ -2060,13 +2128,13 @@ mod tests {
         // their OWN key. The gate rejects it — the location is writable only by
         // the holder of the zone key, so there is no foreign-signer record to
         // accumulate and no per-key eviction race (Finding 1, closed).
-        let victim = Keypair::generate();
-        let attacker = Keypair::generate();
+        let victim = Keypair::generate_throwaway();
+        let attacker = Keypair::generate_throwaway();
         let victim_root = zone_key(&victim.identity.service_id());
         // Attacker signs a record for the victim's zone-root location.
         let rec = signed_record(&attacker, victim_root, RecordType::ZoneKey, 99, crate::tns::publication::KEY_MARKER.to_vec());
         assert_eq!(
-            VerifiedRecord::verify_incoming(rec).err(),
+            VerifiedRecord::verify_incoming(rec, &crate::identity::CertStore::new()).err(),
             Some("self-addressed record not stored at its own key")
         );
     }
@@ -2078,12 +2146,12 @@ mod tests {
         let victim_key = identity_address_key(&victim.peer_id());
         let rec = signed_record(&attacker, victim_key, RecordType::Hello, 1, b"junk".to_vec());
         assert_eq!(
-            VerifiedRecord::verify_incoming(rec).err(),
+            VerifiedRecord::verify_incoming(rec, &crate::identity::CertStore::new()).err(),
             Some("hello not stored at its signer's identity key")
         );
         // The owner's own hello at its own key passes.
         let own = signed_record(&victim, victim_key, RecordType::Hello, 1, b"hi".to_vec());
-        assert!(VerifiedRecord::verify_incoming(own).is_ok());
+        assert!(VerifiedRecord::verify_incoming(own, &crate::identity::CertStore::new()).is_ok());
     }
 
     // ── Store: eviction and slot policy ──
@@ -2100,16 +2168,16 @@ mod tests {
 
     #[test]
     fn owner_bound_record_survives_flood_at_its_key() {
-        let owner = Keypair::generate();
+        let owner = Keypair::generate_throwaway();
         let key = zone_key(&owner.identity.service_id());
         let mut store = DhtStore::with_limits(&PeerId([1; 32]), small_limits());
         let root = signed_record(&owner, key, RecordType::ZoneKey, 1, crate::tns::publication::KEY_MARKER.to_vec());
-        store.put_from(VerifiedRecord::verify_incoming(root).unwrap(), RecordSource::Peer(PeerId([2; 32])));
+        store.put_from(VerifiedRecord::verify_incoming(root, &crate::identity::CertStore::new()).unwrap(), RecordSource::Peer(PeerId([2; 32])));
 
         // A flood of foreign SignedContent at the same key, each newer than the root.
         for _ in 0..10 {
-            let junk = signed_record(&Keypair::generate(), key, RecordType::SignedContent, 1, b"junk".to_vec());
-            store.put_from(VerifiedRecord::verify_incoming(junk).unwrap(), RecordSource::Peer(PeerId([3; 32])));
+            let junk = signed_record(&Keypair::generate_throwaway(), key, RecordType::SignedContent, 1, b"junk".to_vec());
+            store.put_from(VerifiedRecord::verify_incoming(junk, &crate::identity::CertStore::new()).unwrap(), RecordSource::Peer(PeerId([3; 32])));
         }
         let at_key = store.get(&key);
         assert_eq!(at_key.len(), 4);
@@ -2163,7 +2231,7 @@ mod tests {
         let mut store = DhtStore::with_limits(&PeerId([0; 32]), limits);
         for i in 0..10u8 {
             let r = signed_record(&kp, DhtId([i; 64]), RecordType::SignedContent, 1, b"v".to_vec());
-            store.put_from(VerifiedRecord::verify_incoming(r).unwrap(), RecordSource::Peer(PeerId([7; 32])));
+            store.put_from(VerifiedRecord::verify_incoming(r, &crate::identity::CertStore::new()).unwrap(), RecordSource::Peer(PeerId([7; 32])));
         }
         // Falcon signatures vary in length: two or three fit.
         assert!((2..=3).contains(&store.record_count()), "{} records", store.record_count());
@@ -2177,10 +2245,10 @@ mod tests {
         let (genuine, handle) = VerifiedRecord::new_content(b"the real thing", Duration::from_secs(600));
         let key = genuine.record().key;
         assert_eq!(key, content_key(&handle));
-        assert!(VerifiedRecord::verify_incoming(genuine.record().clone()).is_ok());
+        assert!(VerifiedRecord::verify_incoming(genuine.record().clone(), &crate::identity::CertStore::new()).is_ok());
         let mut junk = genuine.record().clone();
         junk.value = vec![7; 48];
-        assert!(VerifiedRecord::verify_incoming(junk).is_err());
+        assert!(VerifiedRecord::verify_incoming(junk, &crate::identity::CertStore::new()).is_err());
 
         let mut store = DhtStore::new(&PeerId([1; 32]));
         assert!(store.put(genuine.clone()));
@@ -2205,7 +2273,7 @@ mod tests {
         let rec = signed_record(&kp, key, RecordType::Hello, 1, b"h".to_vec());
         let mut put = rec.to_put_msg();
         put.ttl = u32::MAX;
-        let got = VerifiedRecord::from_put_msg(&put).unwrap();
+        let got = VerifiedRecord::from_put_msg(&put, &crate::identity::CertStore::new()).unwrap();
         assert!(got.record().remaining_ttl() <= MAX_HELLO_TTL);
         assert_eq!(clamp_ttl_secs(RecordType::ZoneKey, u32::MAX), crate::tns::ZONE_ROOT_TTL);
         assert_eq!(clamp_ttl_secs(RecordType::SignedContent, u32::MAX), MAX_RECORD_TTL.as_secs() as u32);
@@ -2217,11 +2285,11 @@ mod tests {
     fn zone_root_rejects_owner_at_wrong_key() {
         // Even the real zone key cannot place a zone root anywhere but its own
         // self-address — prevents a root from masquerading at another zone's slot.
-        let zone = Keypair::generate();
-        let wrong = zone_key(&Keypair::generate().identity.service_id());
+        let zone = Keypair::generate_throwaway();
+        let wrong = zone_key(&Keypair::generate_throwaway().identity.service_id());
         let rec = signed_record(&zone, wrong, RecordType::ZoneKey, 1, crate::tns::publication::KEY_MARKER.to_vec());
         assert_eq!(
-            VerifiedRecord::verify_incoming(rec).err(),
+            VerifiedRecord::verify_incoming(rec, &crate::identity::CertStore::new()).err(),
             Some("self-addressed record not stored at its own key")
         );
     }
@@ -2232,7 +2300,7 @@ mod tests {
         let mut rec = signed_record(&kp, DhtId([0x04; 64]), RecordType::SignedContent, 1, b"original".to_vec());
         rec.value = b"tampered".to_vec(); // signature no longer covers the value
         assert_eq!(
-            VerifiedRecord::verify_incoming(rec).err(),
+            VerifiedRecord::verify_incoming(rec, &crate::identity::CertStore::new()).err(),
             Some("not signed by its signer")
         );
     }
@@ -2243,7 +2311,7 @@ mod tests {
         let mut rec = signed_record(&kp, DhtId([0x05; 64]), RecordType::SignedContent, 1, b"v".to_vec());
         rec.sequence = 999; // signable includes the sequence, so the sig breaks
         assert_eq!(
-            VerifiedRecord::verify_incoming(rec).err(),
+            VerifiedRecord::verify_incoming(rec, &crate::identity::CertStore::new()).err(),
             Some("not signed by its signer")
         );
     }
@@ -2254,7 +2322,7 @@ mod tests {
         let mut rec = signed_record(&kp, DhtId([0x06; 64]), RecordType::SignedContent, 1, b"v".to_vec());
         rec.signer_algo = 0xFF;
         assert_eq!(
-            VerifiedRecord::verify_incoming(rec).err(),
+            VerifiedRecord::verify_incoming(rec, &crate::identity::CertStore::new()).err(),
             Some("not signed by its signer")
         );
     }
@@ -2264,10 +2332,10 @@ mod tests {
         let (rec, _) = VerifiedRecord::new_content(b"blob", Duration::from_secs(60));
         let rec = rec.into_inner();
         assert!(rec.signature.is_empty() && rec.signer_pubkey.is_empty());
-        assert!(VerifiedRecord::verify_incoming(rec.clone()).is_ok());
+        assert!(VerifiedRecord::verify_incoming(rec.clone(), &crate::identity::CertStore::new()).is_ok());
         let mut elsewhere = rec;
         elsewhere.key = DhtId([0x07; 64]);
-        assert!(VerifiedRecord::verify_incoming(elsewhere).is_err());
+        assert!(VerifiedRecord::verify_incoming(elsewhere, &crate::identity::CertStore::new()).is_err());
     }
 
     // ── DB reload re-verification: import_records ──
@@ -2283,7 +2351,7 @@ mod tests {
         assert_eq!(exported.len(), 1);
 
         let mut reloaded = DhtStore::new(&kp.peer_id());
-        reloaded.import_records(exported);
+        reloaded.import_records(exported, &crate::identity::CertStore::new());
         assert_eq!(reloaded.get(&key).len(), 1, "valid persisted record survives reload");
     }
 
@@ -2300,7 +2368,7 @@ mod tests {
         exported[0].value = b"corrupted on disk".to_vec();
 
         let mut reloaded = DhtStore::new(&kp.peer_id());
-        reloaded.import_records(exported);
+        reloaded.import_records(exported, &crate::identity::CertStore::new());
         assert!(reloaded.get(&key).is_empty(), "tampered persisted record is dropped on load");
     }
 
@@ -2329,7 +2397,7 @@ mod tests {
             stored_at: Instant::now(),
             signature: resp.signature.clone(),
         };
-        assert!(VerifiedRecord::verify_incoming(rebuilt).is_ok());
+        assert!(VerifiedRecord::verify_incoming(rebuilt, &crate::identity::CertStore::new()).is_ok());
     }
 
     #[test]
@@ -2386,11 +2454,11 @@ mod tests {
         assert!(store.get(&key).is_empty());
 
         let replay = signed_record(&kp, key, RecordType::SignedContent, 3, b"v".to_vec());
-        assert!(!store.put(VerifiedRecord::verify_incoming(replay).unwrap()));
+        assert!(!store.put(VerifiedRecord::verify_incoming(replay, &crate::identity::CertStore::new()).unwrap()));
         let older = signed_record(&kp, key, RecordType::SignedContent, 2, b"v".to_vec());
-        assert!(!store.put(VerifiedRecord::verify_incoming(older).unwrap()));
+        assert!(!store.put(VerifiedRecord::verify_incoming(older, &crate::identity::CertStore::new()).unwrap()));
         let newer = signed_record(&kp, key, RecordType::SignedContent, 4, b"v'".to_vec());
-        assert!(store.put(VerifiedRecord::verify_incoming(newer).unwrap()));
+        assert!(store.put(VerifiedRecord::verify_incoming(newer, &crate::identity::CertStore::new()).unwrap()));
 
         // Unsigned content has no sequence to raise, so it isn't remembered:
         // its owner can publish it again.
@@ -3003,7 +3071,7 @@ mod tests {
         let mut store = DhtStore::new(&PeerId([0u8; 32]));
         let put = |store: &mut DhtStore, seq: u64| {
             let r = signed_record(&kp, key, RecordType::SignedContent, seq, format!("v{}", seq).into_bytes());
-            store.put_record(VerifiedRecord::verify_incoming(r).unwrap(), RecordSource::Peer(PeerId([7; 32])))
+            store.put_record(VerifiedRecord::verify_incoming(r, &crate::identity::CertStore::new()).unwrap(), RecordSource::Peer(PeerId([7; 32])))
         };
         assert_eq!(put(&mut store, 5), PutOutcome { stored: true, news: true });
         assert_eq!(put(&mut store, 3), PutOutcome { stored: false, news: false });
@@ -3019,14 +3087,14 @@ mod tests {
         let key = DhtId([0x72; 64]);
         let mut store = DhtStore::new(&PeerId([0u8; 32]));
         let first = signed_record_expiring(&kp, key, RecordType::SignedContent, 4, b"v4".to_vec(), expires_in(Duration::from_secs(60)));
-        store.put(VerifiedRecord::verify_incoming(first.clone()).unwrap());
-        let outcome = store.put_record(VerifiedRecord::verify_incoming(first.clone()).unwrap(), RecordSource::Local);
+        store.put(VerifiedRecord::verify_incoming(first.clone(), &crate::identity::CertStore::new()).unwrap());
+        let outcome = store.put_record(VerifiedRecord::verify_incoming(first.clone(), &crate::identity::CertStore::new()).unwrap(), RecordSource::Local);
         assert!(outcome.stored);
         assert!(!outcome.news);
         assert_eq!(store.get(&key)[0].expires, first.expires);
 
         let newer = signed_record_expiring(&kp, key, RecordType::SignedContent, 5, b"v5".to_vec(), expires_in(Duration::from_secs(3600)));
-        store.put(VerifiedRecord::verify_incoming(newer.clone()).unwrap());
+        store.put(VerifiedRecord::verify_incoming(newer.clone(), &crate::identity::CertStore::new()).unwrap());
         assert_eq!(store.get(&key)[0].expires, newer.expires);
     }
 
@@ -3035,21 +3103,21 @@ mod tests {
         let kp = Keypair::generate();
         let key = DhtId([0x73; 64]);
         let genuine = signed_record(&kp, key, RecordType::Unknown(42), 1, b"future".to_vec());
-        assert!(VerifiedRecord::verify_incoming(genuine.clone()).is_ok());
+        assert!(VerifiedRecord::verify_incoming(genuine.clone(), &crate::identity::CertStore::new()).is_ok());
 
         // Forged sequence: the signature no longer covers it.
         let mut forged = genuine.clone();
         forged.sequence = u64::MAX;
-        assert!(VerifiedRecord::verify_incoming(forged).is_err());
+        assert!(VerifiedRecord::verify_incoming(forged, &crate::identity::CertStore::new()).is_err());
         // Spoofed signer: the pubkey doesn't hash to it.
         let mut spoofed = genuine.clone();
         spoofed.signer = PeerId([0x99; 32]);
-        assert!(VerifiedRecord::verify_incoming(spoofed).is_err());
+        assert!(VerifiedRecord::verify_incoming(spoofed, &crate::identity::CertStore::new()).is_err());
         // No signature material at all.
         let mut bare = genuine;
         bare.signer_pubkey.clear();
         bare.signature.clear();
-        assert!(VerifiedRecord::verify_incoming(bare).is_err());
+        assert!(VerifiedRecord::verify_incoming(bare, &crate::identity::CertStore::new()).is_err());
     }
 
     #[test]
@@ -3065,12 +3133,12 @@ mod tests {
         let owner = Keypair::generate();
         let key = identity_address_key(&owner.peer_id());
         let hello = signed_record(&owner, key, RecordType::Hello, 1, b"hello".to_vec());
-        assert!(store.put(VerifiedRecord::verify_incoming(hello).unwrap()));
+        assert!(store.put(VerifiedRecord::verify_incoming(hello, &crate::identity::CertStore::new()).unwrap()));
 
         let other = Keypair::generate();
         let rec = signed_record(&other, key, RecordType::SignedContent, 1, b"junk".to_vec());
         let outcome = store.put_record(
-            VerifiedRecord::verify_incoming(rec).unwrap(),
+            VerifiedRecord::verify_incoming(rec, &crate::identity::CertStore::new()).unwrap(),
             RecordSource::Peer(PeerId([7; 32])),
         );
         assert!(!outcome.stored);
@@ -3490,7 +3558,7 @@ mod admission_regressions {
 
     #[test]
     fn unsigned_metadata_cannot_impersonate_a_signed_content_version() {
-        let kp = Keypair::generate_ed25519();
+        let kp = Keypair::generate_throwaway();
         let (signed, handle) =
             VerifiedRecord::new_signed_content(&kp, b"blob", 1, Duration::from_secs(60));
         let (content, _) = VerifiedRecord::new_content(b"blob", Duration::from_secs(60));
@@ -3504,13 +3572,13 @@ mod admission_regressions {
                 3 => forged.signer_pubkey.push(1),
                 _ => forged.signature.push(1),
             }
-            assert!(VerifiedRecord::verify_incoming(forged).is_err());
+            assert!(VerifiedRecord::verify_incoming(forged, &crate::identity::CertStore::new()).is_err());
         }
     }
 
     #[test]
     fn local_capacity_refusal_preserves_the_previous_publication() {
-        let kp = Keypair::generate_ed25519();
+        let kp = Keypair::generate_throwaway();
         let mut limits = StorageLimits::default();
         limits.max_records = 1;
         let mut store = DhtStore::with_limits(&kp.peer_id(), limits);
@@ -3526,7 +3594,7 @@ mod admission_regressions {
 
     #[test]
     fn oversized_local_replacement_does_not_destroy_the_previous_version() {
-        let kp = Keypair::generate_ed25519();
+        let kp = Keypair::generate_throwaway();
         let key = DhtId([1; 64]);
         let record = |seq, value: &[u8]| {
             VerifiedRecord::new_signed_at_key(&kp, key, value, seq, Duration::from_secs(60))

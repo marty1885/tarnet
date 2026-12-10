@@ -28,7 +28,7 @@ The default identity is created automatically. Check it with:
 $ tarnet identity list
 default
   ServiceId:     K8SGMKEVVV0R4C9SRFKN92RS4RTKWTTCTK146RYSQZEJ0K63AXSG
-  Scheme:        falcon_ed25519
+  Scheme:        rooted
   Privacy:       Public
   Outbound hops: 1
 ```

@@ -1139,6 +1139,21 @@ async fn dispatch_request(
             }
         }
 
+        METHOD_CREATE_IDENTITY_WITH_KEYS => {
+            let (label, privacy, outbound_hops, roots, signing): (String, PrivacyLevel, u8, Vec<u32>, Vec<u32>) =
+                match decode_payload(payload) {
+                    Ok(v) => v,
+                    Err(e) => return err_response(request_id, &e.to_string()),
+                };
+            match api
+                .create_identity_with_keys(&label, privacy, outbound_hops, &roots, &signing)
+                .await
+            {
+                Ok(sid) => ok_response(request_id, &encode_payload(&sid)),
+                Err(e) => err_response(request_id, &e.to_string()),
+            }
+        }
+
         METHOD_LIST_IDENTITIES => match api.list_identities().await {
             Ok(entries) => {
                 // Other clients' throwaway identities are invisible.

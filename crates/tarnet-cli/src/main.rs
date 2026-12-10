@@ -327,10 +327,16 @@ enum IdentityCommand {
         /// Number of outbound hops
         #[arg(long, default_value_t = 1)]
         outbound_hops: u8,
-        /// Key scheme. Persistent identities are hybrid post-quantum
-        /// (falcon_ed25519); Ed25519-only keys exist for throwaways only.
-        #[arg(long, default_value = "falcon_ed25519")]
-        scheme: String,
+        /// Root algorithms, comma-separated: they sign the identity's
+        /// certificate and its address commits to them. Default:
+        /// slh-dsa-shake-256s,ml-dsa-87 (two families: either can break).
+        /// Also: slh-dsa-sha2-256s.
+        #[arg(long, value_delimiter = ',')]
+        roots: Vec<String>,
+        /// Everyday signing algorithms, comma-separated; every one signs.
+        /// Default: ml-dsa-65. Also: ml-dsa-87, falcon-512.
+        #[arg(long, value_delimiter = ',')]
+        signing: Vec<String>,
     },
     /// Update an existing identity
     #[command(arg_required_else_help = true)]
@@ -582,17 +588,17 @@ async fn cmd_identity(cli: &Cli, cmd: &IdentityCommand) {
             privacy,
             intro_points,
             outbound_hops,
-            scheme,
+            roots,
+            signing,
         } => {
             let privacy = parse_privacy(privacy, *intro_points);
-            let scheme = parse_scheme(scheme);
+            let (roots, signing) = (parse_algos(roots), parse_algos(signing));
             match client
-                .create_identity(label, privacy, *outbound_hops, scheme)
+                .create_identity_with_keys(label, privacy, *outbound_hops, &roots, &signing)
                 .await
             {
                 Ok(sid) => {
                     println!("Created identity '{}': {}", label, sid);
-                    println!("  Scheme:        {}", scheme);
                     println!("  Privacy:       {:?}", privacy);
                     println!("  Outbound hops: {}", outbound_hops);
                 }
@@ -2208,18 +2214,30 @@ fn parse_peer_id(hex_str: &str) -> PeerId {
     PeerId(id)
 }
 
-fn parse_scheme(s: &str) -> tarnet_api::types::IdentityScheme {
-    match s {
-        "ed25519" => tarnet_api::types::IdentityScheme::Ed25519,
-        "falcon_ed25519" => tarnet_api::types::IdentityScheme::FalconEd25519,
-        other => {
-            eprintln!(
-                "Unknown scheme: {}. Use 'falcon_ed25519' or 'ed25519'.",
-                other
-            );
-            std::process::exit(1);
-        }
-    }
+/// Algorithm names to registry ids (see `tarnet_api::bundle::algo`).
+fn parse_algos(names: &[String]) -> Vec<u32> {
+    use tarnet_api::bundle::algo;
+    names
+        .iter()
+        .map(|n| {
+            let id = [
+                algo::MLDSA44,
+                algo::MLDSA65,
+                algo::MLDSA87,
+                algo::SLHDSA_SHAKE_128F,
+                algo::SLHDSA_SHAKE_256S,
+                algo::SLHDSA_SHA2_256S,
+                algo::FALCON512,
+                algo::P521,
+            ]
+            .into_iter()
+            .find(|a| tarnet_api::bundle::name(*a) == n.trim().to_ascii_lowercase());
+            id.unwrap_or_else(|| {
+                eprintln!("Unknown algorithm: {n}");
+                std::process::exit(1);
+            })
+        })
+        .collect()
 }
 
 fn parse_privacy(s: &str, intro_points: u8) -> tarnet_api::types::PrivacyLevel {

@@ -748,6 +748,20 @@ impl ServiceApi for IpcServiceApi {
         decode_payload(&resp)
     }
 
+    async fn create_identity_with_keys(
+        &self,
+        label: &str,
+        privacy: PrivacyLevel,
+        outbound_hops: u8,
+        roots: &[u32],
+        signing: &[u32],
+    ) -> ApiResult<ServiceId> {
+        let payload = encode_payload(&(label.to_string(), privacy, outbound_hops, roots.to_vec(), signing.to_vec()));
+        let (status, resp) = self.request(METHOD_CREATE_IDENTITY_WITH_KEYS, &payload).await?;
+        Self::check_status(status, &resp)?;
+        decode_payload(&resp)
+    }
+
     async fn list_identities(
         &self,
     ) -> ApiResult<

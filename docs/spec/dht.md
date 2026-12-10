@@ -64,6 +64,14 @@ are ever inserted. No originator, random-walk node, or greedy node appears in it
   differs, or that doesn't come from a neighbour the walk was passed to.
   Results go to the lookup that asked; no node stores what it fetched (the
   store holds what PUT walks placed there, and the node's own records).
+* **GET cancel**: when a search ends, with its answer or at its deadline,
+  the originator sends `DhtGetCancel` for each walk to the first hop. A node
+  accepts it only from the walk's previous hop and for the walk's key, marks
+  the token cancelled, and passes the cancel to every hop it forwarded the
+  walk to. A cancelled token is kept until it expires: its responses are
+  dropped and revisits are neither answered nor forwarded, so replies still
+  on their way stop where they are instead of crossing more links. A lost
+  cancel costs only those replies.
 * **WATCH**: every node on the walk registers `(key, query_token, previous hop,
   expiry)`; a node that already holds the token drops the duplicate visit. When
   such a node stores, publishes or forwards a PUT for the key it sends
@@ -100,7 +108,19 @@ DhtGetResponse (0x0202)  query_token(32) || key(64) || count(u16) || records
 DhtWatch       (0x0203)  walk_header || key(64) || query_token(32) || expiration_secs(u32)
 DhtWatchNotify (0x0204)  query_token(32) || record                               (DhtPut minus the walk header)
 DhtNeighbor    (0x0205)  dht_version(u8) || flags(u8)   bit0 STORES; sent on link-up by relay-only nodes
+DhtGetCancel   (0x0206)  key(64) || query_token(32)
+CertRequest    (0x0600)  sid(32) || cert_id(32) || offset(u32)
+CertChunk      (0x0601)  sid(32) || cert_id(32) || total(u32) || offset(u32) || data   (up to 16 KiB; nodes send 4 KiB)
 ```
+
+`CertRequest`/`CertChunk` fetch a certificate from a neighbour, piece by
+piece (see [identity v3](identity.md)): a node verifying a record whose
+rooted signer's certificate it lacks asks the neighbour the record came from,
+then falls back to the identity's `ZoneKey` descriptor in the DHT, which
+carries the certificate. A neighbour serves any certificate it holds, at most
+4 KiB per chunk; `total = 0` means it has none. Each chunk is awaited for
+10 s, so a certificate crosses links down to about 400 B/s. Circuits carry
+the same exchange as relay commands `CertRequest`/`CertData` (0x19/0x1A).
 
 `record` is the unchanged signed record encoding: `key(64) || record_type(u8) ||
 sequence(u64) || signer(32) || ttl(u32) || value_len(u16) || value ||
@@ -198,13 +218,14 @@ it is full sends only the walks that fit, possibly none.
 `DhtNeighbor` is a link message rather than a handshake field so the handshake
 transcript is untouched; it travels on the already-authenticated link.
 
-TNS uses a small identity-signed `ZoneKey` descriptor (type 4), containing only
-its fixed protocol marker, and independent encrypted `TnsLabel` candidates
-(type 5). Legacy zone roots (type 3) are rejected. A label has four separately
+TNS uses an identity-signed `ZoneKey` descriptor (type 4), containing a fixed
+protocol marker for a direct identity or the certificate for a rooted one,
+and independent encrypted `TnsLabel` candidates (type 5). Legacy zone roots (type 3) are rejected. A label has four separately
 addressed lanes and a 10-minute TTL. Its outer sequence is zero and its signer
 slot identifies immutable ciphertext, not an identity. The admission gate checks
 the blinded ECC key's location, candidate digest, size-weighted hash puzzle,
-and strict Ed25519 signature. Readers check the encrypted identity signature.
+and blinded P-521 ECDSA signature. Readers check the encrypted identity
+signature.
 Each label lane uses half the ordinary originator PUT/GET walks, rounded up;
 the four independent lanes preserve the aggregate meeting exponent in the R5N
 model. Multiple candidates coexist; storage never chooses a winner by an unverified
@@ -232,7 +253,8 @@ is a secret, so it is never logged.
 | Walks per PUT and per GET round, ρ | `max(2, ceil(sqrt(3 · N / (d + 1))))`, capped at 32 |
 | N (network size) | routing-table destinations + 1 while the table is a complete view, else landmarks × budget (see the routing spec) |
 | d | number of direct links |
-| GET rounds | a search launches ρ fresh walks every 1.5 s, 3 rounds in total (keys can hold several records); dropping the search stops it |
+| GET rounds | a search launches ρ fresh walks every 1.5 s, 3 rounds in total (keys can hold several records); dropping the search stops it and cancels its walks |
+| Slow replies | past its deadline, a search keeps waiting in 2 s steps while a link its walks left through is receiving a message that has been arriving for at least 1 s and got a new fragment within 2 s; it launches no more rounds then, and stops 30 s (the token lifetime) after it began. On a fast link messages finish within 1 s, so this never fires there |
 | Originator walks | spread over distinct random neighbours, cycling if ρ > d |
 | Republish | owners republish their own records: hello every 5 min; a zone's descriptor and independent label candidates every 4 min for a Public identity, with each intro refresh (every 200–300 s) for a Hidden one; other records signed by the node's own key, and signed content of its persistent Public identities, every 30 min (Hidden and throwaway identities republish their own). TNS records are republished only by their identity timers, including the node identity's zone. Hello + other own records republished and watches relaunched 1–3 s after links come or go, at most once per 60 s: changes inside that window are folded into one republish at its end |
 | Watches | the watcher relaunches its watch walks every 60 s until the requested expiry, each walk registering for 120 s; unwatch only drops local state, registrations along old walks expire. The app hears of each record version once, and never of one older than it was told |

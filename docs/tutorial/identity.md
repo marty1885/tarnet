@@ -2,7 +2,7 @@
 
 Identities can be thought of as different names for your tarnet instance, similar to an IP address on the network. Identities can sign their own data, be listened on, and connect to other identities.
 
-Each identity is a set of keys derived from one secret seed, and its ServiceId is a hash over its public keys. Identities are hybrid post-quantum: they sign with Ed25519 and Falcon-512, and their ServiceId also commits to backup ML-DSA and SLH-DSA keys. If Falcon ever has to be retired, a software update switches the signatures to a backup and every ServiceId stays the same. The KEM is ML-KEM-768 combined with X25519.
+Each identity is a set of keys derived from one secret seed. Its ServiceId is a hash over two root keys, SLH-DSA-SHAKE-256s (hash-based) and ML-DSA-87 (lattice), that sign almost nothing: together they sign a certificate naming the keys the identity uses day to day (ML-DSA-65 by default) and its P-521 key for TNS. If an algorithm ever has to be retired, the roots sign a new certificate and the ServiceId stays the same. Encryption always combines ML-KEM-1024 with P-521.
 
 A node can have multiple identities - for example, separate identities for different services or contexts, each with its own privacy level. Connecting or publishing records as one identity reveals nothing about your other identities.
 
@@ -16,9 +16,9 @@ The `identity` subcommand performs operations on identities. `identity list` sho
 $ tarnet identity list
 default
   ServiceId:     K8SGMKEVVV0R4C9SRFKN92RS4RTKWTTCTK146RYSQZEJ0K63AXSG
-  Scheme:        falcon_ed25519
-  Signing:       falcon_ed25519
-  KEM:           mlkem_x25519
+  Scheme:        rooted
+  Signing:       rooted
+  KEM:           mlkem1024_p521
   Privacy:       Public
   Outbound hops: 1
 ```
@@ -28,7 +28,7 @@ default
 ```plaintext
 $ tarnet identity create alice
 Created identity 'alice': Y8VQVBC11TYHCHAJP1HG3ZAAVQ5GDT4CWKG4H7G86AKD3XKWRR0G
-  Scheme:        falcon_ed25519
+  Scheme:        rooted
   Privacy:       Public
   Outbound hops: 1
 ```

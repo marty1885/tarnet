@@ -52,6 +52,11 @@ pub trait Transport: Send + Sync {
     /// Human-readable transport name (e.g. "tcp", "ws", "webrtc").
     /// Pluggable transports return their own name (e.g. "obfs4", "rs232").
     fn name(&self) -> &'static str;
+    /// The remote network address, for per-source admission limits. `None`
+    /// where there is none (memory, serial, relayed).
+    fn remote_ip(&self) -> Option<std::net::IpAddr> {
+        None
+    }
     /// Approximate bandwidth in bytes/s, if known. Links use it to size frames
     /// and to scale timers, so a slow radio link isn't timed out while a
     /// message is still on the air. `None` means fast or unknown.

@@ -59,7 +59,7 @@ const MAX_LINK_MESSAGE: usize = HEADER_SIZE + MAX_PAYLOAD;
 /// message.
 const MAX_FRAME_PLAIN: usize = MAX_LINK_MESSAGE + 3;
 /// Largest on-the-wire frame: seq || ciphertext || tag.
-const MAX_LINK_FRAME: usize = SEQ_SIZE + MAX_FRAME_PLAIN + TAG_SIZE;
+pub(crate) const MAX_LINK_FRAME: usize = SEQ_SIZE + MAX_FRAME_PLAIN + TAG_SIZE;
 /// Partially reassembled messages kept per link.
 const MAX_PARTIAL_MESSAGES: usize = 8;
 /// Sender buffer of recently sent fragments, for NACK repair.
@@ -505,6 +505,38 @@ struct PendingRekey {
 /// Rekey and its reply are ordinary link messages and may be lost.
 pub const REKEY_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
+/// New rekey requests a peer may have answered in a burst, and per second
+/// after it. Each costs us an encapsulation and a signature; an honest peer
+/// rekeys every [`REKEY_INTERVAL`] frames, far below this even on a fast
+/// link. A request over budget is ignored: the initiator retries it every
+/// [`REKEY_RETRY_INTERVAL`], and retries of an answered request are free.
+const REKEY_BURST: f64 = 4.0;
+const REKEY_PER_SEC: f64 = 2.0;
+
+/// Token bucket for [`REKEY_BURST`] and [`REKEY_PER_SEC`].
+struct RekeyBudget {
+    tokens: f64,
+    at: std::time::Instant,
+}
+
+impl RekeyBudget {
+    fn new() -> Self {
+        Self { tokens: REKEY_BURST, at: std::time::Instant::now() }
+    }
+
+    fn take(&mut self, now: std::time::Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * REKEY_PER_SEC).min(REKEY_BURST);
+        self.at = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 fn rekey_tag(kem_pubkey: &[u8]) -> [u8; 32] {
     blake3::derive_key("tarnet rekey request", kem_pubkey)
 }
@@ -619,17 +651,17 @@ fn open_identity(key: &[u8; 32], th: &[u8; 32], sealed: &[u8]) -> Result<(Vec<u8
     Ok((bundle, sig))
 }
 
-/// A peer's handshake identity: a hybrid bundle (nodes must be hybrid)
-/// whose policy signature covers the transcript. Returns its class.
+/// A peer's handshake identity: a machine bundle (nodes are machines) whose
+/// signature covers the transcript. Returns its kind.
 fn check_peer(bundle: &[u8], sig: &[u8], signed: &[u8]) -> Result<SigningAlgo> {
-    if !identity::is_hybrid(bundle) {
-        return Err(Error::Crypto("peer is not a hybrid identity".into()));
+    if !identity::is_machine(bundle) {
+        return Err(Error::Crypto("peer is not a machine".into()));
     }
     // The peer is whoever holds the key (its id is derived from it).
-    if !identity::verify_signed(identity::SignedBy::AnyPeer, None, bundle, signed, sig) {
+    if !identity::verify_peer(identity::SignedBy::AnyPeer, None, bundle, signed, sig) {
         return Err(Error::Crypto("peer handshake signature invalid".into()));
     }
-    Ok(SigningAlgo::FalconEd25519)
+    Ok(SigningAlgo::Machine)
 }
 
 /// Negotiate the wire protocol version from both sides' supported ranges.
@@ -883,6 +915,8 @@ pub struct PeerLink {
     /// Responder side: the reply we sent for the latest request, keyed by the
     /// request's tag, so a retried request gets the identical answer.
     rekey_reply: tokio::sync::Mutex<Option<([u8; 32], Vec<u8>)>>,
+    /// Budget for answering new rekey requests (see [`RekeyBudget`]).
+    rekey_budget: std::sync::Mutex<RekeyBudget>,
     /// Rekey on the next sweep regardless of message counts (tests).
     force_rekey: std::sync::atomic::AtomicBool,
     /// Negotiated wire protocol version for this link.
@@ -905,6 +939,15 @@ pub struct PeerLink {
 }
 
 impl PeerLink {
+    /// Whether a large message is still arriving slowly on this link (see
+    /// [`crate::link_frame::Reassembler::slow_progress`]).
+    pub fn receiving_slowly(&self, min_age: std::time::Duration, window: std::time::Duration) -> bool {
+        self.reassembler
+            .lock()
+            .unwrap()
+            .slow_progress(std::time::Instant::now(), min_age, window)
+    }
+
     /// Perform handshake as the initiator (the side that called connect).
     ///
     /// If `expected_peer` is `Some`, verifies that the authenticated remote
@@ -927,7 +970,7 @@ impl PeerLink {
         expected_peer: Option<PeerId>,
         progress: HandshakeProgress,
     ) -> Result<Self> {
-        let eph_kem = KemKeypair::generate_ephemeral(KemAlgo::MlkemX25519);
+        let eph_kem = crate::cpu::offload(|| KemKeypair::generate_ephemeral(KemAlgo::MlKem1024P521)).await;
         let mut nonce = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
         let hello = HandshakeHello {
@@ -947,14 +990,18 @@ impl PeerLink {
         if resp.version != negotiated_version {
             return Err(Error::Wire("responder chose a version outside the negotiation".into()));
         }
+        let ct = resp.kem_ciphertext.clone();
         let ss = Zeroizing::new(
-            eph_kem
-                .decapsulate(&resp.kem_ciphertext)
+            crate::cpu::offload(move || eph_kem.decapsulate(&ct))
+                .await
                 .map_err(|e| Error::Crypto(format!("handshake KEM decapsulate failed: {e}")))?,
         );
         let hs = HandshakeKeys::new(&ss, &hello_bytes, &resp);
         let (bundle_r, sig_r) = open_identity(&hs.responder, &hs.th1, &resp.sealed)?;
-        let remote_signing_algo = check_peer(&bundle_r, &sig_r, &responder_signed(&hs.th1, &bundle_r))?;
+        let remote_signing_algo = {
+            let (b, s, m) = (bundle_r.clone(), sig_r.clone(), responder_signed(&hs.th1, &bundle_r));
+            crate::cpu::offload(move || check_peer(&b, &s, &m)).await?
+        };
         let remote_peer = peer_id_from_signing_pubkey(&bundle_r);
         if let Some(expected) = expected_peer {
             if remote_peer != expected {
@@ -967,7 +1014,10 @@ impl PeerLink {
 
         let th2 = transcript_step("tarnet link v2 th2", &hs.th1, &bundle_r, &sig_r);
         let bundle_i = identity.identity.signing.signing_pubkey_bytes();
-        let sig_i = identity.sign(&initiator_signed(&th2, &bundle_i));
+        let sig_i = {
+            let (id, m) = (identity.clone(), initiator_signed(&th2, &bundle_i));
+            crate::cpu::offload(move || id.sign(&m)).await
+        };
         let sealed = seal_identity(&hs.initiator, &th2, &bundle_i, &sig_i);
         io.send(HandshakeAuth { sealed }.to_wire().encode()).await?;
         let th3 = transcript_step("tarnet link v2 th3", &th2, &bundle_i, &sig_i);
@@ -1031,9 +1081,10 @@ impl PeerLink {
             remote_signing_algo,
             remote_signing_pubkey: bundle_r,
             is_initiator: true,
-            rekey_kem_algo: KemAlgo::MlkemX25519,
+            rekey_kem_algo: KemAlgo::MlKem1024P521,
             pending_rekey: tokio::sync::Mutex::new(None),
             rekey_reply: tokio::sync::Mutex::new(None),
+            rekey_budget: std::sync::Mutex::new(RekeyBudget::new()),
             force_rekey: std::sync::atomic::AtomicBool::new(false),
             negotiated_version,
             identity: std::sync::Arc::new(identity.clone()),
@@ -1069,7 +1120,9 @@ impl PeerLink {
         let negotiated_version =
             negotiate_version(WIRE_VERSION_MIN, WIRE_VERSION_MAX, hello.min_version, hello.max_version)?;
 
-        let (ss, kem_ciphertext) = KemKeypair::encapsulate_to(&hello.eph_kem_pubkey, KemAlgo::MlkemX25519)
+        let pk = hello.eph_kem_pubkey.clone();
+        let (ss, kem_ciphertext) = crate::cpu::offload(move || KemKeypair::encapsulate_to(&pk, KemAlgo::MlKem1024P521))
+            .await
             .map_err(|e| Error::Crypto(format!("handshake KEM encapsulate failed: {e}")))?;
         let ss = Zeroizing::new(ss);
         let mut nonce = [0u8; 32];
@@ -1084,7 +1137,10 @@ impl PeerLink {
         };
         let hs = HandshakeKeys::new(&ss, &hello_bytes, &resp);
         let bundle_r = identity.identity.signing.signing_pubkey_bytes();
-        let sig_r = identity.sign(&responder_signed(&hs.th1, &bundle_r));
+        let sig_r = {
+            let (id, m) = (identity.clone(), responder_signed(&hs.th1, &bundle_r));
+            crate::cpu::offload(move || id.sign(&m)).await
+        };
         resp.sealed = seal_identity(&hs.responder, &hs.th1, &bundle_r, &sig_r);
         io.send(resp.to_wire().encode()).await?;
 
@@ -1093,7 +1149,10 @@ impl PeerLink {
         let auth = HandshakeAuth::from_bytes(&wire.payload)?;
         let th2 = transcript_step("tarnet link v2 th2", &hs.th1, &bundle_r, &sig_r);
         let (bundle_i, sig_i) = open_identity(&hs.initiator, &th2, &auth.sealed)?;
-        let remote_signing_algo = check_peer(&bundle_i, &sig_i, &initiator_signed(&th2, &bundle_i))?;
+        let remote_signing_algo = {
+            let (b, s, m) = (bundle_i.clone(), sig_i.clone(), initiator_signed(&th2, &bundle_i));
+            crate::cpu::offload(move || check_peer(&b, &s, &m)).await?
+        };
         let remote_peer = peer_id_from_signing_pubkey(&bundle_i);
         let th3 = transcript_step("tarnet link v2 th3", &th2, &bundle_i, &sig_i);
         let session = session_secret(&ss, &th3);
@@ -1131,9 +1190,10 @@ impl PeerLink {
             remote_signing_algo,
             remote_signing_pubkey: bundle_i,
             is_initiator: false,
-            rekey_kem_algo: KemAlgo::MlkemX25519,
+            rekey_kem_algo: KemAlgo::MlKem1024P521,
             pending_rekey: tokio::sync::Mutex::new(None),
             rekey_reply: tokio::sync::Mutex::new(None),
+            rekey_budget: std::sync::Mutex::new(RekeyBudget::new()),
             force_rekey: std::sync::atomic::AtomicBool::new(false),
             negotiated_version,
             identity: std::sync::Arc::new(identity.clone()),
@@ -1826,7 +1886,8 @@ impl PeerLink {
             return Ok(());
         }
 
-        let eph_kem = KemKeypair::generate_ephemeral(self.rekey_kem_algo);
+        let algo = self.rekey_kem_algo;
+        let eph_kem = crate::cpu::offload(move || KemKeypair::generate_ephemeral(algo)).await;
         let (epoch, transcript) = {
             let c = self.crypto.lock().await;
             (c.epoch + 1, c.transcript)
@@ -1838,7 +1899,10 @@ impl PeerLink {
             kem_ciphertext: Vec::new(),
             signature: Vec::new(),
         };
-        rekey_msg.signature = self.identity.sign(&rekey_msg.signable_bytes(&transcript));
+        rekey_msg.signature = {
+            let (id, m) = (self.identity.clone(), rekey_msg.signable_bytes(&transcript));
+            crate::cpu::offload(move || id.sign(&m)).await
+        };
         let request = rekey_msg.to_wire().encode();
         *pending = Some(PendingRekey {
             eph_kem,
@@ -1867,13 +1931,28 @@ impl PeerLink {
         // long-term identity and to this link's handshake, so an attacker
         // holding only session keys can't take the rekey over.)
         let transcript = self.crypto.lock().await.transcript;
-        if !identity::verify_signed(
-            identity::SignedBy::BoundKey,
-            Some(self.remote_signing_algo as u8),
-            &self.remote_signing_pubkey,
-            &peer_rekey.signable_bytes(&transcript),
-            &peer_rekey.signature,
-        ) {
+        if !peer_rekey.kem_pubkey.is_empty() {
+            // A request we haven't answered costs real work: budget it
+            // before the signature check, which costs some too.
+            let tag = rekey_tag(&peer_rekey.kem_pubkey);
+            let answered = self.crypto.lock().await.completed_tag == Some(tag)
+                || self.rekey_reply.lock().await.as_ref().is_some_and(|(t, _)| *t == tag);
+            if !answered && !self.rekey_budget.lock().unwrap().take(std::time::Instant::now()) {
+                log::debug!("Rekey request from {:?} over budget, ignored", self.remote_peer);
+                return Ok(());
+            }
+        }
+        let valid = {
+            let algo = self.remote_signing_algo as u8;
+            let pubkey = self.remote_signing_pubkey.clone();
+            let signed = peer_rekey.signable_bytes(&transcript);
+            let signature = peer_rekey.signature.clone();
+            crate::cpu::offload(move || {
+                identity::verify_peer(identity::SignedBy::BoundKey, Some(algo), &pubkey, &signed, &signature)
+            })
+            .await
+        };
+        if !valid {
             return Err(Error::Crypto("rekey signature invalid".into()));
         }
         KemAlgo::from_u8(peer_rekey.kem_algo)
@@ -1902,9 +1981,10 @@ impl PeerLink {
                 )));
             }
 
-            let (kem_ss, kem_ct) =
-                KemKeypair::encapsulate_to(&peer_rekey.kem_pubkey, self.rekey_kem_algo)
-                    .map_err(|e| Error::Crypto(format!("rekey KEM encapsulate failed: {}", e)))?;
+            let (pk, algo) = (peer_rekey.kem_pubkey.clone(), self.rekey_kem_algo);
+            let (kem_ss, kem_ct) = crate::cpu::offload(move || KemKeypair::encapsulate_to(&pk, algo))
+                .await
+                .map_err(|e| Error::Crypto(format!("rekey KEM encapsulate failed: {}", e)))?;
             let kem_ss = Zeroizing::new(kem_ss);
 
             let mut reply = RekeyMsg {
@@ -1914,7 +1994,10 @@ impl PeerLink {
                 kem_ciphertext: kem_ct,
                 signature: Vec::new(),
             };
-            reply.signature = self.identity.sign(&reply.signable_bytes(&transcript));
+            reply.signature = {
+                let (id, m) = (self.identity.clone(), reply.signable_bytes(&transcript));
+                crate::cpu::offload(move || id.sign(&m)).await
+            };
             let mut crypto = self.crypto.lock().await;
             let new_shared =
                 crypto.rekey_secret(peer_rekey.epoch, &kem_ss, &peer_rekey.kem_pubkey, &reply.kem_ciphertext);
@@ -1943,10 +2026,13 @@ impl PeerLink {
             // Keep initiation blocked until the new epoch and force flag are
             // committed. Otherwise the driver can start a fresh request for
             // the same epoch while we are still installing this reply.
-            let kem_ss = pending
-                .eph_kem
-                .decapsulate(&peer_rekey.kem_ciphertext)
-                .map_err(|e| Error::Crypto(format!("rekey KEM decapsulate failed: {}", e)))?;
+            let ct = peer_rekey.kem_ciphertext.clone();
+            let (pending, kem_ss) = crate::cpu::offload(move || {
+                let ss = pending.eph_kem.decapsulate(&ct);
+                (pending, ss)
+            })
+            .await;
+            let kem_ss = kem_ss.map_err(|e| Error::Crypto(format!("rekey KEM decapsulate failed: {}", e)))?;
             let kem_ss = Zeroizing::new(kem_ss);
             let mut crypto = self.crypto.lock().await;
             let new_shared = crypto.rekey_secret(
@@ -1972,6 +2058,24 @@ impl PeerLink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rekey_budget_allows_a_burst_then_the_rate() {
+        let mut b = RekeyBudget::new();
+        let t0 = b.at;
+        for _ in 0..REKEY_BURST as usize {
+            assert!(b.take(t0));
+        }
+        assert!(!b.take(t0));
+        assert!(!b.take(t0 + Duration::from_millis(100)));
+        assert!(b.take(t0 + Duration::from_millis(600)));
+        // Refill stops at the burst.
+        let later = t0 + Duration::from_secs(3600);
+        for _ in 0..REKEY_BURST as usize {
+            assert!(b.take(later));
+        }
+        assert!(!b.take(later));
+    }
 
     #[test]
     fn rtt_rejects_unknown_replays_and_expired_challenges() {
@@ -2468,6 +2572,8 @@ mod tests {
             polls: polls.clone(),
         });
         for epoch in 2..=33 {
+            // Far faster than any honest peer rekeys: lift the budget.
+            *b.rekey_budget.lock().unwrap() = RekeyBudget::new();
             a.request_rekey();
             let request = WireMessage::decode(&recv_good(&b).await).unwrap();
             b.handle_rekey_msg(&RekeyMsg::from_bytes(&request.payload).unwrap()).await.unwrap();
@@ -2502,10 +2608,21 @@ mod tests {
         let pending = a.pending_rekey.lock().await;
         let handler_link = a.clone();
         let handler = tokio::spawn(async move { handler_link.handle_rekey_msg(&reply).await });
-        tokio::task::yield_now().await;
+        // Verification runs on the blocking pool; give it time to finish and
+        // the handler to queue on the pending state.
+        tokio::time::sleep(Duration::from_millis(300)).await;
         let crypto = a.crypto.lock().await;
         drop(pending);
-        tokio::task::yield_now().await;
+        // The handler takes the pending state, decapsulates, then waits for
+        // the crypto lock held here, still holding the pending state.
+        let held = tokio::time::timeout(Duration::from_secs(5), async {
+            while a.pending_rekey.try_lock().is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(held.is_ok(), "handler never took the pending state");
+        tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(a.pending_rekey.try_lock().is_err(), "reply released pending state before installation");
         let driver_link = a.clone();
         let driver = tokio::spawn(async move { driver_link.rekey_initiate().await });
@@ -2671,19 +2788,21 @@ mod tests {
     }
 
     /// A hybrid KEM key or ciphertext whose X25519 half is a low-order point.
+    /// An invalid P-521 point in the KEM key's ECDH half: a bad tag, or an
+    /// x coordinate past the field prime.
     fn low_order(mut bytes: Vec<u8>, first_byte: u8) -> Vec<u8> {
-        bytes[..32].fill(0);
+        bytes[..tarnet_pq::P521_PUBLIC_LEN].fill(0xFF);
         bytes[0] = first_byte;
         bytes
     }
 
     #[tokio::test]
-    async fn handshake_rejects_low_order_x25519_in_both_roles() {
-        for first_byte in [0, 1] {
+    async fn handshake_rejects_invalid_p521_in_both_roles() {
+        for first_byte in [0x00, 0x02] {
             // Responder: the initiator's ephemeral KEM key.
             let (a, b) = lossy_pair(&[], &[]);
             let identity = Keypair::generate();
-            let eph = KemKeypair::generate_ephemeral(KemAlgo::MlkemX25519);
+            let eph = KemKeypair::generate_ephemeral(KemAlgo::MlKem1024P521);
             let hello = HandshakeHello {
                 min_version: WIRE_VERSION_MIN,
                 max_version: WIRE_VERSION_MAX,
@@ -2694,11 +2813,11 @@ mod tests {
             let result = tokio::time::timeout(Duration::from_secs(2), PeerLink::responder(Box::new(a), &identity))
                 .await
                 .expect("invalid KEM key must fail at once");
-            assert!(matches!(result, Err(Error::Crypto(ref e)) if e.contains("non-contributory")));
+            assert!(matches!(result, Err(Error::Crypto(ref e)) if e.contains("invalid P-521")), "{:?}", result.as_ref().err());
 
             // Initiator: the responder's ciphertext.
             let (a, b) = lossy_pair(&[], &[]);
-            let (_, ct) = KemKeypair::encapsulate_to(&eph.kem_pubkey_bytes(), KemAlgo::MlkemX25519).unwrap();
+            let (_, ct) = KemKeypair::encapsulate_to(&eph.kem_pubkey_bytes(), KemAlgo::MlKem1024P521).unwrap();
             let resp = HandshakeResponse {
                 version: WIRE_VERSION_MAX,
                 min_version: WIRE_VERSION_MIN,
@@ -2712,16 +2831,16 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(2), PeerLink::initiator(Box::new(a), &identity, None))
                     .await
                     .expect("invalid ciphertext must fail at once");
-            assert!(matches!(result, Err(Error::Crypto(ref e)) if e.contains("non-contributory")));
+            assert!(matches!(result, Err(Error::Crypto(ref e)) if e.contains("invalid P-521")), "{:?}", result.as_ref().err());
         }
     }
 
-    /// Nodes must be hybrid: either side refuses an Ed25519-only peer.
+    /// Nodes must be machines: either side refuses an identity's keys.
     #[tokio::test]
-    async fn handshake_refuses_ecc_peers_in_both_roles() {
+    async fn handshake_refuses_non_machine_peers_in_both_roles() {
         for ecc_initiates in [true, false] {
             let (a, b) = lossy_pair(&[], &[]);
-            let (hybrid, ecc) = (Keypair::generate(), Keypair::generate_ed25519());
+            let (hybrid, ecc) = (Keypair::generate(), Keypair::generate_throwaway());
             let (ia, ib) = if ecc_initiates { (&ecc, &hybrid) } else { (&hybrid, &ecc) };
             let (la, lb) = tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::select! {
@@ -2734,7 +2853,7 @@ mod tests {
             // The hybrid side is the one that notices and refuses.
             let refused = if ecc_initiates { lb } else { la };
             assert!(
-                matches!(refused, Some(Err(Error::Crypto(ref e))) if e.contains("not a hybrid identity")),
+                matches!(refused, Some(Err(Error::Crypto(ref e))) if e.contains("not a machine")),
                 "ecc_initiates={ecc_initiates}"
             );
         }

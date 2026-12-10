@@ -1,225 +1,299 @@
-# Identity and cryptography v2
+# Identity and cryptography v3
 
-Status: **implemented (2026-10-20)**, except key lifetime on circuits (see
-"Key lifetime"). This is the spec for one hard break, wire version 10. It replaces how identities are built, how
-every handshake derives keys, how clients authenticate and how the daemon
-serves applications. After it, identities and the crypto wire format are
-frozen or extensible. Everything under "Local policy" may change without a
-break.
+Status: **in progress (2026-12)**. This is the spec for the identity reset at
+wire version 12. It replaces v2 (Ed25519 + Falcon-512 with committed
+backups), whose identities are refused.
 
-The break comes before the messenger (a shared message bus, roughly GNUnet's
-gnunet-messenger). The messenger needs authenticated members, signing bound
-to identities, and per-application isolation in the daemon. Doing the
-identity and post-quantum work in the same break means it never has to
-happen again.
+v2 tried to survive algorithm changes by committing each identity to four
+fixed backup keys. Two of the four were spent within two months: Curve25519 is
+now considered weak, and Falcon's lattice family is under pressure. v3 makes
+the identity independent of every algorithm it signs with day to day, so this
+is the last identity reset.
 
 ## Goals
 
-* **Post-quantum now.** Confidentiality is always hybrid (ML-KEM + X25519).
-  Authentication is hybrid for every long-lived identity.
-* **Identities survive future algorithm changes.** A SID commits to backup
-  keys, so retiring an algorithm changes the verification rule, not the SID.
-* **No negotiation, no fallback.** Each version accepts exactly one
-  algorithm per role. Anything else is refused, never downgraded.
-* **Keys are bound to transcripts.** Every handshake derives its keys from
-  the secrets *and* a hash of everything exchanged.
-* **Every connection names its client.** The client's SID is authenticated
-  on every connection. Hiding means using a throwaway SID.
-
-Out of scope: the DHT's walks and placement, and routing. The DHT *record
-encoding* does change, because records carry the signer's keys (see
-"Compatibility").
+* **This is the last identity reset.** Everything an address depends on is
+  frozen here (see "What is frozen"). Everything else can change in a
+  versioned release, rolled out gradually through the handshake's version
+  range.
+* **Addresses rest only on hash functions and on root keys that almost never
+  sign.** Roots certify the keys used day to day, so day-to-day algorithms
+  are replaced by a new certificate, not a new address.
+* **Survive the loss of a whole family.** A root set spans several families
+  (hash-based and lattice), and a certificate needs every root the code still
+  trusts. Dropping a broken family is a release.
+* **Post-quantum everywhere it matters.** Confidentiality is always hybrid
+  (ML-KEM-1024 + P-521). Authentication is post-quantum for every node and
+  every persistent identity. Only throwaways may authenticate classically.
+* **No negotiation, no fallback.** A verifier accepts exactly the algorithms
+  its trust policy lists. Anything else is refused, never downgraded.
+* **Fast enough for small boards.** Nodes sign and verify with ML-DSA-44.
+  Root signatures (about 1 s) happen only when an identity rotates its keys.
 
 ## Model
 
-* **A PeerId is a MAC address.** It names a node's location. Link
-  neighbours see it, and so does anyone the node reaches over a 1-hop
-  circuit or who resolves a Public identity's `peer` record.
+* **A PeerId is a MAC address.** It names a node's location: the hash of the
+  node's machine keys. Link neighbours see it, and so does anyone the node
+  reaches over a 1-hop circuit or who resolves a Public identity's `peer`
+  record.
 * **A ServiceId (SID) is an IP address.** Applications talk to SIDs. Every
   connection carries the client's authenticated SID.
-* **There are three kinds of identity:**
-  * **Persistent:** stored, named, may own a TNS zone; Public or Hidden.
-  * **Pseudonym:** a persistent identity that isn't your main one, usually
-    Hidden. Messenger room membership and anything else that must last uses
-    one.
-  * **Throwaway:** lives in memory only and belongs to one IPC client. It
-    can connect and listen (see "Throwaway identities").
-* **A client is anonymous only with both of:**
-  * a SID that leads back to nobody: a throwaway;
-  * enough hops that the host can't see the client's PeerId: Hidden with
-    `outbound_hops ≥ 3`.
+* **Three kinds of key holder:**
+  * **Machine** (PeerId): one per node, stored in `identity.key`. Signs link
+    handshakes, rekeys, circuit hops, hello and directory records.
+  * **Rooted identity** (persistent SIDs: the default identity, named
+    identities, pseudonyms): its SID commits to root keys; a certificate
+    signed by the roots names the keys it signs with.
+  * **Direct identity** (throwaways, disposable record keys): its SID is the
+    hash of the keys it signs with. No roots, no certificate, nothing to
+    rotate.
+* **A client is anonymous only with both of:** a SID that leads back to
+  nobody (a throwaway), and enough hops that the host can't see the client's
+  PeerId (Hidden with `outbound_hops ≥ 3`).
 
-  A long-lived SID over 3 hops is an unlocatable pseudonym whose
-  connections can be linked. A fresh SID over 1 hop hides nothing.
+## What is frozen
 
-## Primitives
+Changing any of these needs another identity reset. Everything not listed is
+wire format or local policy and can change by release.
 
-| Role | Algorithm | Standard | Sizes |
+| Frozen | Section |
+|---|---|
+| The hash function `H` and its labels | "Encoding" |
+| Algorithm ids (`u32`, never reused) | "Algorithm registry" |
+| How PeerIds and SIDs are computed from keys | "Identifiers" |
+| Root and machine key derivation from the seed | "Key derivation" |
+| The certificate format and its signed message | "Certificates" |
+| The signature container and the rule for checking it | "Signatures and trust policy" |
+
+The trust policy itself (which algorithms are currently trusted) is not
+frozen: it is a table in code, changed by release.
+
+## Encoding
+
+* All integers are big-endian. Lengths are `u32` unless stated.
+* The one hash, used for every frozen derivation:
+
+  ```
+  H(label, data, n = 32) = SHAKE256(len(label)(u8) || label || data)[..n]
+  ```
+
+  SHAKE256 (Keccak) is used for everything frozen because it has kept the
+  widest margin against cryptanalysis: published attacks reach about 6 of
+  Keccak's 24 rounds, against 37–39 of SHA-256's 64 steps after a jump in 2026.
+  BLAKE3 stays where a release can replace it: KDFs, MACs, transcripts.
+* Addresses are 32 bytes. Impersonating an existing SID or PeerId needs a
+  second preimage: 2^256 classically, about 2^128 with Grover. A collision
+  only lets an attacker give two of its own identities one address.
+
+## Algorithm registry
+
+`u32` ids. An id is never reused, even for a withdrawn algorithm. Ids from
+`0x8000_0000` up are for experiments; release builds refuse them.
+
+| Id | Algorithm | Public key | Signature / ciphertext |
 |---|---|---|---|
-| Classical signature | Ed25519 | RFC 8032 | pk 32, sig 64 |
-| PQ signature (active) | Falcon-512 | round 3; FIPS 206 (FN-DSA) not yet final | pk 897, sig ≈ 660 (≤ 666) |
-| PQ signature (backup) | ML-DSA-44 | FIPS 204 | pk 1312, sig 2420 |
-| PQ signature (backup) | SLH-DSA-SHA2-128s | FIPS 205 | pk 32, sig 7856 |
-| KEM | ML-KEM-768 + X25519, combined as below | FIPS 203; X-Wing structure | pk 1216, ct 1120, ss 32 |
-| Hash / KDF / MAC | BLAKE3 (`derive_key`, keyed) | | 32 B |
-| AEAD | XChaCha20-Poly1305 | | |
+| `0x0000_0001` | ML-DSA-44 (FIPS 204) | 1312 | 2420 |
+| `0x0000_0002` | ML-DSA-65 (FIPS 204) | 1952 | 3309 |
+| `0x0000_0003` | ML-DSA-87 (FIPS 204) | 2592 | 4627 |
+| `0x0000_0010` | SLH-DSA-SHAKE-128f (FIPS 205) | 32 | 17088 |
+| `0x0000_0011` | SLH-DSA-SHAKE-256s (FIPS 205) | 64 | 29792 |
+| `0x0000_0012` | SLH-DSA-SHA2-256s (FIPS 205) | 64 | 29792 |
+| `0x0000_0020` | Falcon-512 (round 3 encoding) | 897 | ≤ 666 |
+| `0x0000_0030` | ECDSA P-521, SHA-512, low-S | 67 (SEC1 compressed) | 132 (`r ‖ s`) |
+| `0x0000_0100` | KEM: ML-KEM-1024 (FIPS 203) + ECDH P-521 | 1635 | 1635 |
 
-* **v1 used Kyber768 round 3 and called it ML-KEM.** `pqcrypto-kyber 0.8`
-  derives a different shared secret from FIPS 203, so the two don't
-  interoperate. v2 uses FIPS 203.
-* **Security levels.** Falcon-512 is NIST level 1 and ML-KEM-768 level 3.
-  That pairing is accepted: Falcon-1024 would double every signature.
-* **Crates.**
-  * RustCrypto `ml-kem` 0.3 (FIPS 203), `ml-dsa` 0.1 (FIPS 204) and
-    `slh-dsa` 0.2.0-rc.5 (FIPS 205, pinned). They are wrapped in
-    `crates/tarnet-pq` behind non-generic functions, so they compile
-    optimised in debug builds too. Unoptimised, an SLH-DSA key generation
-    takes about half a second.
-  * Falcon-512 is `pqcrypto-falcon` 0.3 (round 3).
-  * `fn-dsa` was not used: it implements the FN-DSA *draft*, and its own
-    docs warn that its keys may not match the final standard.
-* Measured on an Apple-silicon Mac (pqcrypto, release build): Falcon-512
-  keygen 3.9 ms, sign 86 µs, verify 13 µs; ML-KEM-768 keygen 7 µs; Ed25519
-  keygen 8 µs. A Pi Zero is expected to be 30–60× slower (not measured).
+* ML-DSA and SLH-DSA sign in FIPS "pure" mode with an empty context; every
+  tarnet message already begins with its own domain label.
+* ECDSA signatures must have `s ≤ n/2`; the other half is refused, so a
+  signature has one encoding. The signer's nonce is hedged (a CSPRNG seeded
+  with the key, the message hash and fresh randomness), so broken randomness
+  can't repeat a nonce. Verifiers can't tell and don't need to.
 
 ### KEM combiner
 
 ```
-pk = pk_X(32) || ek_M(1184)
-(ct_M, ss_M) = ML-KEM-768.Encaps(ek_M)             FIPS 203, fresh random m
-(ct_X, ss_X) = X25519 ephemeral DH with pk_X       ct_X = the ephemeral public key
-ct = ct_X(32) || ct_M(1088)
-ss = BLAKE3-derive_key("tarnet kem v2", ss_M || ss_X || ct_X || pk_X)
+pk = pk_P(67, compressed) || ek_M(1568)
+(ct_M, ss_M) = ML-KEM-1024.Encaps(ek_M)
+(ct_P, ss_P) = ephemeral ECDH P-521 with pk_P     ct_P = the ephemeral key, compressed
+                                                  ss_P = the shared x-coordinate (66)
+ct = ct_P(67) || ct_M(1568)
+ss = BLAKE3-derive_key("tarnet kem v3", ss_M || ss_P || ct_P || pk_P)
 ```
 
-This follows X-Wing (draft-connolly-cfrg-xwing-kem): it binds the X25519
-ciphertext and public key, and ML-KEM's own shared secret already binds
-`ct_M`. Only tarnet uses this, so the draft's status doesn't matter.
-Today's combiner hashes the two secrets alone.
+The X-Wing structure as in v2, with P-521 in place of X25519. ML-KEM's own
+secret binds `ct_M`. Points are checked to be on the curve and not the
+identity; a failure is a hard error.
 
-### Rules for every key agreement
-
-1. **Session KEMs are always the combined KEM above**, whatever scheme the
-   identity uses. Any node can run an ephemeral ML-KEM, so ECC throwaways
-   get PQ confidentiality too.
-2. **Algorithm bytes stay on the wire for future versions, but each version
-   accepts exactly one value.** Other values are refused (DESTROY, refusal,
-   handshake abort). There is no `negotiate`.
-3. **Keys come from `KDF(secret, H(transcript))`.** The transcript covers
-   the version, every public key, every ciphertext, both nonces and the
-   identities. Circuits already do this, and v2 extends it to links,
-   rekeys, tunnels and INTRODUCE.
-4. **Parse failures are hard errors.** No code path rebuilds a weaker
-   identity or key from bytes it couldn't parse.
-
-## Identity v2
-
-### Seed and key derivation
-
-Each identity has a 32-byte master seed `S`. Every key comes from it under
-its own label:
+## Identifiers
 
 ```
-k(label) = BLAKE3-derive_key("tarnet identity v2 " || label, S)
+leaf(algo, pk) = H("tarnet key leaf v3", algo(u32) || pk)
 
-Ed25519 seed        = k("ed25519")
-ML-DSA-44 ξ         = k("ml-dsa-44")                                   FIPS 204 KeyGen_internal
-SLH-DSA seeds       = XOF(derive_key("tarnet identity v2 slh-dsa seeds", k("slh-dsa")))[..48]
-                                                                       SK.seed, SK.prf, PK.seed
-Falcon-512          = random key generation (round-3 Falcon fixes no seeded derivation)
-
-static KEM, generation n:
-  kem_seed          = derive_key("tarnet identity v2 kem", S || n(u32))
-  X25519            = derive_key("tarnet identity v2 x25519", kem_seed)  no longer the Ed25519 seed
-  ML-KEM-768 (d, z) = XOF(derive_key("tarnet identity v2 ml-kem-768", kem_seed))[..64]
-```
-
-* **Stored form:**
-
-  ```
-  version(2) || scheme || seed(32) || kem_generation(u32) || id_check(32)
-    [hybrid] || falcon_sk_len(u16) || falcon_sk || falcon_pk_len(u16) || falcon_pk
-             || mldsa44_leaf(32) || slhdsa_leaf(32)
-  ```
-
-  * The Falcon key pair is stored because no standard fixes its key
-    generation.
-  * The backup leaves are derived once, when the identity is created, and
-    stored. SLH-DSA key generation is slow on small machines, and the leaves
-    are what the identity commits to.
-* **On load,** the Ed25519 key and the static KEM key are re-derived from
-  the seed and the bundle is rebuilt. If it doesn't hash to `id_check` (the
-  PeerId-domain hash), loading fails. A mismatch is a hard error, never a
-  fallback.
-* **The static KEM key rotates with its generation `n`.** It is published
-  in intro records signed by the identity and is not part of the SID.
-* **Every identity's static KEM is hybrid,** ECC throwaways included:
-  ML-KEM key generation costs microseconds, so INTRODUCE to any identity is
-  post-quantum confidential.
-* **Disposable record keys** (the outer signer of pool claims) are hybrid,
-  so a quantum attacker can't forge a higher-sequence copy that pushes the
-  real one out. Their backup leaves are random: a key used once never needs
-  them.
-* **Wire values:** identity class `0x11` Ed25519 (ECC) and `0x12`
-  Ed25519 + Falcon (hybrid); KEM `0x03`. v1 values are rejected.
-
-### Key bundle and identifiers
-
-```
-leaf(algo, pk) = BLAKE3-derive_key("tarnet key leaf v2", algo || pk)
-
-bundle = version(u8)=2 || slot_count(u8) || slot*        slots in increasing algo order
-slot   = algo(u8) || form(u8) || len(u16) || bytes
+bundle = version(u8)=3 || kind(u8) || count(u8) || slot*      strictly increasing algo
+slot   = algo(u32) || form(u8) || len(u32) || bytes
            form 0: bytes = the public key
-           form 1: bytes = its leaf (32 B), the key itself not revealed
+           form 1: bytes = its leaf (32), the key not revealed
 
-SID     = BLAKE3-derive_key("tarnet sid v2",     version || slot_count || leaf_1 || … || leaf_n)
-PeerId  = BLAKE3-derive_key("tarnet peer-id v2", version || slot_count || leaf_1 || … || leaf_n)
+id(domain) = H(domain, version || kind || count || leaf_1 || … || leaf_n)
+PeerId     = id("tarnet peer-id v3")    kind 0x01 machine
+SID        = id("tarnet sid v3")        kind 0x02 direct, 0x03 rooted
 ```
 
-Algorithm ids: `0x01` Ed25519, `0x02` Falcon-512 (round-3 key encoding),
-`0x03` ML-DSA-44, `0x04` SLH-DSA-SHA2-128s. Ids are never reused.
+* **The kind is part of the preimage,** so the three kinds can never collide,
+  and a new kind can be added later without touching existing ones.
+* **Which keys a bundle reveals doesn't change the id.** A machine reveals the
+  keys it signs with and gives only leaves for its committed backups.
+* **A rooted identity's committed keys are its roots.** They are revealed in
+  its certificate, never in a bundle on the wire.
 
-* **Hybrid identity:** commits to `{01, 02, 03, 04}` and reveals 01 and 02.
-  A revealed bundle is about 1.0 KB: 36 + 901 + 2 × 36 + header.
-* **ECC throwaway:** commits to `{01}` only. It is a different preimage, so
-  it can never collide with a hybrid identity's SID.
-* **PeerIds must be hybrid.**
-* SIDs and PeerIds stay 32-byte hashes, so addresses look the same as today.
+### Machines
 
-### Signatures and verification policy
+A machine commits to three keys, derived from its seed (see "Key
+derivation"):
 
-```
-signature = count(u8) || (algo(u8) || len(u16) || sig)*
-signed message = the caller's domain-separated message (each use has its own label)
-```
-
-A signature is valid for an identity when:
-
-1. the bundle hashes to the identity;
-2. the bundle's committed set is one the current policy allows;
-3. every algorithm the policy requires is revealed in the bundle and its
-   signature verifies.
-
-**Policy 1** (wire v10):
-
-| Committed set | Required signatures |
+| Algorithm | Role today |
 |---|---|
-| `{01, 02, 03, 04}` | Ed25519 **and** Falcon-512 |
-| `{01}` (ECC throwaway) | Ed25519 |
-| anything else | rejected |
+| ML-DSA-44 | Signs (revealed) |
+| ML-DSA-87 | Backup, if ML-DSA-44's margin is lost |
+| SLH-DSA-SHAKE-128f | Emergency backup if lattices fail; signs in milliseconds, 17 KB signatures |
 
-**Changing algorithms later is a software release, not new identities:**
+A release switches machines to a backup by trusting it and distrusting
+ML-DSA-44. Machines then reveal the backup; PeerIds stay the same. A machine
+bundle revealing ML-DSA-44 is about 1.4 KB.
 
-* If FN-DSA ends up with Falcon's key format, it is the same key under a
-  new signing algorithm.
-* If its key format differs, or Falcon has trouble, a release switches to
-  "Ed25519 and ML-DSA-44". Identities then reveal slot 03 and keep their
-  SIDs.
-* If lattices fail, a release switches to SLH-DSA (slot 04). Its 7.8 KB
-  signatures are an emergency cost.
+### Direct identities
 
-Nothing helps if lattices and hash functions both fail.
+A direct identity's bundle reveals every key it commits to:
+
+* **Throwaways:** one P-521 key. Signatures are 132 B; authentication is
+  classical, which is accepted for an identity nobody trusts yet. Session and
+  INTRODUCE confidentiality are still post-quantum (every identity's static
+  KEM is hybrid).
+* **Disposable record keys** (outer signers of pool claims): one ML-DSA-44 key,
+  so a quantum attacker can't forge a higher-sequence copy that pushes the
+  real one out.
+
+## Certificates
+
+A rooted identity's key-set certificate binds its SID to the keys it uses day
+to day.
+
+```
+cert   = version(u8)=1 || sid(32) || seq(u64) || roots || fields || sigs
+roots  = count(u8) || (algo(u32) || len(u32) || pk)*        strictly increasing algo
+fields = count(u16) || field*                               increasing (type, bytes)
+field  = type(u32) || flags(u8) || len(u32) || value
+sigs   = a signature container (see below) by the roots
+
+signed = "tarnet keyset v1" || len(u32) || body              body = cert up to sigs
+cert_id = H("tarnet keyset id v1", cert)
+```
+
+* **The roots must hash to `sid`** as a kind 0x03 bundle with every slot in
+  form 0.
+* **Flags:** bit 0 = critical; the other bits must be zero. A verifier that
+  doesn't know a field's type ignores it, unless it is critical, in which
+  case it refuses the certificate. New key roles and attributes can therefore
+  be added without a reset; only verifiers that predate a critical field
+  refuse it.
+* **Fields defined in version 1:**
+
+  | Type | Name | Value | Rule |
+  |---|---|---|---|
+  | `0x0001` | `sign-key` | `algo(u32) \|\| pk` | At least one; at most one per algorithm |
+  | `0x0002` | `blind-key` | `algo(u32) \|\| pk` | At most one; the TNS envelope key (P-521 today) |
+  | `0x0003` | `retired` | empty, critical | The identity is retired: refuse every signature |
+  | `0x0004` | `successor` | `sid(32)` | A hint that the identity continues as another SID |
+
+* **Sequence:** a verifier keeps the highest sequence it has accepted for each
+  SID (its floor). It refuses a certificate below the floor, and a different
+  certificate with the same sequence. There is no expiry: nothing compares
+  clocks between nodes. An everyday key that leaked and was replaced can
+  still fool a verifier that has never seen the newer certificate; that is
+  the accepted residual.
+* **Size** with the default roots and one ML-DSA-65 key: about 40 KB, almost
+  all of it the SLH-DSA signature. A node fetches it once per identity it
+  learns and caches it.
+
+Roots sign nothing else. The owner signs a new certificate when the identity
+is created, when a release changes the everyday algorithms, and when an
+everyday key must be replaced.
+
+## Signatures and trust policy
+
+```
+sig = count(u8) || (algo(u32) || len(u32) || bytes)*         strictly increasing algo
+```
+
+A signature is checked against a key set `K` (one key per algorithm) under
+the trusted set `T` for the signer's role:
+
+1. `R` = the keys in `K` whose algorithm is in `T`. `R` must not be empty.
+2. Every key in `R` has an entry, and it verifies.
+3. An entry for an algorithm in `K` but not in `T` is ignored. An entry for an
+   algorithm not in `K` refuses the signature.
+
+| Signer | `K` | `T` |
+|---|---|---|
+| Certificate | its roots | trusted roots |
+| Rooted identity | its certificate's `sign-key`s | trusted identity signing |
+| Machine | the keys its bundle reveals | trusted machine |
+| Direct identity | the keys its bundle reveals | trusted direct |
+
+* **No downgrade.** A key whose algorithm is still trusted can never be left
+  out, so an attacker who breaks one family still needs all the others.
+* **Taking a blow.** When a family is broken, a release removes it from `T`.
+  Certificates and signatures then stand on the remaining families, and
+  addresses don't change. An identity whose committed roots are all
+  distrusted is dead.
+* **Ignored entries keep transitions smooth.** A signer can include an entry
+  for an algorithm older verifiers still require, and newer ones skip it.
+  Because entries can be ignored, never identify a message by hashing its
+  signature.
+
+**Trust policy, wire v12** (`src/identity/policy.rs`; not frozen):
+
+| Role | Trusted | Used when creating |
+|---|---|---|
+| Roots | ML-DSA-87, SLH-DSA-SHAKE-256s, SLH-DSA-SHA2-256s | SLH-DSA-SHAKE-256s + ML-DSA-87 |
+| Identity signing | ML-DSA-65, ML-DSA-87, Falcon-512 | ML-DSA-65 (each identity picks) |
+| Machine | ML-DSA-44, ML-DSA-87, SLH-DSA-SHAKE-128f | ML-DSA-44 revealed |
+| Direct | P-521, ML-DSA-44 | P-521 (throwaways), ML-DSA-44 (disposable) |
+| TNS blinding | P-521 | P-521 |
+| KEM | ML-KEM-1024 + P-521 | the same |
+
+* **Kinds per use:** PeerIds must be machines; persistent identities must be
+  rooted; throwaways and disposable record keys are direct.
+
+## Key derivation
+
+Every machine and identity has a 32-byte seed. Keys come from it:
+
+```
+machine key, algorithm a     = H("tarnet machine v3", seed || a(u32), len(a))
+root key, algorithm a        = H("tarnet root v3", seed || a(u32), len(a))
+signing key, a, generation g = H("tarnet sign v3", seed || a(u32) || g(u32), len(a))
+blind key, a, generation g   = H("tarnet blind v3", seed || a(u32) || g(u32), len(a))
+static KEM, generation g     = H("tarnet kem v3", seed || g(u32), 64 + 66)
+                               ML-KEM-1024 (d, z) = first 64; P-521 scalar = the rest
+```
+
+| Algorithm | `len(a)` | Used as |
+|---|---|---|
+| ML-DSA-* | 32 | ξ for FIPS 204 KeyGen_internal |
+| SLH-DSA-*-256s | 96 | SK.seed ‖ SK.prf ‖ PK.seed for FIPS 205 slh_keygen_internal |
+| SLH-DSA-*-128f | 48 | the same, 16 bytes each |
+| P-521 | 66 | top 7 bits cleared, then taken as the scalar; outside `[1, n)` is refused (probability about 2^-260) |
+| Falcon-512 | — | random key generation (no standard seeded derivation); the key is stored |
+
+* **Frozen:** machine and root derivation, because addresses commit to those
+  keys. A library update that changed a derived key would change an address,
+  so loading checks the address and refuses on a mismatch.
+* **Not frozen:** signing, blind and KEM keys. The certificate or a signed
+  record names them, so generations can be bumped freely.
+* **SLH-DSA implementations** must match FIPS 205 exactly. RustCrypto
+  `slh-dsa` 0.2.0 was cross-checked against OpenSSL 4.1 for SHA2-128s,
+  SHA2-256s and SHAKE-256s.
 
 ## Handshakes
 
@@ -489,7 +563,7 @@ a fresh SID until its owner goes away. The CLI front end (`tarnet expose
 let sid = api.create_ephemeral_identity(EphemeralOptions {
     privacy: PrivacyLevel::Hidden { intro_points: 3 },  // the default
     outbound_hops: 3,
-    scheme: IdentityScheme::FalconEd25519,              // or Ed25519
+    scheme: IdentityScheme::Rooted,                     // or Throwaway
 }).await?;
 api.connect_as(target, mode, port, Some(sid)).await?;
 api.listen_hidden(sid, mode, port, 3, options).await?;
@@ -507,7 +581,10 @@ api.drop_ephemeral_identity(sid).await?;  // also when the owning client disconn
 | Visible to and usable by | its owning IPC client only |
 | Lifetime | until dropped, its owner disconnects, or the daemon restarts |
 
-* **ECC throwaways** (`{01}`, Ed25519) skip Falcon key generation.
+* **Rooted throwaways** (the default) have a single ML-DSA-87 root, so they
+  are created in milliseconds; they don't need to outlive a lattice break.
+* **ECC throwaways** (`IdentityScheme::Throwaway`, one P-521 key, no
+  certificate) skip post-quantum key generation entirely.
   * Their session confidentiality is still PQ (see the key agreement
     rules), and so is INTRODUCE to them: every identity's static KEM is
     hybrid.
@@ -528,12 +605,12 @@ api.drop_ephemeral_identity(sid).await?;  // also when the owning client disconn
 * **Already published data runs out its TTL.** The DHT never deletes. No
   tombstone is published on drop, because it would mark the moment of death.
 * **Key generation:** the daemon keeps a small in-memory pool of generated
-  hybrid key sets (two), refilled in the background, so creation returns
+  rooted throwaways (two), refilled in the background, so creation returns
   instantly.
 * **Republishing:** the node republishes signed content for its persistent
   Public identities. It doesn't for throwaways or Hidden identities: the
   re-PUTs on link-up would link them to the host. Their owners republish.
-* **Creation rules:** persistent identities must be hybrid, and labels
+* **Creation rules:** persistent identities must be rooted, and labels
   starting with `~` are reserved for throwaways (`~` followed by the first
   12 characters of the SID). Throwaways can't be updated or deleted, only
   dropped.
@@ -629,95 +706,54 @@ No wire change.
 
 ## Removed
 
-* `KemAlgo::negotiate_rekey` and every choice of session KEM made from
-  an identity's scheme.
-* Ed25519-only (`0x01`) persistent identities and PeerIds.
-* The v1 seed migration (`crates/tarnetd/src/main.rs:779`), the deprecated
-  `Keypair::from_bytes`, and the fallback that builds a classic keypair from
-  an identity it failed to parse (`src/node/mod.rs:699`).
-* Deriving the static X25519 key from the Ed25519 signing seed.
-* The full key derivation for every pool publish. The outer signer stays
-  hybrid, so that a quantum attacker can't forge a higher-sequence copy
-  that pushes the real one out, but a disposable key skips the backup keys.
-* Dead code: the `pubkey_cache` KEM placeholder and the unused X25519
-  helpers in `src/identity.rs`.
+* Curve25519 entirely: Ed25519 and X25519 keys, their derivations, and the
+  `ed25519-dalek`, `x25519-dalek` and `curve25519-dalek` dependencies.
+* v2's committed backup keys and the identity schemes built on them
+  (`FalconEd25519`, Ed25519-only); every v2 SID and PeerId.
+* ML-KEM-768 for sessions: every KEM is ML-KEM-1024 + P-521.
+* Algorithm choice by negotiation: a verifier accepts what its trust policy
+  lists (see "Signatures and trust policy").
 
 ## Compatibility and rollout
 
-* **Wire version 10, a hard break.** Every SID and PeerId changes. Routing
+* **Wire version 12, a hard break.** Every SID and PeerId changes. Routing
   tables, directory records, TNS zones, peer records and petnames start
   over, and every node needs the new build, relays included. There is no
-  import from v1 identities.
-* **DHT record encoding changes.** `signer_algo || pk_len || signer_pubkey`
-  and the signature field become `bundle` and a policy signature. Walks,
-  placement, admission and the local policy are untouched.
-* **TNS:** the blinded envelope stays Ed25519-only by design. A quantum
-  attacker could flood a label location but not forge its contents. The
-  blinding factor hashes the bundle instead of the raw key. ZoneKey
-  descriptors and inner bundles carry bundles.
+  import from v2 identities.
+* **The daemon refuses to start on v2 identities,** whether in the identity
+  file or `state.db`, and explains why, so the data directory has to be
+  moved aside.
+* **DHT records** carry v3 signers. A rooted signer's certificate travels
+  separately: in its `ZoneKey` descriptor, which is published before the
+  identity's first signed record or label, and by `CertRequest`/`CertChunk`
+  from the neighbour a record came from (see [DHT](dht.md)).
+* **TNS:** label envelopes are blinded P-521 ECDSA. A quantum attacker could
+  flood a label location but not forge its contents, which carry the
+  identity's post-quantum signature.
 * People who saved SIDs (TNS delegations, `tns set … zone …`) re-enter them.
-* **The daemon refuses to start on v1 identities,** whether in the identity
-  file or `state.db`. It explains why rather than converting them, so the
-  data directory has to be moved aside.
-* **Tests** added with the change:
-  * bundle canonical-form and policy tests;
-  * identity derivation, storage and refusal tests;
-  * KEM combiner tests;
-  * v2 handshake tests: an ECC peer refused in both roles, PeerId pinning,
-    low-order X25519 refused, loss cases;
-  * rekey chaining and age tests;
-  * tunnel transcript, overlap and rekey tests;
-  * client-auth binding tests;
-  * multi-cell gap-filling tests;
-  * IPC scoping tests;
-  * persistence lifecycle tests;
-  * e2e: an ECC node refused, the host seeing the client's SID (direct and
-    hidden), a throwaway as client, a Hidden throwaway serving until
-    dropped, identity-signed DHT records across nodes.
-* **Slow links** (local policy, no wire change). Making the firewall tests
-  pass reliably needed changes that also matter on HC-12 and ESP-NOW. The
-  slow-link test failed on v1 too.
-  * **Background preemption:** a background message (a 2 KB DHT record)
-    no longer holds the line for its whole airtime. Foreground messages
-    alternate with its fragments, and fragments still queued aren't resent
-    on NACK.
-  * **Sparse flows:** a flow is sparse by the bytes it sent lately, so a
-    window-limited bulk stream no longer counts as interactive whenever its
-    queue empties.
-  * **Retransmission timeout:** after a timeout, the backed-off RTO holds
-    for new packets until a valid sample (RFC 6298 5.5–5.7). Without that, a
-    path slower than the initial RTO retransmitted every packet and never
-    got a sample.
-  * **Timestamp echo (wire):** stream DATA carries the sender's own
-    millisecond clock, `seq(u32) || timestamp(u16) || kind || body`, and
-    StreamAck may end with `echo(u16)`, the timestamp of the last DATA
-    received since the previous ACK. Every echo is a valid RTT sample, even
-    for a retransmission. Under heavy random loss most delivered packets
-    were retransmitted, so Karn's rule gave no samples and the backed-off
-    floor made every new packet wait 8 s (10 messages at 50% loss took up to
-    37 s; now 1–8 s). Only the sender's own clock is compared, so this is
-    clock-free.
-  * **ACKs ride on data (wire):** an ACK owed when a small DATA packet goes
-    out travels in the same cell (`StreamDataAck`, relay cell 0x18), and a
-    due ACK waits for a DATA packet that is ready to go with room for it. An
-    interactive reply then acknowledges what it answers: on a 2 KB/s line,
-    bulk next to an interactive session went from about 5 KB to 9–10 KB in
-    the test, and the worst keystroke round trip from 0.8 s to 0.68 s.
-  * **Frame size kept at 256 B:** frames sized to split a cell evenly
-    (three of 207 B) cut an isolated cell's airtime by a fifth but lost
-    about 20% of bulk throughput. With 256 B frames the next cell starts in
-    the room a cell's last fragment leaves.
-  * **CREATED replay:** a node answers a resent CREATE with the cached
-    CREATED only once the previous copy has had twice its airtime to arrive.
-    The sender times resends by its own link, and on a slow uplink of ours
-    the ~3 KB post-quantum CREATED takes seconds: five queued copies held a
-    2 KB/s line for 9 s.
-  * **ACKs:** an ACK identical to one sent within a round trip is
-    suppressed, and the delayed ACK (25 ms) merges the receipt ACK with the
-    window update.
-  * **Stream setup:** stream setup retries back off to at most 4 s (or 4×
-    the message's airtime), with 10 retries, matching the multi-cell setup
-    message.
+* **Frozen test vector:** the machine key derived from an all-`07` seed has
+  PeerId `4728b8cb883b05bab8ef2017400aef426148cb303177636d52d969055fa66427`
+  (`machine_derivation_is_frozen`). A change to it is an identity reset.
+* **Transport hardening** shipped with v3 (local policy, no wire change
+  except `DhtGetCancel`):
+  * at most 8 unauthenticated inbound handshakes at once per source (an
+    IPv4 address or IPv6 /64; loopback exempt), on top of the global cap;
+  * new rekey requests from a peer are answered at most 4 at once and 2 per
+    second after that; retries of an answered request are free, and an
+    ignored request is retried by its sender;
+  * handshake, rekey, record and certificate public-key operations run on
+    the blocking pool, at most one per core at a time, not on the async
+    workers;
+  * partly reassembled messages are capped at 64 MiB per process across all
+    links and streams; a fragment over the cap drops its message.
+* **Slow links** (local policy). Very slow links (around 2 KB/s) are no
+  longer a target, and their end-to-end test was removed. What remains:
+  * certificates are served in 4 KiB chunks with 10 s per chunk;
+  * a TNS lookup asks one label lane first and waits for replies still
+    arriving (see [TNS](tns.md));
+  * DHT searches cancel their walks when they end;
+  * the background-preemption, sparse-flow, RTO, timestamp-echo,
+    ACK-on-data and CREATED-replay changes from v2 stay.
 
 ## v1 → v2
 

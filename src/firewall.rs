@@ -141,7 +141,10 @@ fn proto_category(mt: MessageType) -> ProtoCategory {
         | MessageType::DhtGetResponse
         | MessageType::DhtWatch
         | MessageType::DhtWatchNotify
-        | MessageType::DhtNeighbor => ProtoCategory::Dht,
+        | MessageType::DhtNeighbor
+        | MessageType::DhtGetCancel
+        | MessageType::CertRequest
+        | MessageType::CertChunk => ProtoCategory::Dht,
 
         MessageType::TunnelKeyExchange | MessageType::TunnelKeyResponse => ProtoCategory::Tunnel,
 

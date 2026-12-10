@@ -5,6 +5,7 @@ pub mod channel;
 pub mod circuit;
 pub(crate) mod codec;
 pub mod crypto;
+pub(crate) mod cpu;
 pub mod directory;
 pub mod dht;
 pub mod firewall;

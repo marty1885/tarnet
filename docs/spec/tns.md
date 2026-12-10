@@ -2,9 +2,10 @@
 
 TNS keeps `label.SID`, local petnames, aliases, delegation, and the existing
 identity algorithms. Each published label has its own encrypted record sets
-at four independent DHT locations. Storage checks a blinded Ed25519 envelope
-and a hash puzzle. Readers decrypt and authenticate the complete record set
-with the zone's identity signature, including Falcon for hybrid identities.
+at four independent DHT locations. Storage checks a blinded P-521 ECDSA
+envelope and a hash puzzle. Readers decrypt and authenticate the complete
+record set with the zone's post-quantum identity signature (ML-DSA, or
+Falcon-512 for identities that chose it; see [Identity v3](identity.md)).
 
 The zone identity public key and authoritative version are absent from label
 envelopes. Knowledge of a SID still permits targeted label guessing. Storage
@@ -14,11 +15,22 @@ limit attacks on availability without promising post-quantum write exclusion.
 
 ## Identity key discovery
 
-A small identity-signed `ZoneKey` descriptor at `zone_key(SID)` bootstraps the
-original public key. Its value is a fixed protocol marker, with no label
-directory, record values, or label references. The reader verifies the complete
-public key against the requested SID and verifies its identity signature.
-Validated public keys can be cached independently of mutable label data.
+An identity-signed `ZoneKey` descriptor at `zone_key(SID)` bootstraps the
+original public key. A direct identity's value is a fixed protocol marker; a
+rooted identity's value is its certificate, which carries the P-521 blind key
+and is the certificate's home in the DHT (other nodes verifying that
+identity's signatures fetch it from here). It has no label directory, record
+values, or label references. The reader verifies the complete public key
+against the requested SID and verifies its identity signature; verifying a
+rooted descriptor accepts its certificate. Validated public keys are cached
+independently of mutable label data, so a repeat lookup fetches no
+descriptor while its key and certificate are cached.
+
+A publisher sends its descriptor with a label publication only if it has not
+sent the same certificate within the last half of the descriptor's TTL; the
+timer refresh publishes it on the same rule. Signed content records are
+preceded by their signer's descriptor for the same reason: the storing node
+must be able to verify them.
 
 This lookup exposes the SID to its storage nodes. Those nodes can perform the
 targeted guessing allowed to any SID holder. Label-storage nodes do not receive
@@ -31,20 +43,17 @@ Labels retain their existing exact UTF-8 interpretation. All variable-length
 inputs use explicit big-endian lengths. Domains are distinct from pool records,
 identity signatures, content keys, and the previous zone-root protocol.
 
-For each lane `i` in `0..4`, derive a scalar from a 64-byte BLAKE3 XOF over a
-domain, the complete identity public key, the label, and the lane. Reduce it
-modulo the Ed25519 group order. Multiply the identity's Ed25519 public point by
-this scalar to obtain the lane's blinded public key. Including the complete
-hybrid key prevents identities sharing an Ed25519 component from sharing a
-namespace. Reject zero scalars and invalid, small-order, or non-prime-order
-public points.
+For each lane `i` in `0..4`, derive a P-521 scalar from a domain-separated
+hash over the SID, the identity's P-521 blind public key, the label, and the
+lane. Multiply the blind public point by this scalar to obtain the lane's
+blinded public key. Binding the SID prevents identities sharing a blind key
+from sharing a namespace. Reject zero scalars and invalid public points.
 
 The DHT location is a domain-separated 64-byte hash of the blinded public key.
-The publisher derives the corresponding signing scalar from its expanded
-Ed25519 seed. Derived signing uses a private, domain-separated nonce prefix
-bound to the blinding factor and message; it never reuses the identity's normal
-signing nonce derivation directly. Storage verifies the signature using strict
-Ed25519 verification and checks that the location hashes from that exact key.
+The publisher signs with its blind secret scalar multiplied by the factor:
+ECDSA over P-521 with SHA-512, a hedged nonce (fresh randomness mixed into
+the deterministic derivation) and low-S normalisation. Storage verifies the
+signature and checks that the location hashes from that exact key.
 
 The four lanes have distinct keys and independently randomized encryption.
 Each lane uses `ceil(rho / 2)` originator walks for both PUT and GET, where
@@ -100,7 +109,8 @@ Admission, candidate caps, global capacity, and response-size limits remain
 enforced even for valid envelopes. A source can create its own valid addresses;
 ECC admission is not a substitute for network and storage budgets. A quantum
 attacker able to forge a blinded signature can inject candidates but still
-cannot create a reader-valid Falcon publication. Retention and independent
+cannot create a reader-valid publication without the identity's
+post-quantum signing key. Retention and independent
 lanes mitigate crowding; they do not make it impossible.
 
 ## Publication and resolution
@@ -115,16 +125,24 @@ Withdrawals publish signed tombstones and retain their intent across restarts.
 Petnames that have never been published remain local. Hidden identities refresh
 on their existing intro timer; link changes must not expose their publications.
 
-A reader obtains the public key descriptor, derives all four locations, and
-searches them within the existing resolution deadline. After the first
-acceptable authenticated answer, it allows 150 ms for the other lanes, without
-waiting for a missing lane's full timeout. It verifies envelopes,
+A reader obtains the public key descriptor and derives all four locations.
+It searches one lane, chosen at random, first: any lane carries the whole
+answer, and asking all four at once means receiving up to four copies. The
+other three are searched after 1 s, or at once if the first lane's search
+ends empty; the second step waits while a large reply is still arriving
+slowly (see [DHT](dht.md), "Slow replies"). After the first acceptable
+authenticated answer it allows 150 ms for lanes already searched and does
+not start the rest. Each search has the 10 s step deadline, extended while a
+reply is still arriving; a whole resolution is capped at 60 s. It verifies envelopes,
 decrypts matching candidates, and verifies their complete identity signatures.
 The greatest authenticated sequence determines the answer, including tombstones.
 Cached version floors prevent a known newer answer from being replaced by an
 older publication while that bounded state is retained; restart or bounded
 eviction can forget it. Fresh readers still cannot prove that a storage node
-supplied the latest version.
+supplied the latest version. Answering from the first lane trades a little of
+this freshness for traffic: the publisher writes every lane with the same
+sequence, so lanes differ only while a publication spreads, and the version
+floor still refuses anything older than an answer already seen.
 
 Absent labels have no signed absence proof and can require the normal lookup
 timeout. Delegation and alias processing are unchanged. Private label data has
@@ -135,7 +153,6 @@ no fallback to the old SID-encrypted whole-zone root.
 The new admission and immutable-candidate semantics require a wire revision.
 Old zone-root publications are rejected and removed from the DHT cache on load;
 local identity keys and label configuration are retained for republication.
-The deprecated `new_zone_root` constructor emits only a key descriptor and
-ignores its old payload; it cannot publish an aggregate label map. Resource
+Resource
 pools retain their separate shared-secret, multi-writer protocol.
 No zero-knowledge proof backend enters the production dependency graph.

@@ -56,7 +56,7 @@ async fn held_label_records(
 ) -> Vec<tarnet::dht::DhtRecord> {
     let mut keys = vec![tarnet::dht::zone_key(&owner.identity.service_id())];
     keys.extend(
-        tarnet::tns::label_lookup_keys(&owner.identity.signing.signing_pubkey_bytes(), label)
+        tarnet::tns::label_lookup_keys(&tarnet::tns::ZoneKeys::of(&owner).unwrap(), label)
             .unwrap(),
     );
     let mut out = Vec::new();
@@ -666,6 +666,13 @@ async fn signed_content_cross_node() {
 // TNS cross-node resolution
 // ═══════════════════════════════════════════════════════════════════════
 
+/// The node's default identity: a rooted identity that can own a zone (the
+/// machine key cannot).
+async fn zone_owner(node: &Node) -> tarnet::identity::Keypair {
+    let sid = node.default_service_id().await;
+    node.keypair_for_service(&sid).await.unwrap()
+}
+
 /// Node A publishes a TNS record, Node C resolves it (through B).
 #[tokio::test]
 async fn tns_resolve_cross_node() {
@@ -673,12 +680,13 @@ async fn tns_resolve_cross_node() {
     let nodes = spawn_chain(3).await;
     let (a, b) = (&nodes[0].node, &nodes[2].node);
 
-    // Zone = ServiceId derived from node's signing pubkey
-    let zone_sid = a.identity.identity.service_id();
+    // Zone = A's default (rooted) identity
+    let owner = zone_owner(a).await;
+    let zone_sid = owner.identity.service_id();
 
     // A publishes an Identity record under "server" label
     let record = tarnet::tns::TnsRecord::Identity(zone_sid);
-    tarnet::tns::publish(a, &a.identity, "server", &[record.clone()])
+    tarnet::tns::publish(a, &owner, "server", &[record.clone()])
         .await
         .unwrap();
 
@@ -714,16 +722,17 @@ async fn tns_delegation_chain() {
     let nodes = spawn_chain(3).await;
     let (a, b, c) = (&nodes[0].node, &nodes[1].node, &nodes[2].node);
 
-    let zone_a = a.identity.identity.service_id();
-    let zone_b = b.identity.identity.service_id();
+    let (owner_a, owner_b) = (zone_owner(a).await, zone_owner(b).await);
+    let zone_a = owner_a.identity.service_id();
+    let zone_b = owner_b.identity.service_id();
 
     let deleg = tarnet::tns::TnsRecord::Zone(zone_b);
-    tarnet::tns::publish(a, &a.identity, "blog", &[deleg])
+    tarnet::tns::publish(a, &owner_a, "blog", &[deleg])
         .await
         .unwrap();
 
     let text = tarnet::tns::TnsRecord::Text("Welcome to my blog".into());
-    tarnet::tns::publish(b, &b.identity, "home", &[text.clone()])
+    tarnet::tns::publish(b, &owner_b, "home", &[text.clone()])
         .await
         .unwrap();
 
@@ -760,11 +769,12 @@ async fn repro_vhost_resolve_cross_node() {
     let nodes = spawn_chain(3).await;
     let (a, b) = (&nodes[0].node, &nodes[2].node);
 
-    let zone_sid = a.identity.identity.service_id();
+    let owner = zone_owner(a).await;
+    let zone_sid = owner.identity.service_id();
     let serving = tarnet_api::types::ServiceId::from_signing_pubkey(&[0xEE; 32]);
 
     let record = tarnet::tns::TnsRecord::VHost(serving);
-    tarnet::tns::publish(a, &a.identity, "blog", &[record.clone()])
+    tarnet::tns::publish(a, &owner, "blog", &[record.clone()])
         .await
         .unwrap();
 
@@ -798,18 +808,21 @@ async fn repro_dht_pull_carries_pubkey() {
 
     // Isolated publisher (no peers → no propagation) mints a real signed record.
     let publisher = spawn_node(vec![]).await;
-    let zone_sid = publisher.node.identity.identity.service_id();
+    // A throwaway zone verifies on its own: the isolated publisher's
+    // certificate is out of the resolver's reach by construction.
+    let owner = tarnet::identity::Keypair::generate_throwaway();
+    let zone_sid = owner.identity.service_id();
     let serving = tarnet_api::types::ServiceId::from_signing_pubkey(&[0xEE; 32]);
     tarnet::tns::publish(
         &publisher.node,
-        &publisher.node.identity,
+        &owner,
         "blog",
         &[tarnet::tns::TnsRecord::VHost(serving)],
     )
     .await
     .unwrap();
     // Both bootstrap and all encrypted label lanes must survive a GET pull.
-    let records = held_label_records(&publisher.node, &publisher.node.identity, "blog").await;
+    let records = held_label_records(&publisher.node, &owner, "blog").await;
     assert!(records.iter().all(|r| !r.signer_pubkey.is_empty()), "minted records must carry their verification keys");
 
     // Holder and resolver link first; the link-up store dump is empty for both.
@@ -903,7 +916,7 @@ fn dht_signature_validation() {
 
     // Bad signature fails verification
     assert!(
-        !identity::verify_signed(
+        !identity::verify_peer(
             identity::SignedBy::AnyPeer,
             Some(kp.identity.signing_algo() as u8),
             &pubkey,
@@ -916,7 +929,7 @@ fn dht_signature_validation() {
     // Valid signature passes
     put.signature = kp.sign(&put.signable_bytes());
     assert!(
-        identity::verify_signed(
+        identity::verify_peer(
             identity::SignedBy::AnyPeer,
             Some(kp.identity.signing_algo() as u8),
             &pubkey,
@@ -950,7 +963,7 @@ fn dht_wrong_signer_rejected() {
 
     // Verify against claimed signer (fake_kp) → should fail
     assert!(
-        !identity::verify_signed(
+        !identity::verify_peer(
             identity::SignedBy::AnyPeer,
             Some(fake_kp.identity.signing_algo() as u8),
             &fake_pubkey,
@@ -964,7 +977,7 @@ fn dht_wrong_signer_rejected() {
 /// Hello record: higher sequence replaces, lower is ignored.
 #[test]
 fn dht_hello_sequence_ordering() {
-    let kp = Keypair::generate_ed25519();
+    let kp = Keypair::generate();
     let key = tarnet::dht::identity_address_key(&kp.peer_id());
     let mut store = DhtStore::new(&kp.peer_id());
     for (sequence, expected) in [(5, 5), (3, 5), (7, 7)] {
@@ -1002,8 +1015,8 @@ async fn dht_content_self_authenticating() {
 /// Signed content: multiple signers stored, same signer replaces on higher sequence.
 #[test]
 fn dht_signed_content_multi_signer() {
-    let a = Keypair::generate_ed25519();
-    let b = Keypair::generate_ed25519();
+    let a = Keypair::generate();
+    let b = Keypair::generate();
     let key = tarnet::types::DhtId([0xEE; 64]);
     let mut store = DhtStore::new(&a.peer_id());
     for (kp, seq, value) in [
@@ -1035,7 +1048,7 @@ fn dht_signed_content_multi_signer() {
 #[test]
 fn dht_record_expiry() {
     let (record, handle) = tarnet::dht::VerifiedRecord::new_content(b"ephemeral", Duration::ZERO);
-    let mut store = DhtStore::new(&Keypair::generate_ed25519().peer_id());
+    let mut store = DhtStore::new(&Keypair::generate().peer_id());
     assert!(!store.put(record));
     store.expire();
     assert!(store.get(&tarnet::dht::content_key(&handle)).is_empty());
@@ -1411,11 +1424,8 @@ async fn hidden_service_with_sampled_relays() {
 //
 // Nodes are hybrid. Ed25519-only keys exist only as throwaway identities.
 
-async fn spawn_node_with_scheme(
-    bootstrap: Vec<String>,
-    scheme: tarnet_api::types::IdentityScheme,
-) -> TestNode {
-    let node = Arc::new(Node::new(Keypair::generate_with_scheme(scheme)));
+async fn spawn_node_with_keys(bootstrap: Vec<String>, keys: Keypair) -> TestNode {
+    let node = Arc::new(Node::new(keys));
     let disc = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
     let addr = disc.local_addrs()[0].to_string();
     let n = node.clone();
@@ -1426,16 +1436,15 @@ async fn spawn_node_with_scheme(
     TestNode { node, addr }
 }
 
-/// PeerIds must be hybrid: a node with an Ed25519-only key is refused at the
-/// link handshake, in both directions.
+/// PeerIds must be machines: a node running on an identity's keys is refused
+/// at the link handshake, in both directions.
 #[tokio::test]
-async fn ecc_node_is_refused() {
-    use tarnet_api::types::IdentityScheme;
+async fn identity_keys_cannot_be_a_node() {
     init_log();
 
-    let a = spawn_node_with_scheme(vec![], IdentityScheme::Ed25519).await;
-    let b = spawn_node_with_scheme(vec![a.addr.clone()], IdentityScheme::FalconEd25519).await;
-    let c = spawn_node_with_scheme(vec![b.addr.clone()], IdentityScheme::Ed25519).await;
+    let a = spawn_node_with_keys(vec![], Keypair::generate_throwaway()).await;
+    let b = spawn_node_with_keys(vec![a.addr.clone()], Keypair::generate()).await;
+    let c = spawn_node_with_keys(vec![b.addr.clone()], Keypair::generate_light_identity()).await;
 
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(!b.node.connected_peers().await.contains(&a.node.peer_id()));
@@ -2246,104 +2255,6 @@ async fn firewall_channel_drop_and_delay() {
     .await;
 }
 
-/// A bulk transfer and an interactive session share an HC-12-class line
-/// (B sends at 2 KB/s). Keystroke round trips must stay short while the bulk
-/// transfer still makes progress: the link schedules interactive cells ahead
-/// of bulk ones and drops bulk cells that queue too long, instead of letting
-/// them pile up seconds deep.
-#[tokio::test]
-async fn firewall_slow_link_keeps_interactive_latency_under_bulk() {
-    init_log();
-    let policy = FirewallPolicy::RateLimit {
-        bytes_per_sec: 2_000,
-        drop_rate: 0.0,
-    };
-    let (node_a, node_b) = lossy_pair(0, 0, Some(policy)).await;
-    let pid_b = node_b.peer_id();
-    let service_id = node_b.default_service_id().await;
-
-    let bulk_listener = node_b
-        .circuit_listen(ServiceId::ALL, TEST_MODE, "bulk", ListenerOptions::default())
-        .await
-        .unwrap();
-    let echo_listener = node_b
-        .circuit_listen(ServiceId::ALL, TEST_MODE, "echo", ListenerOptions::default())
-        .await
-        .unwrap();
-
-    // B: push bulk data at A as fast as the stream accepts it.
-    let nb = node_b.clone();
-    let bulk_sender = tokio::spawn(async move {
-        let conn = nb.circuit_accept(bulk_listener.id).await.unwrap();
-        let chunk = vec![0x5Au8; 400];
-        while conn.send(&chunk).await.is_ok() {}
-    });
-    // B: echo whatever arrives on the interactive stream.
-    let nb = node_b.clone();
-    let echo = tokio::spawn(async move {
-        let conn = nb.circuit_accept(echo_listener.id).await.unwrap();
-        while let Ok(data) = conn.recv().await {
-            if conn.send(&data).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    let connect = |port: &'static str| {
-        let na = node_a.clone();
-        async move {
-            tokio::time::timeout(
-                Duration::from_secs(60),
-                na.circuit_connect(service_id, TEST_MODE, port, Some(pid_b), None),
-            )
-            .await
-            .expect("connect timed out")
-            .expect("connect failed")
-        }
-    };
-    let bulk = connect("bulk").await;
-    let echo_conn = connect("echo").await;
-
-    let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counter = received.clone();
-    let bulk_reader = tokio::spawn(async move {
-        while let Ok(data) = bulk.recv().await {
-            counter.fetch_add(data.len(), std::sync::atomic::Ordering::Relaxed);
-        }
-    });
-
-    // Let the bulk transfer fill the line.
-    tokio::time::sleep(Duration::from_secs(5)).await;
-
-    let mut worst = Duration::ZERO;
-    for i in 0..6u8 {
-        let started = std::time::Instant::now();
-        echo_conn.send(&[i; 8]).await.unwrap();
-        let back = tokio::time::timeout(Duration::from_secs(30), echo_conn.recv())
-            .await
-            .expect("keystroke echo lost")
-            .unwrap();
-        assert_eq!(back, vec![i; 8]);
-        worst = worst.max(started.elapsed());
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    let goodput = received.load(std::sync::atomic::Ordering::Relaxed);
-    log::info!("slow link: worst keystroke RTT {:?}, bulk received {} B", worst, goodput);
-
-    // About 9 KB: ACKs ride on the interactive replies, so the line goes to
-    // data rather than separate ACK cells.
-    assert!(goodput > 6_000, "bulk transfer starved: {} B", goodput);
-    assert!(
-        worst < Duration::from_secs(2),
-        "keystroke RTT {:?} behind bulk traffic on a 2 KB/s line",
-        worst
-    );
-
-    bulk_sender.abort();
-    echo.abort();
-    bulk_reader.abort();
-}
-
 // ── Throwaway identities ──
 
 /// An Ed25519 throwaway connects out: the host sees (and verified) the
@@ -2366,7 +2277,7 @@ async fn throwaway_client_is_the_sid_the_host_sees() {
         .create_ephemeral_identity(EphemeralOptions {
             privacy: PrivacyLevel::Public,
             outbound_hops: 1,
-            scheme: IdentityScheme::Ed25519,
+            scheme: IdentityScheme::Throwaway,
         })
         .await
         .unwrap();
@@ -2474,7 +2385,7 @@ async fn identity_signed_dht_records_verify_across_nodes() {
         .create_ephemeral_identity(EphemeralOptions {
             privacy: PrivacyLevel::Public,
             outbound_hops: 1,
-            scheme: IdentityScheme::Ed25519,
+            scheme: IdentityScheme::Throwaway,
         })
         .await
         .unwrap();

@@ -163,6 +163,29 @@ impl ServiceApi for LocalServiceApi {
         }
     }
 
+    async fn resolve_named_identity(&self, label_or_sid: &str) -> ApiResult<ServiceId> {
+        if label_or_sid.is_empty() || label_or_sid == "default" {
+            return Ok(self.node.default_service_id().await);
+        }
+
+        let identities = self.node.list_identities().await;
+        let requested_sid = ServiceId::parse(label_or_sid).ok();
+        let sid = identities
+            .iter()
+            .find(|(label, ..)| label == label_or_sid)
+            .or_else(|| {
+                identities
+                    .iter()
+                    .find(|(_, sid, ..)| Some(*sid) == requested_sid)
+            })
+            .map(|(_, sid, ..)| *sid)
+            .ok_or(ApiError::NotFound)?;
+        if self.node.is_ephemeral_identity(&sid).await {
+            return Err(ApiError::NotFound);
+        }
+        Ok(sid)
+    }
+
     async fn connect(
         &self,
         service_id: ServiceId,
@@ -195,8 +218,20 @@ impl ServiceApi for LocalServiceApi {
         port: &str,
         peer_hint: Option<PeerId>,
     ) -> ApiResult<Connection> {
+        self.connect_via_as(service_id, mode, port, peer_hint, None)
+            .await
+    }
+
+    async fn connect_via_as(
+        &self,
+        service_id: ServiceId,
+        mode: PortMode,
+        port: &str,
+        peer_hint: Option<PeerId>,
+        source: Option<ServiceId>,
+    ) -> ApiResult<Connection> {
         self.node
-            .circuit_connect(service_id, mode, port, peer_hint, None)
+            .circuit_connect(service_id, mode, port, peer_hint, source)
             .await
             .map_err(map_err)
     }
@@ -320,7 +355,20 @@ impl ServiceApi for LocalServiceApi {
         msg: &[u8],
         signature: &tarnet_api::service::AppSignature,
     ) -> ApiResult<bool> {
+        let check = |certs: &tarnet::identity::CertStore| {
+            tarnet::node::verify_app_signature(certs, &identity, context, msg, &signature.bundle, &signature.signature)
+        };
+        if !check(self.node.certs()) {
+            // A rooted signer whose certificate we haven't seen: fetch it.
+            if let Some(tarnet_api::bundle::Signer::Rooted(r)) = tarnet_api::bundle::Signer::parse(&signature.bundle) {
+                if self.node.fetch_cert(r, None).await {
+                    return Ok(check(self.node.certs()));
+                }
+            }
+            return Ok(false);
+        }
         Ok(tarnet::node::verify_app_signature(
+            self.node.certs(),
             &identity,
             context,
             msg,
@@ -560,6 +608,20 @@ impl ServiceApi for LocalServiceApi {
             .map_err(map_err)
     }
 
+    async fn create_identity_with_keys(
+        &self,
+        label: &str,
+        privacy: tarnet_api::types::PrivacyLevel,
+        outbound_hops: u8,
+        roots: &[u32],
+        signing: &[u32],
+    ) -> ApiResult<ServiceId> {
+        self.node
+            .create_identity_with_keys(label, privacy, outbound_hops, roots, signing)
+            .await
+            .map_err(map_err)
+    }
+
     async fn list_identities(
         &self,
     ) -> ApiResult<
@@ -619,7 +681,11 @@ impl ServiceApi for LocalServiceApi {
         }
 
         // 2. Resolve via TNS (local labels, dotted names, raw-SID suffixes).
-        match self.tns_resolve_name(target).await? {
+        let zone = match source {
+            Some(sid) if !self.node.is_ephemeral_identity(&sid).await => sid,
+            _ => self.node.default_service_id().await,
+        };
+        match tns::resolve(&self.node, zone, target).await {
             // 2a. VHost endpoint: derive from the canonical label surfaced by the
             //     resolver, connect to the serving identity.
             TnsResolution::VHost {
@@ -706,4 +772,89 @@ impl ServiceApi for LocalServiceApi {
 /// An API timeout in seconds (0: only what this node holds).
 fn secs(timeout_secs: u32) -> std::time::Duration {
     std::time::Duration::from_secs(timeout_secs as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::time::Duration;
+    use tarnet::identity::Keypair;
+    use tarnet::state::StorageLimits;
+    use tarnet_api::types::{IdentityScheme, PrivacyLevel};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    #[tokio::test]
+    async fn socks_connect_uses_selected_identity_and_zone() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let db = Arc::new(StateDb::open(Path::new(":memory:")).unwrap());
+            let node = Arc::new(Node::with_db(
+                Keypair::generate(),
+                db.clone(),
+                StorageLimits::default(),
+            ));
+            let api = Arc::new(LocalServiceApi::with_db(node, db, vec![]).await);
+            let source = api
+                .create_identity(
+                    "private",
+                    PrivacyLevel::Hidden { intro_points: 3 },
+                    3,
+                    IdentityScheme::DEFAULT,
+                )
+                .await
+                .unwrap();
+            let target = api.default_service_id().await;
+            let listener = api
+                .listen(
+                    target,
+                    PortMode::ReliableOrdered,
+                    &tns::vhost_wire_port("service", "80"),
+                    ListenerOptions::default(),
+                )
+                .await
+                .unwrap();
+            api.tns_set_label(
+                Some("private"),
+                "service",
+                vec![TnsRecord::VHost(target)],
+                false,
+            )
+            .await
+            .unwrap();
+
+            let (_shutdown, shutdown_rx) = mpsc::channel(1);
+            let bind = "127.0.0.1:0".parse().unwrap();
+            let addrs = tarnet_socks::proxy::run_proxy(api.clone(), &[bind], true, shutdown_rx)
+                .await
+                .unwrap();
+            let mut socket = TcpStream::connect(addrs[0]).await.unwrap();
+            let mut auth_reply = [0; 2];
+            socket.write_all(&[5, 1, 2]).await.unwrap();
+            socket.read_exact(&mut auth_reply).await.unwrap();
+            assert_eq!(auth_reply, [5, 2]);
+            socket.write_all(b"\x01\x07private\x01-").await.unwrap();
+            socket.read_exact(&mut auth_reply).await.unwrap();
+            assert_eq!(auth_reply, [1, 0]);
+
+            socket
+                .write_all(b"\x05\x01\x00\x03\x07service\x00\x50")
+                .await
+                .unwrap();
+            let mut reply = [0; 10];
+            socket.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply[..2], &[5, 0]);
+            let conn = api.accept(&listener).await.unwrap();
+            assert_eq!(conn.remote_service_id, source);
+
+            socket.write_all(b"request").await.unwrap();
+            assert_eq!(conn.recv().await.unwrap(), b"request");
+            conn.send(b"response").await.unwrap();
+            let mut response = [0; 8];
+            socket.read_exact(&mut response).await.unwrap();
+            assert_eq!(&response, b"response");
+        })
+        .await
+        .expect("SOCKS5 connection timed out");
+    }
 }

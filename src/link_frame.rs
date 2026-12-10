@@ -232,9 +232,27 @@ pub(crate) fn pack_frame_with<T: AsRef<[u8]>>(
     Some(frame)
 }
 
+/// Bytes held in partly reassembled messages across the whole process, by
+/// links and streams alike. Each link and stream bounds its own partials;
+/// this bounds their sum, so many peers each staying within their limits
+/// can't together exhaust memory. A fragment that would exceed it drops its
+/// message (the sender's repair or the application recovers, as for loss).
+pub(crate) const REASSEMBLY_BUDGET: usize = 64 * 1024 * 1024;
+
+static REASSEMBLY_HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn reserve_reassembly(n: usize) -> bool {
+    use std::sync::atomic::Ordering;
+    REASSEMBLY_HELD
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            held.checked_add(n).filter(|&total| total <= REASSEMBLY_BUDGET)
+        })
+        .is_ok()
+}
+
 /// The fragments of one message received so far, shared by link and stream
 /// reassembly. Memory grows with what arrives, not with the count the
-/// sender claims.
+/// sender claims, and counts against [`REASSEMBLY_BUDGET`] while held.
 pub(crate) struct Fragments {
     count: u16,
     parts: BTreeMap<u16, Vec<u8>>,
@@ -264,15 +282,19 @@ impl Fragments {
     }
 
     /// Add fragment `index` (below `count`). Returns the bytes it added: 0
-    /// for a duplicate.
-    pub(crate) fn insert(&mut self, index: u16, bytes: &[u8]) -> usize {
+    /// for a duplicate. `None`: the process-wide reassembly budget is
+    /// spent; the caller drops the message.
+    pub(crate) fn insert(&mut self, index: u16, bytes: &[u8]) -> Option<usize> {
         debug_assert!(index < self.count);
         if self.parts.contains_key(&index) {
-            return 0;
+            return Some(0);
+        }
+        if !reserve_reassembly(bytes.len()) {
+            return None;
         }
         self.parts.insert(index, bytes.to_vec());
         self.bytes += bytes.len();
-        bytes.len()
+        Some(bytes.len())
     }
 
     pub(crate) fn is_complete(&self) -> bool {
@@ -286,8 +308,14 @@ impl Fragments {
             .collect()
     }
 
-    pub(crate) fn into_message(self) -> Vec<u8> {
-        self.parts.into_values().flatten().collect()
+    pub(crate) fn into_message(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.parts).into_values().flatten().collect()
+    }
+}
+
+impl Drop for Fragments {
+    fn drop(&mut self) {
+        REASSEMBLY_HELD.fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -298,6 +326,8 @@ struct Partial {
     gap_nacked_below: u16,
     started: Instant,
     last_rx: Instant,
+    /// When a fragment not seen before last arrived.
+    last_new: Instant,
     /// NACKs sent since a new fragment last arrived. Only NACKs that bring
     /// nothing count against the budget: on a link that delays rather than
     /// loses, a NACK followed by the late fragment costs nothing.
@@ -392,6 +422,7 @@ impl Reassembler {
                     gap_nacked_below: 0,
                     started: now,
                     last_rx: now,
+                    last_new: now,
                     nacks: 0,
                     backoff: 0,
                     nack_after: crate::types::jittered(self.stall),
@@ -410,9 +441,15 @@ impl Reassembler {
             return (None, nacks);
         }
         let new = !p.frags.has(index);
-        p.frags.insert(index, bytes);
+        if p.frags.insert(index, bytes).is_none() {
+            log::debug!("reassembly budget spent: dropping a partial message");
+            self.partials.remove(&msg_id);
+            self.remember_done(msg_id);
+            return (None, nacks);
+        }
         if new {
             // Progress: the NACKs so far were not wasted.
+            p.last_new = now;
             p.nacks = 0;
             p.backoff = p.backoff.saturating_sub(1);
             p.nack_after = crate::types::jittered(self.stall * (1u32 << p.backoff.min(8)));
@@ -480,6 +517,16 @@ impl Reassembler {
                 expires
             }
         }).min()
+    }
+
+    /// Whether a message that has been arriving for at least `min_age` got
+    /// a new fragment within `window`: a large message crossing a slow
+    /// link. On a fast link messages finish before they are `min_age` old.
+    pub(crate) fn slow_progress(&self, now: Instant, min_age: Duration, window: Duration) -> bool {
+        self.partials.values().any(|p| {
+            now.saturating_duration_since(p.started) >= min_age
+                && now.saturating_duration_since(p.last_new) <= window
+        })
     }
 
     #[cfg(test)]
@@ -654,6 +701,25 @@ mod tests {
         let mut id = 0;
         assert_eq!(encode_message_into(&[0u8; 50], 232, 100, &mut id).len(), 1);
         assert_eq!(id, 0);
+    }
+
+    #[test]
+    fn slow_progress_needs_an_old_message_still_growing() {
+        let mut r = Reassembler::new(8, Duration::from_secs(60), Duration::from_secs(60));
+        let t0 = Instant::now();
+        let (age, window) = (Duration::from_secs(1), Duration::from_secs(2));
+        assert!(!r.slow_progress(t0, age, window));
+        r.insert(1, 0, 3, b"a", t0);
+        // Young: could be a fast link mid-message.
+        assert!(!r.slow_progress(t0, age, window));
+        r.insert(1, 1, 3, b"b", t0 + Duration::from_secs(3));
+        assert!(r.slow_progress(t0 + Duration::from_secs(4), age, window));
+        // A duplicate fragment is not progress.
+        r.insert(1, 1, 3, b"b", t0 + Duration::from_secs(9));
+        assert!(!r.slow_progress(t0 + Duration::from_secs(9), age, window));
+        // Done: nothing in flight.
+        r.insert(1, 2, 3, b"c", t0 + Duration::from_secs(10));
+        assert!(!r.slow_progress(t0 + Duration::from_secs(10), age, window));
     }
 
     #[test]

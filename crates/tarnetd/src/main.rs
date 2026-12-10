@@ -762,18 +762,18 @@ fn load_or_generate_identity(path: &PathBuf) -> Keypair {
             eprintln!("Identity file is empty");
             std::process::exit(1);
         }
-        // Only identity v2 key material loads; anything else is fatal rather
+        // Only identity v3 machine keys load; anything else is fatal rather
         // than silently becoming a weaker or different node.
         let kp = match Keypair::from_full_bytes(&bytes) {
-            Ok(k) if k.scheme() == tarnet_api::types::IdentityScheme::FalconEd25519 => k,
+            Ok(k) if k.identity.signing_algo() == tarnet_api::types::SigningAlgo::Machine => k,
             Ok(_) => {
-                eprintln!("Identity file {} holds an Ed25519-only key; nodes must be hybrid.", path.display());
+                eprintln!("Identity file {} doesn't hold machine keys.", path.display());
                 std::process::exit(1);
             }
             Err(e) => {
                 eprintln!("Failed to load identity {}: {}", path.display(), e);
                 eprintln!(
-                    "Identities from before wire v10 can't be used. Move the data directory \
+                    "Keys from before wire v12 can't be used. Move the data directory \
                      aside to start as a new node (a new PeerId, identities and TNS labels)."
                 );
                 std::process::exit(1);

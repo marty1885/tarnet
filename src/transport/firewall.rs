@@ -273,6 +273,10 @@ impl Transport for FirewallTransport {
         self.inner.name()
     }
 
+    fn remote_ip(&self) -> Option<std::net::IpAddr> {
+        self.inner.remote_ip()
+    }
+
     fn bandwidth_hint(&self) -> Option<u64> {
         match self.shared.policy {
             FirewallPolicy::RateLimit { bytes_per_sec, .. } => Some(bytes_per_sec),

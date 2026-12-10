@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use log::{debug, error, info, warn};
 use tarnet_api::service::{PortMode, ServiceApi};
+use tarnet_api::ServiceId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
@@ -114,6 +115,17 @@ async fn handle_client<S: ServiceApi + 'static>(
 ) -> std::io::Result<()> {
     let req = socks5::server_handshake(&mut stream).await?;
 
+    let source = match req.identity.as_deref() {
+        Some(identity) => match state.api.resolve_named_identity(identity).await {
+            Ok(sid) => Some(sid),
+            Err(e) => {
+                debug!("Cannot select SOCKS5 identity '{}': {}", identity, e);
+                return socks5::send_host_unreachable(&mut stream).await;
+            }
+        },
+        None => None,
+    };
+
     match req.command {
         socks5::SocksCommand::Connect => {
             debug!("CONNECT request: {}:{}", req.hostname, req.port);
@@ -122,14 +134,14 @@ async fn handle_client<S: ServiceApi + 'static>(
             // a pool service (e.g. "payment.mycluster" → service "payment" in
             // pool "mycluster") with round-robin + failover.
             if let Some((pool, service)) = pool_match(&state, &req.hostname).await {
-                return handle_pool_route(state, stream, &pool, &service).await;
+                return handle_pool_route(state, stream, &pool, &service, source).await;
             }
 
-            handle_connect(state, stream, &req.hostname, req.port).await
+            handle_connect(state, stream, &req.hostname, req.port, source).await
         }
         socks5::SocksCommand::UdpAssociate => {
             debug!("UDP ASSOCIATE request: {}:{}", req.hostname, req.port);
-            handle_udp_associate(state, stream, &req).await
+            handle_udp_associate(state, stream, source).await
         }
     }
 }
@@ -162,10 +174,11 @@ async fn handle_connect<S: ServiceApi + 'static>(
     mut stream: TcpStream,
     hostname: &str,
     port: u16,
+    source: Option<ServiceId>,
 ) -> std::io::Result<()> {
     match state
         .api
-        .connect_to(hostname, PortMode::ReliableOrdered, &port.to_string())
+        .connect_to_as(hostname, PortMode::ReliableOrdered, &port.to_string(), source)
         .await
     {
         Ok(conn) => {
@@ -175,7 +188,7 @@ async fn handle_connect<S: ServiceApi + 'static>(
             Ok(())
         }
         Err(e) => {
-            if state.allow_clearnet {
+            if state.allow_clearnet && source.is_none() {
                 debug!("connect_to {} failed ({}), falling through to clearnet", hostname, e);
                 handle_clearnet_route(stream, hostname, port).await
             } else {
@@ -189,44 +202,35 @@ async fn handle_connect<S: ServiceApi + 'static>(
 
 /// Shuttle bytes bidirectionally between a SOCKS client TCP stream and a tarnet
 /// circuit connection until either side closes.
-async fn splice(stream: TcpStream, conn: tarnet_api::service::Connection) {
-    let (mut read_half, mut write_half) = stream.into_split();
-    let conn = Arc::new(conn);
+async fn splice(mut stream: TcpStream, conn: tarnet_api::service::Connection) {
+    let (mut read_half, mut write_half) = stream.split();
 
-    let conn_send = conn.clone();
-    let mut upload = tokio::spawn(async move {
+    let upload = async {
         let mut buf = vec![0u8; 8192];
         loop {
             match read_half.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if conn_send.send(&buf[..n]).await.is_err() {
+                    if conn.send(&buf[..n]).await.is_err() {
                         break;
                     }
                 }
             }
         }
-    });
+    };
 
-    let mut download = tokio::spawn(async move {
-        loop {
-            match conn.recv().await {
-                Ok(payload) => {
-                    if write_half.write_all(&payload).await.is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
+    let download = async {
+        while let Ok(payload) = conn.recv().await {
+            if write_half.write_all(&payload).await.is_err() {
+                break;
             }
         }
-    });
+    };
 
-    // Tear down as soon as either direction ends. If the circuit dies (download's
-    // recv() errors after a StreamEnd), aborting upload drops the read half and
-    // resets the client socket so it stops reusing a dead connection.
+    // Dropping both halves closes the client socket as soon as either side ends.
     tokio::select! {
-        _ = &mut upload => { download.abort(); }
-        _ = &mut download => { upload.abort(); }
+        _ = upload => {}
+        _ = download => {}
     }
 }
 
@@ -237,6 +241,7 @@ async fn handle_pool_route<S: ServiceApi + 'static>(
     mut stream: TcpStream,
     pool: &str,
     service: &str,
+    source: Option<ServiceId>,
 ) -> std::io::Result<()> {
     let endpoints = state
         .api
@@ -258,7 +263,7 @@ async fn handle_pool_route<S: ServiceApi + 'static>(
         let ep = &endpoints[(start + i) % n];
         match state
             .api
-            .connect_via(ep.owner, PortMode::ReliableOrdered, &ep.port, ep.peer_id)
+            .connect_via_as(ep.owner, PortMode::ReliableOrdered, &ep.port, ep.peer_id, source)
             .await
         {
             Ok(c) => {
@@ -333,7 +338,7 @@ async fn handle_clearnet_route(
 async fn handle_udp_associate<S: ServiceApi + 'static>(
     state: Arc<ProxyState<S>>,
     mut stream: TcpStream,
-    req: &socks5::ConnectRequest,
+    source: Option<ServiceId>,
 ) -> std::io::Result<()> {
     // Bind a local UDP socket on the same interface as the TCP control connection.
     // Use port 0 to let the OS pick an available port.
@@ -425,11 +430,10 @@ async fn handle_udp_associate<S: ServiceApi + 'static>(
     // Process datagrams: resolve route once per (hostname, port) pair, relay to tarnet.
     // For simplicity, we resolve on the first datagram and keep the connection for the
     // lifetime of the association.
-    let identity = req.identity.clone();
     let udp_send = udp_socket.clone();
     let client_addr_send = client_addr.clone();
 
-    let allow_clearnet = state.allow_clearnet;
+    let allow_clearnet = state.allow_clearnet && source.is_none();
     let relay_task = tokio::spawn(async move {
         // Wait for the first datagram to know where to connect.
         let (hostname, port, first_payload) = match inbound_rx.recv().await {
@@ -438,7 +442,6 @@ async fn handle_udp_associate<S: ServiceApi + 'static>(
         };
 
         // Pool services over UDP are not supported in Phase 1.
-        let _ = &identity;
         if let Some((pool, _)) = pool_match(&state, &hostname).await {
             warn!("UDP to pool '{}' not supported; refusing", pool);
             return;
@@ -447,7 +450,7 @@ async fn handle_udp_associate<S: ServiceApi + 'static>(
         // Try tarnet via the single connect_to chokepoint (derives the wire port).
         let tarnet_conn = state
             .api
-            .connect_to(&hostname, PortMode::UnreliableUnordered, &port.to_string())
+            .connect_to_as(&hostname, PortMode::UnreliableUnordered, &port.to_string(), source)
             .await;
 
         match tarnet_conn {

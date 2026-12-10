@@ -1,9 +1,9 @@
 use crate::types::{Error, PeerId, RecordType, Result, ScopedAddress, TransportType};
 
 /// Minimum supported version. Version 11 adds full route dump chunk indices.
-pub const WIRE_VERSION_MIN: u8 = 11;
+pub const WIRE_VERSION_MIN: u8 = 12;
 /// Maximum (current) wire protocol version this node supports.
-pub const WIRE_VERSION_MAX: u8 = 11;
+pub const WIRE_VERSION_MAX: u8 = 12;
 /// Current wire version used in outgoing messages.
 pub const WIRE_VERSION: u8 = WIRE_VERSION_MAX;
 pub const HEADER_SIZE: usize = 5;
@@ -64,6 +64,11 @@ enum_with_u16! {
         DhtWatch = 0x0203,
         DhtWatchNotify = 0x0204,
         DhtNeighbor = 0x0205,
+        DhtGetCancel = 0x0206,
+        // Certificates (0x06xx): a node that forwarded a rooted reference
+        // serves the certificate it names.
+        CertRequest = 0x0600,
+        CertChunk = 0x0601,
         // Tunnel (0x03xx) — stateless key exchange
         TunnelKeyExchange = 0x0300,
         TunnelKeyResponse = 0x0301,
@@ -1356,6 +1361,116 @@ impl DhtGetMsg {
     }
 }
 
+/// DhtGetCancel: key(64) || query_token(32). Sent by the hop that issued
+/// `query_token` once its search has its answer: each relay forgets the
+/// token, passes the cancel along the walk, and drops later responses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DhtGetCancelMsg {
+    pub key: [u8; 64],
+    pub query_token: [u8; 32],
+}
+
+impl DhtGetCancelMsg {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(64 + 32);
+        buf.extend_from_slice(&self.key);
+        buf.extend_from_slice(&self.query_token);
+        buf
+    }
+
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(data);
+        let key = r.read_array::<64>()?;
+        let query_token = r.read_array::<32>()?;
+        r.finish()?;
+        Ok(Self { key, query_token })
+    }
+
+    pub fn to_wire(&self) -> WireMessage {
+        WireMessage::new(MessageType::DhtGetCancel, self.to_bytes())
+    }
+}
+
+/// CertRequest: `sid(32) || cert_id(32) || offset(u32)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertRequestMsg {
+    pub sid: [u8; 32],
+    pub cert_id: [u8; 32],
+    pub offset: u32,
+}
+
+impl CertRequestMsg {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(68);
+        buf.extend_from_slice(&self.sid);
+        buf.extend_from_slice(&self.cert_id);
+        buf.extend_from_slice(&self.offset.to_be_bytes());
+        buf
+    }
+
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(data);
+        let sid = r.read_array::<32>()?;
+        let cert_id = r.read_array::<32>()?;
+        let offset = r.read_u32()?;
+        r.finish()?;
+        Ok(Self { sid, cert_id, offset })
+    }
+
+    pub fn to_wire(&self) -> WireMessage {
+        WireMessage::new(MessageType::CertRequest, self.to_bytes())
+    }
+}
+
+/// Largest certificate slice in one CertChunk.
+pub const CERT_CHUNK: usize = 16 * 1024;
+
+/// CertChunk: `sid(32) || cert_id(32) || total(u32) || offset(u32) || data`.
+/// `total` 0: the sender doesn't have the certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertChunkMsg {
+    pub sid: [u8; 32],
+    pub cert_id: [u8; 32],
+    pub total: u32,
+    pub offset: u32,
+    pub data: Vec<u8>,
+}
+
+impl CertChunkMsg {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(72 + self.data.len());
+        buf.extend_from_slice(&self.sid);
+        buf.extend_from_slice(&self.cert_id);
+        buf.extend_from_slice(&self.total.to_be_bytes());
+        buf.extend_from_slice(&self.offset.to_be_bytes());
+        buf.extend_from_slice(&self.data);
+        buf
+    }
+
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(data);
+        let sid = r.read_array::<32>()?;
+        let cert_id = r.read_array::<32>()?;
+        let total = r.read_u32()?;
+        let offset = r.read_u32()?;
+        let data = r.read_rest();
+        if data.len() > CERT_CHUNK {
+            return Err(Error::Wire("certificate chunk too large".into()));
+        }
+        Ok(Self {
+            sid,
+            cert_id,
+            total,
+            offset,
+            data,
+        })
+    }
+
+    pub fn to_wire(&self) -> WireMessage {
+        WireMessage::new(MessageType::CertChunk, self.to_bytes())
+    }
+}
+
 /// A single record within a DhtGetResponse.
 #[derive(Debug, Clone)]
 pub struct DhtResponseRecord {
@@ -2474,7 +2589,7 @@ mod tests {
     fn address_record_signs_round_trips_and_rejects_tampering() {
         for kp in [
             crate::identity::Keypair::generate(),
-            crate::identity::Keypair::generate_ed25519(),
+            crate::identity::Keypair::generate(),
         ] {
             let rec = AddressRecord::sign(&kp, 7, 3 * 3600, address_entries());
             assert!(rec.verify());
@@ -2498,7 +2613,7 @@ mod tests {
 
     #[test]
     fn address_record_bounds() {
-        let kp = crate::identity::Keypair::generate_ed25519();
+        let kp = crate::identity::Keypair::generate();
         // The first entry's path: peer(32) seq(4) ttl(4) count(1) landmark(32).
         let rec = AddressRecord::sign(&kp, 1, 60, address_entries());
         let long = grow_list(rec.to_bytes(), 73, PATH_MAX + 1);
@@ -2536,7 +2651,7 @@ mod tests {
 
     #[test]
     fn directory_messages_round_trip() {
-        let kp = crate::identity::Keypair::generate_ed25519();
+        let kp = crate::identity::Keypair::generate();
         let record = AddressRecord::sign(&kp, 3, 600, address_entries());
         let publish = DirPublishMsg {
             landmark: PeerId([8; 32]),
@@ -3090,11 +3205,11 @@ mod tests {
         use crate::identity::{verify_with_pubkey, Keypair};
         use tarnet_api::types::SigningAlgo;
 
-        let alice = Keypair::generate_ed25519(); // initiator
-        let bob = Keypair::generate_ed25519(); // responder
-        let mallory = Keypair::generate_ed25519(); // on-path relay
+        let alice = Keypair::generate(); // initiator
+        let bob = Keypair::generate(); // responder
+        let mallory = Keypair::generate(); // on-path relay
 
-        let alice_algo = SigningAlgo::Ed25519;
+        let alice_algo = SigningAlgo::Machine;
         let eph_alice = vec![0xA1; 1216]; // Alice's genuine ephemeral KEM pubkey
         let mut ke = TunnelKeyExchangeMsg {
             kem_algo: 0x02,

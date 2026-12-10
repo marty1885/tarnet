@@ -11,7 +11,7 @@ curl --proxy socks5h://127.0.0.1:1080 http://alice/
 ssh -o ProxyCommand='nc -x 127.0.0.1:1080 %h %p' alice
 ```
 
-The proxy supports both TCP (CONNECT) and UDP (UDP ASSOCIATE).
+The proxy supports both TCP (CONNECT) and UDP (UDP ASSOCIATE). To select a named identity in a SOCKS5 client, supply its label as the SOCKS5 username. The password is ignored. Connections with an explicit identity are restricted to Tarnet destinations.
 
 ## Name Resolution
 

@@ -313,6 +313,12 @@ pub enum RelayCellCommand {
     /// A stream ACK and a DATA packet in one cell:
     /// `ack_len(u16) || StreamAck || DATA`.
     StreamDataAck = 0x18,
+    /// A circuit end missing the other end's certificate asks for a slice of
+    /// it: `sid(32) || cert_id(32) || offset(u32)`.
+    CertRequest = 0x19,
+    /// Reply to `CertRequest`:
+    /// `sid(32) || cert_id(32) || total(u32) || offset(u32) || data`.
+    CertData = 0x1A,
 }
 
 impl RelayCellCommand {
@@ -342,6 +348,8 @@ impl RelayCellCommand {
             0x16 => Ok(Self::LayerRekey),
             0x17 => Ok(Self::LayerRekeyed),
             0x18 => Ok(Self::StreamDataAck),
+            0x19 => Ok(Self::CertRequest),
+            0x1A => Ok(Self::CertData),
             _ => Err(Error::Wire(format!("unknown relay cell command: {:#x}", v))),
         }
     }
@@ -1080,10 +1088,10 @@ impl CreatedReply {
     /// transcript hash for key derivation.
     pub fn verify(&self, request: &CreateRequest) -> Result<[u8; 32]> {
         let transcript = request.transcript(&self.kem_ct);
-        if !crate::identity::is_hybrid(&self.signing_pk) {
-            return Err(Error::Crypto("CREATED from a non-hybrid node".into()));
+        if !crate::identity::is_machine(&self.signing_pk) {
+            return Err(Error::Crypto("CREATED from a non-machine".into()));
         }
-        if !crate::identity::verify_signed(
+        if !crate::identity::verify_peer(
             crate::identity::SignedBy::Peer(&request.destination),
             None,
             &self.signing_pk,
@@ -1197,6 +1205,7 @@ pub fn build_client_auth(
 /// Check a client's proof; returns the client's verified SID. A missing,
 /// malformed or wrong proof is an error: there is no anonymous connection.
 pub fn verify_client_auth(
+    certs: &crate::identity::CertStore,
     data: &[u8],
     binding: &[u8; 32],
     target: &tarnet_api::types::ServiceId,
@@ -1210,15 +1219,15 @@ pub fn verify_client_auth(
     let sig = r.read_bytes(len)?;
     r.finish()?;
     let client = tarnet_api::types::ServiceId::from_signing_pubkey(&bundle);
-    if !crate::identity::verify_signed(
+    crate::identity::require_signed(
+        certs,
         crate::identity::SignedBy::Service(&client),
         None,
         &bundle,
         &client_auth_signed(binding, target, mode, port),
         &sig,
-    ) {
-        return Err(Error::Crypto("client authentication failed".into()));
-    }
+        "client authentication failed",
+    )?;
     Ok(client)
 }
 
@@ -1557,7 +1566,7 @@ impl LayerRekeyState {
             )));
         }
         let (secret, ct) =
-            crate::key_exchange::kex_accept(tarnet_api::types::KemAlgo::MlkemX25519, &msg.kem)?;
+            crate::key_exchange::kex_accept(tarnet_api::types::KemAlgo::MlKem1024P521, &msg.kem)?;
         let secret = Zeroizing::new(secret);
         let chain = self.chain.unwrap_or(chain);
         let (keys, next) = layer_rekey_keys(&secret, &chain, msg.generation, &msg.kem, &ct);
@@ -1583,7 +1592,7 @@ impl LayerRekeyState {
             .offer
             .get_or_insert_with(|| {
                 std::sync::Arc::new(crate::key_exchange::KexOffer::new(
-                    tarnet_api::types::KemAlgo::MlkemX25519,
+                    tarnet_api::types::KemAlgo::MlKem1024P521,
                 ))
             })
             .clone();
@@ -1709,6 +1718,7 @@ pub fn build_intro_register_payload(
 /// service's and the signature must cover our id and our handshake with the
 /// registering circuit.
 pub fn verify_intro_register(
+    certs: &crate::identity::CertStore,
     data: &[u8],
     intro_point: &PeerId,
     transcript: &[u8; 32],
@@ -1728,15 +1738,15 @@ pub fn verify_intro_register(
     let pk = field()?;
     let sig = field()?;
     let service_id = tarnet_api::types::ServiceId(sid);
-    if !crate::identity::verify_signed(
+    crate::identity::require_signed(
+        certs,
         crate::identity::SignedBy::Service(&service_id),
         None,
         pk,
         &intro_register_message(intro_point, transcript),
         sig,
-    ) {
-        return Err(Error::Crypto("INTRO_REGISTER not signed by the service".into()));
-    }
+        "INTRO_REGISTER not signed by the service",
+    )?;
     Ok(service_id)
 }
 
@@ -1744,24 +1754,38 @@ pub fn verify_intro_register(
 mod tests {
     #[test]
     fn client_auth_binds_circuit_target_mode_and_port() {
+        use crate::identity::{CertStore, Keypair};
         use tarnet_api::service::PortMode::{ReliableOrdered, ReliableUnordered};
-        let target = crate::identity::Keypair::generate().identity.service_id();
-        for client in [crate::identity::Keypair::generate(), crate::identity::Keypair::generate_ed25519()] {
+        let target = Keypair::generate_throwaway().identity.service_id();
+        for client in [Keypair::generate_light_identity(), Keypair::generate_throwaway()] {
+            let certs = CertStore::new();
             let proof = build_client_auth(&client, &[1; 32], &target, ReliableOrdered, "80");
+            if let Some(c) = client.identity.signing.cert() {
+                // A rooted client's certificate must be fetched first.
+                assert!(matches!(
+                    verify_client_auth(&certs, &proof, &[1; 32], &target, ReliableOrdered, "80"),
+                    Err(Error::NeedCert(_))
+                ));
+                certs.insert(&c.bytes).unwrap();
+            }
             assert_eq!(
-                verify_client_auth(&proof, &[1; 32], &target, ReliableOrdered, "80").unwrap(),
+                verify_client_auth(&certs, &proof, &[1; 32], &target, ReliableOrdered, "80").unwrap(),
                 client.identity.service_id()
             );
-            let other = crate::identity::Keypair::generate().identity.service_id();
-            assert!(verify_client_auth(&proof, &[2; 32], &target, ReliableOrdered, "80").is_err());
-            assert!(verify_client_auth(&proof, &[1; 32], &other, ReliableOrdered, "80").is_err());
-            assert!(verify_client_auth(&proof, &[1; 32], &target, ReliableUnordered, "80").is_err());
-            assert!(verify_client_auth(&proof, &[1; 32], &target, ReliableOrdered, "81").is_err());
-            assert!(verify_client_auth(&[], &[1; 32], &target, ReliableOrdered, "80").is_err());
+            let other = Keypair::generate_throwaway().identity.service_id();
+            assert!(verify_client_auth(&certs, &proof, &[2; 32], &target, ReliableOrdered, "80").is_err());
+            assert!(verify_client_auth(&certs, &proof, &[1; 32], &other, ReliableOrdered, "80").is_err());
+            assert!(verify_client_auth(&certs, &proof, &[1; 32], &target, ReliableUnordered, "80").is_err());
+            assert!(verify_client_auth(&certs, &proof, &[1; 32], &target, ReliableOrdered, "81").is_err());
+            assert!(verify_client_auth(&certs, &[], &[1; 32], &target, ReliableOrdered, "80").is_err());
             let mut trailing = proof.clone();
             trailing.push(0);
-            assert!(verify_client_auth(&trailing, &[1; 32], &target, ReliableOrdered, "80").is_err());
+            assert!(verify_client_auth(&certs, &trailing, &[1; 32], &target, ReliableOrdered, "80").is_err());
         }
+        // A machine is no client identity.
+        let machine = Keypair::generate();
+        let proof = build_client_auth(&machine, &[1; 32], &target, ReliableOrdered, "80");
+        assert!(verify_client_auth(&CertStore::new(), &proof, &[1; 32], &target, ReliableOrdered, "80").is_err());
     }
 
     #[test]

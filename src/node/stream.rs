@@ -214,7 +214,15 @@ impl FragmentAssembler {
             self.bytes -= p.frags.bytes();
             return None;
         }
-        self.bytes += partial.frags.insert(index, bytes);
+        match partial.frags.insert(index, bytes) {
+            Some(added) => self.bytes += added,
+            None => {
+                // The process-wide reassembly budget is spent.
+                let p = self.partials.remove(&msg_id)?;
+                self.bytes -= p.frags.bytes();
+                return None;
+            }
+        }
         if !partial.frags.is_complete() {
             return None;
         }

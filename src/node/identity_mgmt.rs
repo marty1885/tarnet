@@ -8,11 +8,37 @@ impl Node {
         outbound_hops: u8,
         scheme: tarnet_api::types::IdentityScheme,
     ) -> Result<tarnet_api::types::ServiceId> {
+        if scheme != tarnet_api::types::IdentityScheme::Rooted {
+            return Err(Error::Protocol("persistent identities must be rooted".into()));
+        }
+        self.create_identity_with_keys(label, privacy, outbound_hops, &[], &[]).await
+    }
+
+    /// Create a rooted identity with these roots and everyday algorithms
+    /// (empty: the defaults). Key generation signs a certificate with every
+    /// root, about a second with SLH-DSA, so it runs off the executor.
+    pub async fn create_identity_with_keys(
+        &self,
+        label: &str,
+        privacy: tarnet_api::types::PrivacyLevel,
+        outbound_hops: u8,
+        roots: &[u32],
+        signing: &[u32],
+    ) -> Result<tarnet_api::types::ServiceId> {
+        let roots = if roots.is_empty() { crate::identity::policy::DEFAULT_ROOTS.to_vec() } else { roots.to_vec() };
+        let signing = if signing.is_empty() { crate::identity::policy::DEFAULT_SIGNING.to_vec() } else { signing.to_vec() };
+        if self.identity_store.lock().await.get(label).is_some() {
+            return Err(Error::Protocol("label already exists".into()));
+        }
+        let kp = tokio::task::spawn_blocking(move || crate::identity::IdentityKeypair::generate_rooted(&roots, &signing))
+            .await
+            .map_err(|e| Error::Crypto(format!("key generation failed: {e}")))?
+            .map_err(|e| Error::Protocol(e.to_string()))?;
         let sid = self
             .identity_store
             .lock()
             .await
-            .create(label, privacy, outbound_hops, scheme)
+            .create_with(label, Keypair { identity: kp }, privacy, outbound_hops)
             .map_err(|e| Error::Protocol(e.to_string()))?;
 
         // Write-through: persist the new identity
@@ -302,8 +328,8 @@ impl Node {
             PrivacyLevel::Public => options.outbound_hops.max(1),
         };
         let keypair = match options.scheme {
-            IdentityScheme::Ed25519 => Keypair::generate_ed25519(),
-            IdentityScheme::FalconEd25519 => self.take_pooled_hybrid_keypair().await,
+            IdentityScheme::Throwaway => Keypair::generate_throwaway(),
+            IdentityScheme::Rooted => self.take_pooled_rooted_keypair().await,
         };
         let sid = self
             .identity_store
@@ -336,21 +362,22 @@ impl Node {
         Ok(())
     }
 
-    /// A hybrid key pair from the pool, refilled in the background, so a
-    /// throwaway is created without waiting for Falcon key generation.
-    async fn take_pooled_hybrid_keypair(&self) -> Keypair {
+    /// A rooted throwaway from the pool, refilled in the background, so a
+    /// throwaway is created without waiting for key generation. Throwaways
+    /// are short-lived: a single ML-DSA-87 root is enough.
+    async fn take_pooled_rooted_keypair(&self) -> Keypair {
         const POOL: usize = 2;
         let pooled = self.ephemeral_key_pool.lock().unwrap().pop();
         let pool = self.ephemeral_key_pool.clone();
         tokio::task::spawn_blocking(move || {
             while pool.lock().unwrap().len() < POOL {
-                let kp = Keypair::generate();
+                let kp = Keypair::generate_light_identity();
                 pool.lock().unwrap().push(kp);
             }
         });
         match pooled {
             Some(kp) => kp,
-            None => tokio::task::spawn_blocking(Keypair::generate)
+            None => tokio::task::spawn_blocking(Keypair::generate_light_identity)
                 .await
                 .expect("key generation task"),
         }
@@ -456,6 +483,7 @@ pub fn app_signed_message(context: &[u8], msg: &[u8]) -> Result<Vec<u8>> {
 
 /// Check an application signature by `sid` (see [`Node::identity_sign`]).
 pub fn verify_app_signature(
+    certs: &crate::identity::CertStore,
     sid: &tarnet_api::types::ServiceId,
     context: &[u8],
     msg: &[u8],
@@ -465,7 +493,7 @@ pub fn verify_app_signature(
     let Ok(signed) = app_signed_message(context, msg) else {
         return false;
     };
-    crate::identity::verify_signed(crate::identity::SignedBy::Service(sid), None, bundle, &signed, sig)
+    crate::identity::verify_signed(certs, crate::identity::SignedBy::Service(sid), None, bundle, &signed, sig)
 }
 
 impl Node {
@@ -686,16 +714,18 @@ mod lifecycle_tests {
             let store = restarted.identity_store.lock().await;
             store.default_identity().keypair.peer_id()
         };
-        assert_eq!(restarted.dht_store.lock().await.local_records_by(&default_signer).len(), 1);
+        // The signed content, and the ZoneKey carrying the certificate that
+        // verifies it.
+        assert_eq!(restarted.dht_store.lock().await.local_records_by(&default_signer).len(), 2);
         let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
     async fn identity_rules_at_creation() {
         let node = Node::new(Keypair::generate());
-        // Persistent identities are hybrid, and '~' names are reserved.
+        // Persistent identities are rooted, and '~' names are reserved.
         assert!(node
-            .create_identity("ecc", PrivacyLevel::Public, 1, IdentityScheme::Ed25519)
+            .create_identity("ecc", PrivacyLevel::Public, 1, IdentityScheme::Throwaway)
             .await
             .is_err());
         assert!(node
@@ -708,7 +738,7 @@ mod lifecycle_tests {
             .create_ephemeral_identity(EphemeralOptions {
                 privacy: PrivacyLevel::Public,
                 outbound_hops: 1,
-                scheme: IdentityScheme::Ed25519,
+                scheme: IdentityScheme::Throwaway,
             })
             .await
             .unwrap();
@@ -716,7 +746,7 @@ mod lifecycle_tests {
         assert!(store.get_by_service_id(&hidden).unwrap().outbound_hops >= 3);
         let ecc_id = store.get_by_service_id(&ecc).unwrap();
         assert_eq!(ecc_id.outbound_hops, 1);
-        assert_eq!(ecc_id.keypair.scheme(), IdentityScheme::Ed25519);
+        assert_eq!(ecc_id.keypair.scheme(), IdentityScheme::Throwaway);
         assert!(store.is_ephemeral(&hidden) && store.is_ephemeral(&ecc));
     }
 }

@@ -742,11 +742,11 @@ against the waypoint's id.
   ephemeral key, which the signature covers. The `reached` flag is gone.
 * The hop key is `KDF(kem_secret, H(transcript))`, transcript as signed. The
   ephemeral KEM keeps forward secrecy; the signature only authenticates.
-* Cost: 96 B for an Ed25519 identity, about 1.7 KB for Falcon+Ed25519, once
-  per waypoint.
+* Cost: about 3.7 KB once per waypoint with v3 machine keys (an ML-DSA-44
+  key of 1312 B and a signature of 2420 B; see [identity v3](identity.md)).
 * **The algorithm is implied by the key (fixes C7).** `verify` requires the
-  exact key and signature lengths of the stated algorithm, so a hybrid key
-  can't be checked as Ed25519 alone. Peer ids don't change.
+  exact key and signature lengths of the stated algorithm, so a key can't
+  be checked under another algorithm. Peer ids don't change.
 * Relays between waypoints stay unauthenticated by design.
 
 #### Cell crypto (version 2)

@@ -692,6 +692,17 @@ impl Node {
                                 // Circuit keepalive response — activity already updated above.
                                 return Ok(());
                             }
+                            if relay_cell.command == RelayCellCommand::CertRequest {
+                                return self
+                                    .handle_circuit_cert_request(
+                                        super::certs::CircuitEnd::Initiator { circuit_id },
+                                        &relay_cell.data,
+                                    )
+                                    .await;
+                            }
+                            if relay_cell.command == RelayCellCommand::CertData {
+                                return self.handle_circuit_cert_data(circuit_id, &relay_cell.data);
+                            }
                             log::debug!(
                                 "Backward relay cell: circuit_id={}, cmd={:?}",
                                 circuit_id,
@@ -798,6 +809,11 @@ impl Node {
                 self.send_endpoint_relay_cell(from, circuit_id, RelayCellCommand::Padding, &[])
                     .await
             }
+            RelayCellCommand::CertRequest => {
+                self.handle_circuit_cert_request(super::certs::CircuitEnd::Endpoint { from, circuit_id }, &relay_cell.data)
+                    .await
+            }
+            RelayCellCommand::CertData => self.handle_circuit_cert_data(circuit_id, &relay_cell.data),
             _ => {
                 log::debug!(
                     "Unhandled relay cell command {:?} at endpoint",
@@ -918,7 +934,23 @@ impl Node {
             .map(|hop| hop.transcript);
         let client = binding
             .ok_or_else(|| Error::Crypto("no handshake for this circuit".into()))
-            .and_then(|b| crate::circuit::verify_client_auth(&client_auth, &b, &service_id, mode, &port));
+            .and_then(|b| crate::circuit::verify_client_auth(&self.certs, &client_auth, &b, &service_id, mode, &port));
+        if let Err(Error::NeedCert(r)) = client {
+            // Ask the client for its certificate over this circuit, off this
+            // handler; its STREAM_BEGIN retransmission then finds it here.
+            if let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) {
+                tokio::spawn(async move {
+                    let end = super::certs::CircuitEnd::Endpoint { from, circuit_id };
+                    if !node.fetch_cert_over_circuit(end, r).await {
+                        log::debug!("STREAM_BEGIN rejected: client certificate not found");
+                        let _ = node
+                            .send_endpoint_relay_cell(from, circuit_id, RelayCellCommand::StreamRefused, &[])
+                            .await;
+                    }
+                });
+            }
+            return Ok(());
+        }
         let client = match client {
             Ok(c) => c,
             Err(e) => {
@@ -1681,13 +1713,43 @@ impl Node {
         let Some(transcript) = transcript else {
             return Ok(());
         };
-        let service_id = match verify_intro_register(payload, &self.peer_id(), &transcript) {
-            Ok(sid) => sid,
+        let me = self.peer_id();
+        match verify_intro_register(&self.certs, payload, &me, &transcript) {
+            Ok(sid) => self.complete_intro_register(from, circuit_id, sid).await,
+            Err(Error::NeedCert(r)) => {
+                // Ask the service for its certificate over this circuit.
+                if let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) {
+                    let payload = payload.to_vec();
+                    tokio::spawn(async move {
+                        let end = super::certs::CircuitEnd::Endpoint { from, circuit_id };
+                        if node.fetch_cert_over_circuit(end, r).await {
+                            match verify_intro_register(&node.certs, &payload, &me, &transcript) {
+                                Ok(sid) => {
+                                    let _ = node.complete_intro_register(from, circuit_id, sid).await;
+                                }
+                                Err(e) => log::warn!("IntroRegister refused on circuit_id={}: {}", circuit_id, e),
+                            }
+                        } else {
+                            log::warn!("IntroRegister refused on circuit_id={}: service certificate not found", circuit_id);
+                        }
+                    });
+                }
+                Ok(())
+            }
             Err(e) => {
                 log::warn!("IntroRegister refused on circuit_id={}: {}", circuit_id, e);
-                return Ok(());
+                Ok(())
             }
-        };
+        }
+    }
+
+    /// Record a verified INTRO_REGISTER and acknowledge it.
+    async fn complete_intro_register(
+        &self,
+        from: PeerId,
+        circuit_id: u32,
+        service_id: tarnet_api::types::ServiceId,
+    ) -> Result<()> {
         log::info!(
             "IntroRegister: service {:?} registered on circuit_id={}",
             service_id,
@@ -2310,11 +2372,15 @@ impl Node {
             data: data.to_vec(),
         };
 
-        let (first_hop, cid, cell) = circuit.send_relay_cell(&relay_cell);
+        // Messages past one cell (a certificate slice) go as several.
+        let (first_hop, cid, cells) = circuit.send_relay_message(&relay_cell)?;
         drop(circuits);
 
-        let encoded = encode_circuit_relay_cell(cid, &cell);
-        self.send_to_peer(&first_hop, &encoded).await
+        for cell in cells {
+            let encoded = encode_circuit_relay_cell(cid, &cell);
+            self.send_to_peer(&first_hop, &encoded).await?;
+        }
+        Ok(())
     }
 
     /// Destroy an outbound circuit.
@@ -2422,6 +2488,20 @@ impl Node {
         dest_peer: Option<PeerId>,
         source_identity: Option<tarnet_api::types::ServiceId>,
     ) -> Result<tarnet_api::service::Connection> {
+        let (source, min_hops) = {
+            let identities = self.identity_store.lock().await;
+            let identity = match source_identity {
+                Some(sid) => identities
+                    .get_by_service_id(&sid)
+                    .ok_or_else(|| Error::Protocol("unknown source identity".into()))?,
+                None => identities.default_identity(),
+            };
+            (identity.keypair.clone(), identity.outbound_hops as usize)
+        };
+        // The service checks our client authentication: it must be able to
+        // find our certificate.
+        self.ensure_cert_published(&source).await;
+
         // 0. Loopback: if we own this ServiceId AND are listening on it, short-circuit.
         //    A wildcard listener (ServiceId::ALL) alone is NOT enough — we must
         //    actually own the target service_id, otherwise we'd loopback when we
@@ -2448,10 +2528,7 @@ impl Node {
                         .alloc_id(true, |id| oc.contains_key(&id))
                 };
 
-                let source_sid = match source_identity {
-                    Some(sid) => sid,
-                    None => self.default_service_id().await,
-                };
+                let source_sid = source.identity.service_id();
                 let server_conn = tarnet_api::service::Connection::new(
                     source_sid,
                     mode,
@@ -2494,21 +2571,6 @@ impl Node {
             connected.len()
         );
 
-        // The identity the connection comes from (the default unless one is
-        // named), and its hop count.
-        let (source, min_hops) = {
-            let is = self.identity_store.lock().await;
-            match &source_identity {
-                Some(src_sid) => {
-                    let id = is
-                        .get_by_service_id(src_sid)
-                        .ok_or_else(|| Error::Protocol("unknown source identity".into()))?;
-                    (id.keypair.clone(), id.outbound_hops as usize)
-                }
-                None => (is.default_identity().keypair.clone(), 1),
-            }
-        };
-
         // 1. Explicit peer hint — build circuit via DV routing.
         if let Some(dest_peer) = dest_peer {
             log::info!("circuit_connect: trying explicit peer hint {:?}", dest_peer);
@@ -2526,7 +2588,7 @@ impl Node {
         let peer_resolution = crate::tns::resolve(self, service_id, "peer").await;
         if let crate::tns::TnsResolution::Records(records) = &peer_resolution {
             for record in records {
-                if let Ok(peer) = crate::tns::verify_peer_record(record, &service_id) {
+                if let Ok(peer) = crate::tns::verify_peer_record(self.certs(), record, &service_id) {
                     // Already tried, and waited for, as the explicit hint.
                     if Some(peer) == dest_peer {
                         continue;

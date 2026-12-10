@@ -194,9 +194,12 @@ async fn publish_record_set(
 /// member's republishes appear as distinct slots until they expire; we dedup by
 /// author (the member's master identity), keeping each member's highest-sequence
 /// set, so a stale slot can't shadow a fresh one or double-count an endpoint.
-fn decrypt_all_sets(node_records: &[crate::dht::DhtRecord], pool_root: &ServiceId, label: &str)
-    -> Vec<Vec<TnsRecord>>
-{
+fn decrypt_all_sets(
+    certs: &crate::identity::CertStore,
+    node_records: &[crate::dht::DhtRecord],
+    pool_root: &ServiceId,
+    label: &str,
+) -> Vec<Vec<TnsRecord>> {
     let mut latest: HashMap<ServiceId, (u64, Vec<TnsRecord>)> = HashMap::new();
     for record in node_records {
         if record.record_type != crate::types::RecordType::SignedContent {
@@ -206,7 +209,7 @@ fn decrypt_all_sets(node_records: &[crate::dht::DhtRecord], pool_root: &ServiceI
             Ok(v) => v,
             Err(_) => continue,
         };
-        if let Some((set, seq, author)) = open_bundle(pool_root, label, &plaintext, false) {
+        if let Some((set, seq, author)) = open_bundle(certs, pool_root, label, &plaintext, false) {
             match latest.get(&author) {
                 Some((best_seq, _)) if *best_seq >= seq => {}
                 _ => {
@@ -253,8 +256,15 @@ async fn search_sets(node: &Node, pool_root: &ServiceId, label: &str, timeout: D
     let mut records = Vec::new();
     let mut sets = Vec::new();
     while let Some(rec) = search.next().await {
+        // A member's rooted identity signs its set: fetch its certificate
+        // if this node hasn't seen it.
+        if let Ok(plaintext) = unseal(pool_root, label, &rec.record().value) {
+            if let Some(r) = crate::tns::bundle_signer_ref(&plaintext) {
+                node.fetch_cert(r, None).await;
+            }
+        }
         records.push(rec.into_inner());
-        sets = decrypt_all_sets(&records, pool_root, label);
+        sets = decrypt_all_sets(node.certs(), &records, pool_root, label);
         if !sets.is_empty() && search.is_idle() {
             break;
         }

@@ -5,129 +5,121 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
     XChaCha20Poly1305,
 };
-use curve25519_dalek::{
-    constants::ED25519_BASEPOINT_TABLE, edwards::CompressedEdwardsY, scalar::Scalar,
-};
-use ed25519_dalek::{Signature, VerifyingKey};
 use rand::RngCore;
-use sha2::{Digest, Sha256, Sha512};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::{
     dht::{DhtRecord, VerifiedRecord},
-    identity::Keypair,
+    identity::{CertStore, Keypair, Lookup},
     types::{DhtId, Error, PeerId, RecordType, Result},
 };
+use tarnet_api::bundle::{algo, Signer};
 use tarnet_api::types::{ServiceId, SigningAlgo};
+use tarnet_pq::{P521_PUBLIC_LEN, P521_SCALAR_LEN};
 
 pub const LANES: u8 = 4;
 pub const TTL: u32 = 600;
 pub const MAX_VALUE_BYTES: usize = 60 * 1024;
-pub const KEY_MARKER: &[u8] = b"tarnet tns public key v2";
-const VERSION: u8 = 2;
+/// The value of a direct identity's ZoneKey descriptor. A rooted identity's
+/// descriptor carries its certificate instead.
+pub const KEY_MARKER: &[u8] = b"tarnet tns public key v3";
+const VERSION: u8 = 3;
 const WORK_HEADER: usize = 1 + 8;
 const MIN_BLOB: usize = 24 + 16;
 const WORK_BASE_BITS: u32 = 14;
-const INNER_DOMAIN: &[u8] = b"tarnet tns label records v2\0";
+const INNER_DOMAIN: &[u8] = b"tarnet tns label records v3\0";
 
-fn name_input(pk: &[u8], label: &str, lane: u8) -> Result<Vec<u8>> {
+/// What a resolver needs to find and open a zone's labels: its SID and its
+/// P-521 blind key (a rooted identity's certificate `blind-key`, or a
+/// throwaway's own key).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoneKeys {
+    pub sid: ServiceId,
+    pub blind: [u8; P521_PUBLIC_LEN],
+}
+
+impl ZoneKeys {
+    /// The zone keys of an identity this node holds.
+    pub fn of(owner: &Keypair) -> Result<Self> {
+        let blind = owner
+            .identity
+            .signing
+            .blind_public()
+            .ok_or_else(|| Error::Crypto("identity has no P-521 blind key and can't own a zone".into()))?;
+        Ok(Self {
+            sid: owner.identity.service_id(),
+            blind,
+        })
+    }
+
+    /// The zone keys a signer names: a rooted identity's from its
+    /// certificate (which must be in `certs`), a throwaway's from its bundle.
+    pub fn from_signer(certs: &CertStore, signer: &[u8]) -> Option<Self> {
+        let blind = match Signer::parse(signer)? {
+            Signer::Bundle(b) if b.kind == tarnet_api::bundle::Kind::Direct => b.key(algo::P521)?.to_vec(),
+            Signer::Rooted(r) => match certs.lookup(&r) {
+                Lookup::Found(c) if !c.retired => match &c.blind_key {
+                    Some((algo::P521, k)) => k.clone(),
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(Self {
+            sid: ServiceId::from_signing_pubkey(signer),
+            blind: blind.try_into().ok()?,
+        })
+    }
+}
+
+fn factor(zone: &ZoneKeys, label: &str, lane: u8) -> Result<Zeroizing<[u8; P521_SCALAR_LEN]>> {
     if lane >= LANES || label.is_empty() || label.len() > u16::MAX as usize {
         return Err(Error::Protocol("invalid TNS label or lane".into()));
     }
-    if crate::identity::signing_algo_of(pk).is_none() {
-        return Err(Error::Crypto("invalid TNS identity public key".into()));
-    }
-    let mut input = Vec::new();
-    input.extend_from_slice(&(pk.len() as u16).to_be_bytes());
-    input.extend_from_slice(pk);
-    input.extend_from_slice(&(label.len() as u16).to_be_bytes());
-    input.extend_from_slice(label.as_bytes());
-    input.push(lane);
-    Ok(input)
+    let mut b = Zeroizing::new([0u8; P521_SCALAR_LEN]);
+    tarnet_api::bundle::h_into(
+        "tarnet tns blinding factor v3",
+        &[
+            zone.sid.as_bytes(),
+            &zone.blind,
+            &(label.len() as u16).to_be_bytes(),
+            label.as_bytes(),
+            &[lane],
+        ],
+        &mut *b,
+    );
+    Ok(b)
 }
 
-fn factor(pk: &[u8], label: &str, lane: u8) -> Result<Scalar> {
-    let input = name_input(pk, label, lane)?;
-    let mut wide = [0; 64];
-    blake3::Hasher::new_derive_key("tarnet tns blinding factor v2")
-        .update(&input)
-        .finalize_xof()
-        .fill(&mut wide);
-    let h = Scalar::from_bytes_mod_order_wide(&wide);
-    if h == Scalar::ZERO {
-        return Err(Error::Crypto("zero TNS blinding factor".into()));
-    }
-    Ok(h)
-}
-
-pub fn location(blinded_pk: &[u8; 32]) -> DhtId {
+pub fn location(blinded_pk: &[u8]) -> DhtId {
     let mut q = [0; 64];
-    blake3::Hasher::new_derive_key("tarnet tns label location v2")
+    blake3::Hasher::new_derive_key("tarnet tns label location v3")
         .update(blinded_pk)
         .finalize_xof()
         .fill(&mut q);
     DhtId(q)
 }
 
-pub fn label_key(pk: &[u8], label: &str, lane: u8) -> Result<([u8; 32], DhtId)> {
-    let ed = crate::identity::bundle_ed25519(pk)
-        .ok_or_else(|| Error::Crypto("invalid TNS identity key bundle".into()))?;
-    let point = CompressedEdwardsY(ed)
-    .decompress()
-    .ok_or_else(|| Error::Crypto("invalid TNS Ed25519 point".into()))?;
-    if !point.is_torsion_free() || point.is_small_order() {
-        return Err(Error::Crypto("invalid TNS Ed25519 subgroup".into()));
-    }
-    let blinded = (factor(pk, label, lane)? * point).compress().to_bytes();
+/// The blinded key and DHT location of one label lane.
+pub fn label_key(zone: &ZoneKeys, label: &str, lane: u8) -> Result<([u8; P521_PUBLIC_LEN], DhtId)> {
+    let blinded = tarnet_pq::p521_blind_public(&zone.blind, &*factor(zone, label, lane)?)
+        .ok_or_else(|| Error::Crypto("invalid TNS blind key".into()))?;
     Ok((blinded, location(&blinded)))
 }
 
-/// EDKEY-style signing with a derived scalar. The nonce construction follows
-/// RFC 9498 section 5.1.2: hash the private expansion prefix with the factor,
-/// then hash that derived prefix with the message. Our factor is additionally
-/// domain-separated and binds the full hybrid key and lane.
-fn sign_blinded(
-    owner: &Keypair,
-    label: &str,
-    lane: u8,
-    message: &[u8],
-) -> Result<([u8; 32], Vec<u8>)> {
-    let pk = owner.identity.signing.signing_pubkey_bytes();
-    let h = factor(&pk, label, lane)?;
-    let seed = Zeroizing::new(owner.identity.signing.ed25519_seed());
-    let mut expanded = Zeroizing::new(<[u8; 64]>::from(Sha512::digest(&*seed)));
-    let mut a_bytes = Zeroizing::new(<[u8; 32]>::try_from(&expanded[..32]).unwrap());
-    a_bytes[0] &= 248;
-    a_bytes[31] &= 127;
-    a_bytes[31] |= 64;
-    let mut a = Scalar::from_bytes_mod_order(*a_bytes);
-    let mut derived = h * a;
-    let public = (&derived * ED25519_BASEPOINT_TABLE).compress().to_bytes();
-    let mut nonce_hash = Sha256::new();
-    nonce_hash.update(&expanded[32..]);
-    nonce_hash.update(h.as_bytes());
-    let nonce_prefix = Zeroizing::new(<[u8; 32]>::from(nonce_hash.finalize()));
-    let mut r_hash = Sha512::new();
-    r_hash.update(&*nonce_prefix);
-    r_hash.update(message);
-    let mut r_wide = Zeroizing::new(<[u8; 64]>::from(r_hash.finalize()));
-    let mut r = Scalar::from_bytes_mod_order_wide(&r_wide);
-    let r_point = (&r * ED25519_BASEPOINT_TABLE).compress().to_bytes();
-    let mut challenge = Sha512::new();
-    challenge.update(r_point);
-    challenge.update(public);
-    challenge.update(message);
-    let k = Scalar::from_bytes_mod_order_wide(&challenge.finalize().into());
-    let mut s = r + k * derived;
-    let mut signature = r_point.to_vec();
-    signature.extend_from_slice(s.as_bytes());
-    a.zeroize();
-    derived.zeroize();
-    r.zeroize();
-    s.zeroize();
-    expanded.zeroize();
-    r_wide.zeroize();
-    Ok((public, signature))
+/// Sign with the blinded scalar `b * x` (ECDSA P-521, hedged nonce).
+fn sign_blinded(owner: &Keypair, label: &str, lane: u8, message: &[u8]) -> Result<([u8; P521_PUBLIC_LEN], Vec<u8>)> {
+    let zone = ZoneKeys::of(owner)?;
+    let sk = owner
+        .identity
+        .signing
+        .blind_key()
+        .and_then(|k| k.blind(&*factor(&zone, label, lane).ok()?))
+        .ok_or_else(|| Error::Crypto("TNS blinding failed".into()))?;
+    let mut rnd = Zeroizing::new([0u8; 32]);
+    rand::rngs::OsRng.fill_bytes(&mut *rnd);
+    Ok((*sk.public(), sk.sign(message, &rnd).to_vec()))
 }
 
 fn encryption_key(sid: &ServiceId, label: &str, lane: u8) -> [u8; 32] {
@@ -180,14 +172,13 @@ fn valid_work(prefix: &blake3::Hasher, nonce: u64, bits: u32) -> bool {
 pub fn verify_envelope(record: &DhtRecord) -> std::result::Result<(), &'static str> {
     if record.record_type != RecordType::TnsLabel
         || record.sequence != 0
-        || record.signer_algo != SigningAlgo::Ed25519 as u8
-        || record.signer_pubkey.len() != 32
+        || record.signer_algo != SigningAlgo::Direct as u8
+        || record.signer_pubkey.len() != P521_PUBLIC_LEN
         || record.value.len() > MAX_VALUE_BYTES
     {
         return Err("noncanonical TNS candidate metadata");
     }
-    let public: [u8; 32] = record.signer_pubkey.as_slice().try_into().unwrap();
-    if location(&public) != record.key {
+    if location(&record.signer_pubkey) != record.key {
         return Err("TNS candidate not at its blinded key");
     }
     if candidate_id(&record.key, &record.value) != Some(record.signer) {
@@ -202,14 +193,11 @@ pub fn verify_envelope(record: &DhtRecord) -> std::result::Result<(), &'static s
     ) {
         return Err("insufficient TNS candidate work");
     }
-    let vk = VerifyingKey::from_bytes(&public).map_err(|_| "invalid TNS blinded key")?;
-    let sig =
-        Signature::from_slice(&record.signature).map_err(|_| "invalid TNS envelope signature")?;
-    vk.verify_strict(
-        &crate::dht::record_signable(record.key.as_bytes(), record.record_type, 0, &record.value),
-        &sig,
-    )
-    .map_err(|_| "invalid TNS envelope signature")
+    let signed = crate::dht::record_signable(record.key.as_bytes(), record.record_type, 0, &record.value);
+    if !tarnet_pq::p521_verify(&record.signer_pubkey, &signed, &record.signature) {
+        return Err("invalid TNS envelope signature");
+    }
+    Ok(())
 }
 
 pub fn build(
@@ -221,7 +209,7 @@ pub fn build(
 ) -> Result<VerifiedRecord> {
     let sid = owner.identity.service_id();
     let pk = owner.identity.signing.signing_pubkey_bytes();
-    name_input(&pk, label, lane)?;
+    factor(&ZoneKeys::of(owner)?, label, lane)?;
     let sig = owner
         .identity
         .sign(&inner_message(&sid, label, lane, sequence, set));
@@ -243,8 +231,7 @@ fn seal_candidate(
     plaintext: &[u8],
 ) -> Result<VerifiedRecord> {
     let sid = owner.identity.service_id();
-    let pk = owner.identity.signing.signing_pubkey_bytes();
-    let (public, q) = label_key(&pk, label, lane)?;
+    let (public, q) = label_key(&ZoneKeys::of(owner)?, label, lane)?;
     let mut nonce = [0; 24];
     rand::rngs::OsRng.fill_bytes(&mut nonce);
     let ct = XChaCha20Poly1305::new((&encryption_key(&sid, label, lane)).into())
@@ -281,27 +268,27 @@ fn seal_candidate(
         record_type: RecordType::TnsLabel,
         sequence: 0,
         signer: candidate_id(&q, &value).unwrap(),
-        signer_algo: SigningAlgo::Ed25519 as u8,
+        signer_algo: SigningAlgo::Direct as u8,
         signer_pubkey: public.to_vec(),
         value,
         expires: crate::dht::expires_in(std::time::Duration::from_secs(TTL as u64)),
         stored_at: std::time::Instant::now(),
         signature,
     };
-    VerifiedRecord::verify_incoming(record).map_err(|e| Error::Crypto(e.into()))
+    VerifiedRecord::verify_incoming(record, &CertStore::new()).map_err(|e| Error::Crypto(e.into()))
 }
 
+/// Open a label candidate: check its envelope, decrypt it, and verify the
+/// zone's signature inside. A rooted zone's certificate must be in `certs`.
 pub fn open(
-    sid: &ServiceId,
-    pk: &[u8],
+    certs: &CertStore,
+    zone: &ZoneKeys,
     label: &str,
     lane: u8,
     record: &DhtRecord,
 ) -> Option<(Vec<super::TnsRecord>, u64)> {
-    if ServiceId::from_signing_pubkey(pk) != *sid {
-        return None;
-    }
-    let (public, q) = label_key(pk, label, lane).ok()?;
+    let sid = &zone.sid;
+    let (public, q) = label_key(zone, label, lane).ok()?;
     if record.key != q || record.signer_pubkey != public || verify_envelope(record).is_err() {
         return None;
     }
@@ -322,9 +309,6 @@ pub fn open(
     let algo = r.read_u8().ok()?;
     let key_len = r.read_u16().ok()? as usize;
     let inner_pk = r.read_bytes(key_len).ok()?;
-    if inner_pk.as_slice() != pk {
-        return None;
-    }
     let sequence = r.read_u64().ok()?;
     let set_len = r.read_u32().ok()? as usize;
     // Bound before Reader's pos+n arithmetic, including on 32-bit clients.
@@ -336,6 +320,7 @@ pub fn open(
     let signature = r.read_bytes(sig_len).ok()?;
     if r.remaining() != 0
         || !crate::identity::verify_signed(
+            certs,
             crate::identity::SignedBy::Service(sid),
             Some(algo),
             &inner_pk,
@@ -353,7 +338,6 @@ mod tests {
     use super::*;
     use crate::{
         dht::{DhtStore, RecordSource},
-        identity::SigningKeypair,
         state::StorageLimits,
     };
 
@@ -370,103 +354,117 @@ mod tests {
         .unwrap()
     }
 
+    /// The zone keys and a certificate store that knows the owner.
+    fn zone(owner: &Keypair) -> (ZoneKeys, CertStore) {
+        let certs = CertStore::new();
+        if let Some(c) = owner.identity.signing.cert() {
+            certs.insert(&c.bytes).unwrap();
+        }
+        let z = ZoneKeys::from_signer(&certs, &owner.identity.signing.signing_pubkey_bytes()).unwrap();
+        assert_eq!(z, ZoneKeys::of(owner).unwrap());
+        (z, certs)
+    }
+
     #[test]
-    fn both_identity_schemes_roundtrip_without_exposing_zone_key() {
-        for owner in [Keypair::generate_ed25519(), Keypair::generate()] {
+    fn both_identity_kinds_roundtrip_without_exposing_zone_key() {
+        for owner in [Keypair::generate_throwaway(), Keypair::generate_light_identity()] {
             let pk = owner.identity.signing.signing_pubkey_bytes();
-            let sid = owner.identity.service_id();
+            let (z, certs) = zone(&owner);
             let publication = record(&owner, 17);
             let rec = publication.record();
             assert_eq!(verify_envelope(rec), Ok(()));
             assert_eq!(rec.sequence, 0);
-            assert_ne!(rec.signer_pubkey, owner.identity.signing.ed25519_pubkey());
+            assert_ne!(rec.signer_pubkey[..], z.blind[..]);
             assert_ne!(rec.signer, owner.peer_id());
             assert!(!rec.value.windows(pk.len()).any(|window| window == pk));
-            let (got, sequence) = open(&sid, &pk, "ssh", 0, rec).unwrap();
-            assert_eq!(
-                got,
-                vec![super::super::TnsRecord::Text("secret endpoint".into())]
-            );
+            let (got, sequence) = open(&certs, &z, "ssh", 0, rec).unwrap();
+            assert_eq!(got, vec![super::super::TnsRecord::Text("secret endpoint".into())]);
             assert_eq!(sequence, 17);
-            assert!(open(&sid, &pk, "www", 0, rec).is_none());
-            assert!(open(&sid, &pk, "ssh", 1, rec).is_none());
-            assert!(open(&ServiceId([3; 32]), &pk, "ssh", 0, rec).is_none());
+            assert!(open(&certs, &z, "www", 0, rec).is_none());
+            assert!(open(&certs, &z, "ssh", 1, rec).is_none());
+            let wrong = ZoneKeys {
+                sid: ServiceId([3; 32]),
+                ..z.clone()
+            };
+            assert!(open(&certs, &wrong, "ssh", 0, rec).is_none());
         }
     }
 
     #[test]
-    fn independent_labels_lanes_and_complete_hybrid_identity() {
-        let owner = Keypair::generate();
-        let pk = owner.identity.signing.signing_pubkey_bytes();
-        let keys: std::collections::HashSet<_> = (0..LANES)
-            .flat_map(|lane| ["ssh", "www"].map(|label| label_key(&pk, label, lane).unwrap().1))
-            .collect();
-        assert_eq!(keys.len(), LANES as usize * 2);
-        let mut other_pk = pk.clone();
-        other_pk[100] ^= 1; // Same Ed25519 component, different full hybrid key.
-        assert_ne!(
-            label_key(&pk, "ssh", 0).unwrap(),
-            label_key(&other_pk, "ssh", 0).unwrap()
-        );
-        assert!(label_key(&pk, "", 0).is_err());
-        assert!(label_key(&pk, "ssh", LANES).is_err());
+    fn rooted_zone_needs_its_certificate_to_open() {
+        let owner = Keypair::generate_light_identity();
+        let (z, _) = zone(&owner);
+        let rec = record(&owner, 1);
+        assert!(open(&CertStore::new(), &z, "ssh", 0, rec.record()).is_none());
     }
 
     #[test]
-    fn nonce_derivation_separates_messages_and_blinding_contexts() {
-        let owner = Keypair::generate();
+    fn disposable_keys_cant_own_zones() {
+        let owner = Keypair::generate_disposable();
+        assert!(ZoneKeys::of(&owner).is_err());
+        assert!(ZoneKeys::from_signer(&CertStore::new(), &owner.identity.signing.signing_pubkey_bytes()).is_none());
+    }
+
+    #[test]
+    fn independent_labels_and_lanes() {
+        let owner = Keypair::generate_throwaway();
+        let (z, _) = zone(&owner);
+        let keys: std::collections::HashSet<_> = (0..LANES)
+            .flat_map(|lane| ["ssh", "www"].map(|label| label_key(&z, label, lane).unwrap().1))
+            .collect();
+        assert_eq!(keys.len(), LANES as usize * 2);
+        let other = ZoneKeys {
+            sid: ServiceId([1; 32]),
+            ..z.clone()
+        };
+        assert_ne!(label_key(&z, "ssh", 0).unwrap(), label_key(&other, "ssh", 0).unwrap());
+        assert!(label_key(&z, "", 0).is_err());
+        assert!(label_key(&z, "ssh", LANES).is_err());
+    }
+
+    #[test]
+    fn blinded_signatures_verify_under_the_blinded_key() {
+        let owner = Keypair::generate_light_identity();
         let (pk, one) = sign_blinded(&owner, "ssh", 0, b"one").unwrap();
-        let (_, again) = sign_blinded(&owner, "ssh", 0, b"one").unwrap();
-        let (_, two) = sign_blinded(&owner, "ssh", 0, b"two").unwrap();
-        let (_, other_lane) = sign_blinded(&owner, "ssh", 1, b"one").unwrap();
-        assert_eq!(one, again);
-        assert_ne!(&one[..32], &two[..32]);
-        assert_ne!(&one[..32], &other_lane[..32]);
-        assert_eq!(
-            label_key(&owner.identity.signing.signing_pubkey_bytes(), "ssh", 0)
-                .unwrap()
-                .0,
-            pk
-        );
-        VerifyingKey::from_bytes(&pk)
-            .unwrap()
-            .verify_strict(b"one", &Signature::from_slice(&one).unwrap())
-            .unwrap();
+        let (pk1, _) = sign_blinded(&owner, "ssh", 1, b"one").unwrap();
+        assert_ne!(pk, pk1);
+        assert_eq!(label_key(&ZoneKeys::of(&owner).unwrap(), "ssh", 0).unwrap().0, pk);
+        assert!(tarnet_pq::p521_verify(&pk, b"one", &one));
+        assert!(!tarnet_pq::p521_verify(&pk1, b"one", &one));
     }
 
     #[test]
     fn admission_rejects_foreign_keys_versions_and_retargeting() {
-        let owner = Keypair::generate();
+        let owner = Keypair::generate_throwaway();
+        let certs = CertStore::new();
         let valid = record(&owner, 1).into_inner();
         let mut bad = valid.clone();
         bad.sequence = u64::MAX;
-        assert!(VerifiedRecord::verify_incoming(bad).is_err());
+        assert!(VerifiedRecord::verify_incoming(bad, &certs).is_err());
         let mut bad = valid.clone();
         bad.key = DhtId([7; 64]);
-        assert!(VerifiedRecord::verify_incoming(bad).is_err());
+        assert!(VerifiedRecord::verify_incoming(bad, &certs).is_err());
         let mut bad = valid.clone();
-        let attacker = SigningKeypair::generate(SigningAlgo::Ed25519);
-        bad.signer_pubkey = attacker.signing_pubkey_bytes();
-        bad.signature = attacker.sign(&crate::dht::record_signable(
-            bad.key.as_bytes(),
-            bad.record_type,
-            0,
-            &bad.value,
-        ));
-        assert!(VerifiedRecord::verify_incoming(bad).is_err());
+        let attacker = Keypair::generate_throwaway();
+        let ak = attacker.identity.signing.blind_key().unwrap();
+        bad.signer_pubkey = ak.public().to_vec();
+        bad.signature = ak
+            .sign(&crate::dht::record_signable(bad.key.as_bytes(), bad.record_type, 0, &bad.value), &[0; 32])
+            .to_vec();
+        assert!(VerifiedRecord::verify_incoming(bad, &certs).is_err());
         let mut bad = valid;
         bad.value[WORK_HEADER + 25] ^= 1;
-        assert!(VerifiedRecord::verify_incoming(bad).is_err());
+        assert!(VerifiedRecord::verify_incoming(bad, &certs).is_err());
     }
 
     #[test]
-    fn valid_ecc_envelope_does_not_authenticate_bad_falcon_or_huge_inner_sequence() {
-        let owner = Keypair::generate();
+    fn valid_envelope_does_not_authenticate_bad_inner_signature_or_huge_sequence() {
+        let owner = Keypair::generate_light_identity();
         let pk = owner.identity.signing.signing_pubkey_bytes();
-        let sid = owner.identity.service_id();
+        let (z, certs) = zone(&owner);
         let valid = record(&owner, 7).into_inner();
         let encrypted = blob(&valid.value).unwrap();
-        let pt = XChaCha20Poly1305::new((&encryption_key(&sid, "ssh", 0)).into())
+        let pt = XChaCha20Poly1305::new((&encryption_key(&z.sid, "ssh", 0)).into())
             .decrypt(
                 encrypted[..24].into(),
                 Payload {
@@ -475,28 +473,27 @@ mod tests {
                 },
             )
             .unwrap();
-        for change in ["falcon", "sequence", "set_length"] {
+        for change in ["signature", "sequence", "set_length"] {
             let mut tampered = pt.clone();
-            if change == "falcon" {
+            if change == "signature" {
                 let end = tampered.len() - 1;
                 tampered[end] ^= 1;
             } else if change == "sequence" {
                 tampered[4 + pk.len()..4 + pk.len() + 8].copy_from_slice(&u64::MAX.to_be_bytes());
             } else {
-                tampered[4 + pk.len() + 8..4 + pk.len() + 12]
-                    .copy_from_slice(&u32::MAX.to_be_bytes());
+                tampered[4 + pk.len() + 8..4 + pk.len() + 12].copy_from_slice(&u32::MAX.to_be_bytes());
             }
-            // Simulate possession of the blinded ECC signing scalar: the
+            // Simulate possession of the blinded signing scalar: the
             // envelope and work pass, but reader authentication must fail.
             let candidate = seal_candidate(&owner, "ssh", 0, &tampered).unwrap();
             assert!(verify_envelope(candidate.record()).is_ok());
-            assert!(open(&sid, &pk, "ssh", 0, candidate.record()).is_none());
+            assert!(open(&certs, &z, "ssh", 0, candidate.record()).is_none());
         }
     }
 
     #[test]
     fn candidate_history_deduplication_and_local_replacement_are_bounded() {
-        let owner = Keypair::generate_ed25519();
+        let owner = Keypair::generate_throwaway();
         let first = record(&owner, 1);
         let second = record(&owner, 2);
         let q = first.record().key;
@@ -527,7 +524,7 @@ mod tests {
 
     #[test]
     fn generic_signed_junk_cannot_crowd_out_opaque_candidates() {
-        let owner = Keypair::generate_ed25519();
+        let owner = Keypair::generate_throwaway();
         let genuine = record(&owner, 1);
         let q = genuine.record().key;
         let mut limits = StorageLimits::default();
@@ -535,7 +532,7 @@ mod tests {
         let mut store = DhtStore::with_limits(&owner.peer_id(), limits);
         assert!(store.put_from(genuine.clone(), RecordSource::Peer(PeerId([1; 32]))));
         for _ in 0..8 {
-            let attacker = Keypair::generate_ed25519();
+            let attacker = Keypair::generate_throwaway();
             let junk = VerifiedRecord::new_signed_at_key(
                 &attacker,
                 q,
@@ -555,7 +552,7 @@ mod tests {
     #[test]
     fn work_is_size_weighted_and_bound_to_location_and_blob() {
         assert!(work_bits(8192) > work_bits(4096));
-        let candidate = record(&Keypair::generate_ed25519(), 1).into_inner();
+        let candidate = record(&Keypair::generate_throwaway(), 1).into_inner();
         let id = candidate_id(&candidate.key, &candidate.value).unwrap();
         let mut value = candidate.value.clone();
         value[1] ^= 1; // Work changes cannot create another immutable candidate.

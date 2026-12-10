@@ -24,12 +24,23 @@ pub(crate) struct QueryToken {
     /// The neighbours we passed the walk to (once per visit): responses come
     /// back only from them. Empty if the walk ended here.
     pub(super) next: Vec<PeerId>,
+    /// The originator has its answer (`DhtGetCancel`): the walk is not
+    /// forwarded again and its responses are dropped. Kept rather than
+    /// removed so a revisit can't start the walk afresh.
+    pub(super) cancelled: bool,
 }
 
 /// Hard ceiling on reverse-path state, for GETs we relay and GETs we launch
 /// alike. Per-peer admission in the governor is the first control; this cap
 /// is the final global invariant, enforced by the table itself.
 pub(super) const MAX_QUERY_TOKENS: usize = 65_536;
+/// A message counts as a slow reply still arriving once it has been
+/// arriving this long, while a new fragment came within
+/// [`SLOW_REPLY_WINDOW`]. Searches wait for such replies past their
+/// deadline, up to [`QUERY_TOKEN_TTL`] after they began: by then the reverse
+/// path is gone anyway.
+pub(super) const SLOW_REPLY_MIN_AGE: Duration = Duration::from_secs(1);
+pub(super) const SLOW_REPLY_WINDOW: Duration = Duration::from_secs(2);
 /// How long a query token lives.
 pub(super) const QUERY_TOKEN_TTL: Duration = Duration::from_secs(30);
 /// Visits of one GET walk a node forwards. Walks revisit a node only in
@@ -69,6 +80,13 @@ impl DhtWalker {
         let count = crate::dht::walk_count(n, peers.len());
         peers.shuffle(&mut rand::thread_rng());
         (0..count).map(|i| peers[i % peers.len()]).collect()
+    }
+
+    /// Whether a large message is still arriving slowly from any of `hops`.
+    pub(super) async fn receiving_slowly<'a>(&self, hops: impl IntoIterator<Item = &'a PeerId>) -> bool {
+        let links = self.links.lock().await;
+        hops.into_iter()
+            .any(|hop| links.receiving_slowly(hop, SLOW_REPLY_MIN_AGE, SLOW_REPLY_WINDOW))
     }
 
     /// Send one round of PUT walks for `put`.
@@ -116,6 +134,7 @@ impl DhtWalker {
                             prev: self.local,
                             key: *key,
                             next: vec![*hop],
+                            cancelled: false,
                         },
                     )
                     .is_ok()
@@ -142,6 +161,11 @@ impl DhtWalker {
             query_tokens: self.query_tokens.clone(),
             tokens,
             task: None,
+            cancel: Some(RoundCancel {
+                sender: self.sender.clone(),
+                key: *key,
+                walks: walks.clone(),
+            }),
         };
         let msgs = walks
             .into_iter()
@@ -172,11 +196,27 @@ pub(super) struct SearchRound {
     query_tokens: Arc<std::sync::Mutex<QueryTokens>>,
     tokens: Vec<[u8; 32]>,
     task: Option<tokio::task::JoinHandle<()>>,
+    /// Where the round's walks went, to cancel them when it ends.
+    cancel: Option<RoundCancel>,
 }
+
+struct RoundCancel {
+    sender: super::sender::Sender,
+    key: [u8; 64],
+    walks: Vec<([u8; 32], PeerId)>,
+}
+
+/// How long a round's cancels may wait to go out.
+const CANCEL_SEND_WINDOW: Duration = Duration::from_secs(5);
 
 impl SearchRound {
     pub(super) fn is_empty(&self) -> bool {
         self.tokens.is_empty()
+    }
+
+    /// The neighbours this round's walks left through.
+    fn hops(&self) -> impl Iterator<Item = &PeerId> {
+        self.cancel.iter().flat_map(|c| c.walks.iter().map(|(_, hop)| hop))
     }
 }
 
@@ -184,6 +224,24 @@ impl Drop for SearchRound {
     fn drop(&mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
+        }
+        // Ended, answered or not: whatever is still travelling back would
+        // be dropped here, so ask the relays to drop it before it crosses
+        // links. Best effort; a lost cancel costs only the late replies.
+        if let (Some(c), Ok(rt)) = (self.cancel.take(), tokio::runtime::Handle::try_current()) {
+            if !c.walks.is_empty() {
+                let msgs = c
+                    .walks
+                    .into_iter()
+                    .map(|(query_token, hop)| {
+                        (hop, DhtGetCancelMsg { key: c.key, query_token }.to_wire().encode())
+                    })
+                    .collect();
+                let sender = c.sender;
+                rt.spawn(async move {
+                    sender.batch_until(msgs, Instant::now() + CANCEL_SEND_WINDOW).await;
+                });
+            }
         }
         let mut registry = self.registry.lock().unwrap();
         let mut queries = self.query_tokens.lock().unwrap();
@@ -306,6 +364,22 @@ impl Node {
         )
     }
 
+    /// Verify a PUT's record off the async workers (see [`crate::cpu`]).
+    async fn verify_put(&self, put: &DhtPutMsg) -> std::result::Result<VerifiedRecord, crate::dht::Rejected> {
+        let (put, certs) = (put.clone(), self.certs.clone());
+        crate::cpu::offload(move || VerifiedRecord::from_put_msg(&put, &certs)).await
+    }
+
+    /// Verify a GET response record off the async workers.
+    async fn verify_response(
+        &self,
+        key: DhtId,
+        rec: &DhtResponseRecord,
+    ) -> std::result::Result<VerifiedRecord, crate::dht::Rejected> {
+        let (rec, certs) = (rec.clone(), self.certs.clone());
+        crate::cpu::offload(move || VerifiedRecord::from_response_record(key, &rec, &certs)).await
+    }
+
     // ── Walk handlers ──
 
     pub(super) async fn handle_dht_put(&self, from: PeerId, payload: &[u8]) -> Result<()> {
@@ -326,8 +400,25 @@ impl Node {
                 self.dht_put_seen(&put, None, Some(&from)).await;
             }
             WalkStep::End => {
-                let record = match VerifiedRecord::from_put_msg(&put) {
+                let record = match self.verify_put(&put).await {
                     Ok(verified) => verified,
+                    Err(crate::dht::Rejected::NeedCert(r)) => {
+                        // Fetch the certificate from the sender, off this
+                        // handler, then store the record if it now verifies.
+                        if let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) {
+                            tokio::spawn(async move {
+                                if !node.fetch_cert(r, Some(from)).await {
+                                    log::debug!("DHT PUT from {:?}: signer's certificate not found, dropping", from);
+                                    return;
+                                }
+                                if let Ok(record) = node.verify_put(&put).await {
+                                    node.dht_store.lock().await.put_record(record.clone(), RecordSource::Peer(from));
+                                    node.dht_put_seen(&put, Some(record), Some(&from)).await;
+                                }
+                            });
+                        }
+                        return Ok(());
+                    }
                     Err(reason) => {
                         log::warn!("DHT PUT from {:?}: {}, dropping", from, reason);
                         return Ok(());
@@ -363,13 +454,14 @@ impl Node {
                 prev: from,
                 key: get.key,
                 next: Vec::new(),
+                cancelled: false,
             };
             match qt.try_insert(get.query_token, fresh) {
                 Ok(()) => true,
                 // The same walk again, unless someone reuses its token for
                 // another key.
                 Err(crate::bounded::Refused::Duplicate) => {
-                    if qt.get(&get.query_token).map_or(true, |t| t.key != get.key) {
+                    if qt.get(&get.query_token).map_or(true, |t| t.key != get.key || t.cancelled) {
                         return Ok(());
                     }
                     false
@@ -392,7 +484,7 @@ impl Node {
                 let Some(t) = qt.get_mut(&get.query_token) else {
                     return Ok(());
                 };
-                if t.next.len() >= MAX_GET_VISITS {
+                if t.cancelled || t.next.len() >= MAX_GET_VISITS {
                     return Ok(());
                 }
                 t.next.push(next);
@@ -470,7 +562,7 @@ impl Node {
             .query_tokens
             .lock().unwrap()
             .get(&resp.query_token)
-            .filter(|t| t.key == resp.key && t.next.contains(&from))
+            .filter(|t| !t.cancelled && t.key == resp.key && t.next.contains(&from))
             .map(|t| t.prev);
         let Some(prev) = prev_hop else {
             log::debug!("DhtGetResponse with unknown query_token, another key, or not from where the walk went, from {:?}, dropping", from);
@@ -492,14 +584,48 @@ impl Node {
         };
         let resp_key = DhtId(resp.key);
         for rec in &resp.records {
-            match VerifiedRecord::from_response_record(resp_key, rec) {
+            match self.verify_response(resp_key, rec).await {
                 Ok(verified) => {
                     let _ = tx.try_send(verified);
+                }
+                Err(crate::dht::Rejected::NeedCert(r)) => {
+                    let (rec, tx) = (rec.clone(), tx.clone());
+                    if let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) {
+                        tokio::spawn(async move {
+                            if node.fetch_cert(r, Some(from)).await {
+                                if let Ok(verified) = node.verify_response(resp_key, &rec).await {
+                                    let _ = tx.try_send(verified);
+                                }
+                            }
+                        });
+                    }
                 }
                 Err(reason) => {
                     log::warn!("DhtGetResponse from {:?}: {}, dropping record", from, reason);
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The hop that issued a GET through us has its answer: stop relaying
+    /// the walk and its responses, and tell the hops we passed it to.
+    pub(super) async fn handle_dht_get_cancel(&self, from: PeerId, payload: &[u8]) -> Result<()> {
+        let cancel = DhtGetCancelMsg::from_bytes(payload)?;
+        let next = {
+            let mut qt = self.query_tokens.lock().unwrap();
+            match qt.get_mut(&cancel.query_token) {
+                // Only where the walk came from may cancel it.
+                Some(t) if t.prev == from && t.key == cancel.key && !t.cancelled => {
+                    t.cancelled = true;
+                    std::mem::take(&mut t.next)
+                }
+                _ => return Ok(()),
+            }
+        };
+        let encoded = cancel.to_wire().encode();
+        for hop in next {
+            let _ = self.send_to_peer_deferred(&hop, &encoded).await;
         }
         Ok(())
     }
@@ -546,8 +672,20 @@ impl Node {
             .get(&notify.put.key)
             .is_some_and(|w| w.live() && w.owns(&notify.query_token, &from));
         if ours {
-            match VerifiedRecord::from_put_msg(&notify.put) {
+            match self.verify_put(&notify.put).await {
                 Ok(record) => self.tell_app(record).await,
+                Err(crate::dht::Rejected::NeedCert(r)) => {
+                    if let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) {
+                        let put = notify.put.clone();
+                        tokio::spawn(async move {
+                            if node.fetch_cert(r, Some(from)).await {
+                                if let Ok(record) = node.verify_put(&put).await {
+                                    node.tell_app(record).await;
+                                }
+                            }
+                        });
+                    }
+                }
                 Err(reason) => log::warn!("DhtWatchNotify from {:?}: {}, dropping", from, reason),
             }
             return Ok(());
@@ -589,7 +727,7 @@ impl Node {
         // sequence would otherwise suppress the victim's real news.
         let record = match verified {
             Some(r) => r,
-            None => match VerifiedRecord::from_put_msg(put) {
+            None => match self.verify_put(put).await {
                 Ok(r) => r,
                 Err(_) => return,
             },
@@ -788,6 +926,9 @@ impl Node {
         value: &[u8],
         ttl_secs: u32,
     ) -> Result<ContentHandle> {
+        // Whoever stores or fetches the record needs the signer's
+        // certificate: put it in the DHT first.
+        self.ensure_cert_published(signer).await;
         let sequence = self.sequence_for(&signer.identity.service_id(), 0).await;
         let (record, inner_hash) = VerifiedRecord::new_signed_content(
             signer,
@@ -1020,6 +1161,20 @@ impl Node {
         (snapshot, sequence)
     }
 
+    /// What a zone of ours currently publishes under `label`, if anything.
+    pub(crate) async fn zone_label_current(
+        &self,
+        zone_sid: &tarnet_api::types::ServiceId,
+        label: &str,
+    ) -> Option<Vec<u8>> {
+        let mut map = self.zone_published.lock().await;
+        if !map.contains_key(zone_sid) {
+            let loaded = self.published_labels(zone_sid).await;
+            map.insert(*zone_sid, loaded);
+        }
+        map[zone_sid].get(label).cloned()
+    }
+
     /// Snapshot one label and allocate its publication sequence under the same lock.
     pub(crate) async fn zone_label_signing_snapshot(
         &self,
@@ -1096,7 +1251,7 @@ impl Node {
         self.dht_store
             .lock()
             .await
-            .put(VerifiedRecord::verify_incoming(record).expect("test record must verify"));
+            .put(VerifiedRecord::verify_incoming(record, &self.certs).expect("test record must verify"));
     }
 
     // ── Watching ──
@@ -1260,6 +1415,11 @@ impl Node {
                 .filter(|round| !round.is_empty())
                 .collect(),
             deadline,
+            latest: if deadline > Instant::now() {
+                deadline.max(Instant::now() + QUERY_TOKEN_TTL)
+            } else {
+                deadline
+            },
             rounds_left,
             next_round: Instant::now() + SEARCH_RELAUNCH_INTERVAL,
             walk_divisor,
@@ -1267,6 +1427,16 @@ impl Node {
             walker: self.dht_walker.clone(),
             registry: self.dht_searches.clone(),
         }
+    }
+
+    /// Whether any link is slowly receiving a large message.
+    pub(crate) async fn dht_receiving_slowly(&self) -> bool {
+        self.links
+            .lock()
+            .await
+            .all_links()
+            .iter()
+            .any(|l| l.receiving_slowly(SLOW_REPLY_MIN_AGE, SLOW_REPLY_WINDOW))
     }
 
     /// The records held here at `key` (placed here by walks, or our own),
@@ -1336,6 +1506,8 @@ pub struct DhtSearch {
     deadline: Instant,
     rounds_left: u32,
     next_round: Instant,
+    /// How far the deadline may move while replies are still arriving.
+    latest: Instant,
     walk_divisor: usize,
     /// Records already yielded, so one delivered over several walks is
     /// surfaced once.
@@ -1350,8 +1522,25 @@ impl DhtSearch {
         self.held.is_empty() && self.rx.is_empty()
     }
 
+    /// Past the deadline: move it on if a reply is still arriving slowly
+    /// from where our walks went.
+    async fn extend(&mut self) -> bool {
+        let now = Instant::now();
+        if now >= self.latest
+            || self.rounds.is_empty()
+            || !self.walker.receiving_slowly(self.rounds.iter().flat_map(|r| r.hops())).await
+        {
+            return false;
+        }
+        self.deadline = (now + SLOW_REPLY_WINDOW).min(self.latest);
+        // Waiting for what is on its way, not asking again.
+        self.rounds_left = 0;
+        true
+    }
+
     /// Await the next distinct verified record, or `None` once the deadline
-    /// passes.
+    /// passes. A reply still arriving slowly moves the deadline on, up to
+    /// [`QUERY_TOKEN_TTL`] after the search began.
     pub async fn next(&mut self) -> Option<VerifiedRecord> {
         loop {
             let rec = match self.held.pop_front() {
@@ -1359,6 +1548,9 @@ impl DhtSearch {
                 None => {
                     let now = Instant::now();
                     if now >= self.deadline {
+                        if self.extend().await {
+                            continue;
+                        }
                         self.rounds.clear();
                         return None;
                     }
@@ -1372,8 +1564,8 @@ impl DhtSearch {
                         r = self.rx.recv() => r?,
                         _ = tokio::time::sleep(wake.saturating_duration_since(now)) => {
                             if Instant::now() >= self.deadline {
-                                self.rounds.clear();
-                                return None;
+                                // Extended or ended at the top of the loop.
+                                continue;
                             }
                             if relaunch && Instant::now() >= self.next_round {
                                 self.next_round = Instant::now() + SEARCH_RELAUNCH_INTERVAL;
@@ -1446,9 +1638,9 @@ mod lifetime_regressions {
         let (tx, _rx) = mpsc::channel(1);
         registry.lock().unwrap().insert([1; 32], tx);
         queries.lock().unwrap().try_insert([1; 32], QueryToken {
-            prev: PeerId([0; 32]), key: [0; 64], next: vec![],
+            prev: PeerId([0; 32]), key: [0; 64], next: vec![], cancelled: false,
         }).unwrap();
-        let round = SearchRound { registry: registry.clone(), query_tokens: queries.clone(), tokens: vec![[1; 32]], task: None };
+        let round = SearchRound { registry: registry.clone(), query_tokens: queries.clone(), tokens: vec![[1; 32]], task: None, cancel: None };
         drop(round);
         assert!(registry.lock().unwrap().is_empty());
         assert!(queries.lock().unwrap().is_empty());
@@ -1499,7 +1691,7 @@ mod lifetime_regressions {
     #[tokio::test]
     async fn full_application_queue_does_not_block_watch_protocols() {
         let node = Node::new(Keypair::generate());
-        let kp = Keypair::generate_ed25519();
+        let kp = Keypair::generate_throwaway();
         let key = DhtId([42; 64]);
         node.local_watches.lock().await.insert(
             *key.as_bytes(),

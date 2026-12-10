@@ -126,6 +126,10 @@ impl Transport for MeteredTransport {
     fn name(&self) -> &'static str {
         self.inner.name()
     }
+    fn remote_ip(&self) -> Option<std::net::IpAddr> {
+        self.inner.remote_ip()
+    }
+
     fn bandwidth_hint(&self) -> Option<u64> {
         match (self.inner.bandwidth_hint(), self.budget.rate_hint()) {
             (Some(a), Some(b)) => Some(a.min(b)),

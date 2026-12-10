@@ -41,6 +41,7 @@ use crate::types::{
 use crate::wire::*;
 use tarnet_api::service::{Connection, Listener, ListenerOptions};
 
+mod certs;
 mod circuit;
 mod circuit_rekey;
 mod dht;
@@ -468,6 +469,68 @@ enum ListenerDispatch {
 }
 
 /// A tarnet node: manages transports, links, routing, tunnels, and channels.
+/// Unauthenticated inbound handshakes allowed at once from one source: an
+/// IPv4 address or an IPv6 /64. Loopback is exempt (local tools and tests).
+const MAX_HANDSHAKES_PER_SOURCE: usize = 8;
+
+/// The address a handshake limit is counted against.
+fn handshake_source(ip: std::net::IpAddr) -> Option<std::net::IpAddr> {
+    use std::net::IpAddr;
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    };
+    if ip.is_loopback() {
+        return None;
+    }
+    Some(match ip {
+        IpAddr::V6(v6) => {
+            let bits = u128::from(v6) & !((1u128 << 64) - 1);
+            IpAddr::V6(bits.into())
+        }
+        v4 => v4,
+    })
+}
+
+/// Handshakes in progress per source (see [`MAX_HANDSHAKES_PER_SOURCE`]).
+#[derive(Clone, Default)]
+struct SourceSlots(Arc<std::sync::Mutex<HashMap<std::net::IpAddr, usize>>>);
+
+/// One handshake's place in [`SourceSlots`], released on drop.
+struct SourceSlot {
+    slots: SourceSlots,
+    source: std::net::IpAddr,
+}
+
+impl SourceSlots {
+    /// A slot for a handshake from `ip`; `None` if its source is full.
+    /// Exempt sources always get one.
+    fn try_acquire(&self, ip: std::net::IpAddr) -> Option<Option<SourceSlot>> {
+        let Some(source) = handshake_source(ip) else {
+            return Some(None);
+        };
+        let mut map = self.0.lock().unwrap();
+        let n = map.entry(source).or_insert(0);
+        if *n >= MAX_HANDSHAKES_PER_SOURCE {
+            return None;
+        }
+        *n += 1;
+        Some(Some(SourceSlot { slots: self.clone(), source }))
+    }
+}
+
+impl Drop for SourceSlot {
+    fn drop(&mut self) {
+        let mut map = self.slots.0.lock().unwrap();
+        if let Some(n) = map.get_mut(&self.source) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.source);
+            }
+        }
+    }
+}
+
 pub struct Node {
     #[cfg(test)]
     scheduler_passes: Arc<SchedulerPasses>,
@@ -608,8 +671,13 @@ pub struct Node {
     /// node-wide counter is persisted, and a throwaway leaves no trace on
     /// disk. Its keys are fresh, so its sequences may start over.
     ephemeral_sequences: Arc<std::sync::Mutex<HashMap<tarnet_api::types::ServiceId, u64>>>,
-    /// Hybrid key pairs generated ahead for throwaway identities.
+    /// Rooted key pairs generated ahead for throwaway identities.
     ephemeral_key_pool: Arc<std::sync::Mutex<Vec<Keypair>>>,
+    /// Verified certificates of rooted identities, and their sequence
+    /// floors. Our own identities' certificates are pinned in it.
+    certs: crate::identity::CertStore,
+    /// Certificate fetches in progress and recently failed.
+    cert_fetch: certs::CertFetchState,
     /// When we last sent each neighbour a full route dump on request.
     route_dumps_sent: Arc<Mutex<HashMap<PeerId, Instant>>>,
     /// Discovery handle for reconnection. Set by `run()`.
@@ -754,7 +822,14 @@ impl Node {
     ) -> Self {
         let peer_id = identity.peer_id();
         let identity_store = if identities.is_empty() {
-            let default_kp = Keypair::generate_with_scheme(identity.scheme());
+            // A persistent node gets a full identity (about a second); an
+            // in-memory one's default identity dies with it, so a single
+            // ML-DSA-87 root is enough.
+            let default_kp = if db.is_some() {
+                Keypair::generate_identity()
+            } else {
+                Keypair::generate_light_identity()
+            };
             // Persist default identity on first run
             if let Some(ref db) = db {
                 let pi = PersistedIdentity::from_keypair(
@@ -788,7 +863,7 @@ impl Node {
                     store
                 }
                 None => {
-                    let default_kp = Keypair::generate_with_scheme(identity.scheme());
+                    let default_kp = Keypair::generate_identity();
                     IdentityStore::with_default(
                         default_kp,
                         tarnet_api::types::PrivacyLevel::Public,
@@ -797,6 +872,9 @@ impl Node {
                 }
             }
         };
+        let certs = crate::identity::CertStore::new();
+        let mut identity_store = identity_store;
+        identity_store.attach_certs(certs.clone());
         // Restore joined pools (virtual-cluster memberships) from the DB.
         let mut pool_store = PoolStore::new();
         if let Some(ref db) = db {
@@ -833,7 +911,7 @@ impl Node {
             }
         }
         let dht_store = match &db {
-            Some(db) => DhtStore::open(&peer_id, storage_limits, db.clone()),
+            Some(db) => DhtStore::open(&peer_id, storage_limits, db.clone(), &certs),
             None => DhtStore::with_limits(&peer_id, storage_limits),
         };
         let links = Arc::new(Mutex::new(LinkTable::new()));
@@ -927,6 +1005,8 @@ impl Node {
             zone_publication: Arc::new(Mutex::new(())),
             ephemeral_records: Arc::new(Mutex::new(HashMap::new())),
             ephemeral_key_pool: Arc::new(std::sync::Mutex::new(Vec::new())),
+            certs,
+            cert_fetch: certs::CertFetchState::default(),
             ephemeral_sequences: Arc::new(std::sync::Mutex::new(HashMap::new())),
             route_dumps_sent: Arc::new(Mutex::new(HashMap::new())),
             discovery: Arc::new(Mutex::new(None)),
@@ -1062,6 +1142,8 @@ impl Node {
         // bursts where many peers connect at once.
         let max_inflight = self.max_inbound.max(64).saturating_add(64);
         let handshake_limit = Arc::new(tokio::sync::Semaphore::new(max_inflight));
+        // And per source address, so one host can't take every slot.
+        let source_slots = SourceSlots::default();
         let disc_accept = discovery.clone();
         let event_tx = self.lifecycle_tx.clone();
         let identity = self.identity.clone();
@@ -1069,6 +1151,16 @@ impl Node {
             loop {
                 match disc_accept.accept().await {
                     Ok(transport) => {
+                        let source_slot = match transport.remote_ip() {
+                            Some(ip) => match source_slots.try_acquire(ip) {
+                                Some(slot) => Some(slot),
+                                None => {
+                                    log::debug!("Too many handshakes in progress from {}, dropping connection", ip);
+                                    continue;
+                                }
+                            },
+                            None => None,
+                        };
                         let permit = match handshake_limit.clone().try_acquire_owned() {
                             Ok(p) => p,
                             Err(_) => {
@@ -1086,6 +1178,7 @@ impl Node {
                             // Hold the permit for the lifetime of the handshake;
                             // it is released when this task ends (success or fail).
                             let _permit = permit;
+                            let _source_slot = source_slot;
                             match PeerLink::responder(transport, &id).await {
                                 Ok(link) => {
                                     let link = Arc::new(link);
@@ -1224,6 +1317,9 @@ impl Node {
                 // Wait for bootstrap to settle before first publish
                 tokio::time::sleep(Duration::from_secs(15)).await;
                 node.maintain_peer_records().await;
+                // The interval's first tick lands within half a period; not
+                // right after the publication above (a zone is tens of KB).
+                tokio::time::sleep(HIDDEN_SERVICE_MAINTAIN_INTERVAL / 2).await;
                 let mut interval = jittered_interval(HIDDEN_SERVICE_MAINTAIN_INTERVAL);
                 loop {
                     interval.tick().await;
@@ -2508,6 +2604,9 @@ impl Node {
             MessageType::DhtPut => self.handle_dht_put(from, &msg.payload).await?,
             MessageType::DhtGet => self.handle_dht_get(from, &msg.payload).await?,
             MessageType::DhtGetResponse => self.handle_dht_get_response(from, &msg.payload).await?,
+            MessageType::DhtGetCancel => self.handle_dht_get_cancel(from, &msg.payload).await?,
+            MessageType::CertRequest => self.handle_cert_request(from, &msg.payload).await?,
+            MessageType::CertChunk => self.handle_cert_chunk(from, &msg.payload)?,
             MessageType::TunnelKeyExchange => {
                 self.handle_tunnel_key_exchange(from, &msg.payload).await?;
             }
@@ -3138,7 +3237,7 @@ mod tests {
             expires,
             stored_at: Instant::now(),
             signature,
-        })
+        }, &crate::identity::CertStore::new())
         .unwrap()
     }
 
@@ -3267,7 +3366,8 @@ mod tests {
         assert_eq!(node.own_records_to_republish().await.len(), 1);
 
         let restarted = Node::with_db(identity, db.clone(), StorageLimits::default());
-        assert_eq!(restarted.dht_store.lock().await.record_count(), 2);
+        // Ours, the default identity's certificate (ZoneKey) and the replica.
+        assert_eq!(restarted.dht_store.lock().await.record_count(), 3);
         let own = restarted.own_records_to_republish().await;
         assert_eq!(own.len(), 1, "a peer's replica became ours on restart");
         assert_ne!(own[0].key, DhtId([0x41; 64]));
@@ -3321,6 +3421,7 @@ mod tests {
                 prev: PeerId([1; 32]),
                 key: [0; 64],
                 next: Vec::new(),
+                cancelled: false,
             };
             while qt.try_insert(blake3::hash(&i.to_be_bytes()).into(), entry()).is_ok() {
                 i += 1;
@@ -3346,6 +3447,31 @@ mod tests {
         assert!(node.query_tokens.lock().unwrap().get(&[0x73; 32]).is_none());
     }
 
+    #[test]
+    fn handshake_slots_are_counted_per_source() {
+        use std::net::IpAddr;
+        let slots = SourceSlots::default();
+        let a: IpAddr = "203.0.113.7".parse().unwrap();
+        let held: Vec<_> = (0..MAX_HANDSHAKES_PER_SOURCE)
+            .map(|_| slots.try_acquire(a).unwrap().unwrap())
+            .collect();
+        assert!(slots.try_acquire(a).is_none());
+        // The same host over IPv4-mapped IPv6 is the same source.
+        assert!(slots.try_acquire("::ffff:203.0.113.7".parse().unwrap()).is_none());
+        // Another host is not affected; loopback is exempt.
+        assert!(slots.try_acquire("203.0.113.8".parse().unwrap()).is_some());
+        assert!(matches!(slots.try_acquire("127.0.0.1".parse().unwrap()), Some(None)));
+        drop(held);
+        assert!(slots.try_acquire(a).is_some());
+        // An IPv6 /64 counts as one source.
+        let v6: Vec<_> = (0..MAX_HANDSHAKES_PER_SOURCE)
+            .map(|i| slots.try_acquire(format!("2001:db8::{:x}", i + 1).parse().unwrap()).unwrap())
+            .collect();
+        assert!(slots.try_acquire("2001:db8::ffff:1".parse().unwrap()).is_none());
+        assert!(slots.try_acquire("2001:db8:0:1::1".parse().unwrap()).is_some());
+        drop(v6);
+    }
+
     /// A GET response is accepted only for the key its token asked for.
     #[tokio::test]
     async fn get_response_for_another_key_is_dropped() {
@@ -3363,6 +3489,7 @@ mod tests {
                     prev: node.peer_id(),
                     key: *asked.as_bytes(),
                     next: vec![from],
+                    cancelled: false,
                 },
             )
             .unwrap();
@@ -3393,6 +3520,41 @@ mod tests {
         assert!(node.dht_store.lock().await.get(&asked).is_empty());
     }
 
+    /// Only the hop a GET came from can cancel it; once cancelled, the
+    /// relay drops its responses and doesn't forward the walk again.
+    #[tokio::test]
+    async fn cancelled_get_drops_relayed_responses() {
+        let node = Node::new(Keypair::generate());
+        let (prev, next, stranger) = (PeerId([7; 32]), PeerId([8; 32]), PeerId([9; 32]));
+        for p in [prev, next, stranger] {
+            node.governor.lock().await.peer_connected(p);
+        }
+        let key = [0x31; 64];
+        let token = [0x32; 32];
+        node.query_tokens
+            .lock().unwrap()
+            .try_insert(token, dht::QueryToken { prev, key, next: vec![next], cancelled: false })
+            .unwrap();
+        let cancel = DhtGetCancelMsg { key, query_token: token }.to_wire();
+        node.handle_message(stranger, 0, cancel.clone()).await.unwrap();
+        assert!(!node.query_tokens.lock().unwrap().get(&token).unwrap().cancelled);
+        // Another key under the token is not this walk.
+        let wrong = DhtGetCancelMsg { key: [0x33; 64], query_token: token }.to_wire();
+        node.handle_message(prev, 0, wrong).await.unwrap();
+        assert!(!node.query_tokens.lock().unwrap().get(&token).unwrap().cancelled);
+
+        node.handle_message(prev, 0, cancel).await.unwrap();
+        {
+            let qt = node.query_tokens.lock().unwrap();
+            let t = qt.get(&token).unwrap();
+            assert!(t.cancelled && t.next.is_empty());
+        }
+        // A revisit doesn't restart the walk.
+        let get = DhtGetMsg { walk: crate::wire::WalkHeader::origin(), key, query_token: token };
+        node.handle_message(prev, 0, get.to_wire()).await.unwrap();
+        assert!(node.query_tokens.lock().unwrap().get(&token).unwrap().next.is_empty());
+    }
+
     #[tokio::test]
     async fn db_restores_pq_default_identity() {
         use crate::state::StateDb;
@@ -3404,11 +3566,8 @@ mod tests {
         let path = std::env::temp_dir().join(format!("tarnet-node-pq-{}.sqlite3", nanos));
 
         let original_identity = Keypair::generate();
-        assert_eq!(
-            original_identity.identity.signing_algo(),
-            SigningAlgo::FalconEd25519
-        );
-        assert_eq!(original_identity.identity.kem_algo(), KemAlgo::MlkemX25519);
+        assert_eq!(original_identity.identity.signing_algo(), SigningAlgo::Machine);
+        assert_eq!(original_identity.identity.kem_algo(), KemAlgo::MlKem1024P521);
 
         let db = Arc::new(StateDb::open(&path).unwrap());
         let _original = Node::with_db(
@@ -3425,9 +3584,9 @@ mod tests {
             .into_iter()
             .find(|(label, _, _, _, _, _, _)| label == "default")
             .expect("default identity should exist");
-        assert_eq!(default.4, IdentityScheme::FalconEd25519);
-        assert_eq!(default.5, SigningAlgo::FalconEd25519);
-        assert_eq!(default.6, KemAlgo::MlkemX25519);
+        assert_eq!(default.4, IdentityScheme::Rooted);
+        assert_eq!(default.5, SigningAlgo::Rooted);
+        assert_eq!(default.6, KemAlgo::MlKem1024P521);
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));

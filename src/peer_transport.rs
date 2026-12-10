@@ -432,6 +432,13 @@ impl LinkTable {
             .map(|sl| sl.link.clone())
     }
 
+    /// Whether any link to `peer` is slowly receiving a large message.
+    pub fn receiving_slowly(&self, peer: &PeerId, min_age: std::time::Duration, window: std::time::Duration) -> bool {
+        self.peers
+            .get(peer)
+            .is_some_and(|pt| pt.links.values().any(|sl| sl.link.receiving_slowly(min_age, window)))
+    }
+
     /// Every link across all peers (not just the active one per peer).
     pub fn all_links(&self) -> Vec<Arc<PeerLink>> {
         self.peers

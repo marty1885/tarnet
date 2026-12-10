@@ -17,8 +17,8 @@ fn main() {
 }
 
 async fn benchmark() {
-    let node = Node::new(Keypair::generate_ed25519());
-    let owner = Keypair::generate();
+    let node = Node::new(Keypair::generate());
+    let owner = Keypair::generate_identity();
     let sid = owner.identity.service_id();
     let values = vec![TnsRecord::Text("benchmark endpoint".into())];
     let mut publishing = Vec::new();
@@ -39,7 +39,7 @@ async fn benchmark() {
 
         if i == 0 {
             let mut keys =
-                tns::label_lookup_keys(&owner.identity.signing.signing_pubkey_bytes(), &label)
+                tns::label_lookup_keys(&tns::ZoneKeys::of(&owner).unwrap(), &label)
                     .unwrap();
             keys.push(tarnet::dht::zone_key(&sid));
             for key in keys {

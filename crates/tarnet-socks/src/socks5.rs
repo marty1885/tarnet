@@ -38,7 +38,7 @@ pub struct ConnectRequest {
 /// CONNECT command, domain name and IPv4 addresses.
 ///
 /// When the client authenticates with username/password, the username
-/// is interpreted as an identity label for TNS resolution context.
+/// selects the source identity and its TNS zone.
 pub async fn server_handshake(stream: &mut TcpStream) -> io::Result<ConnectRequest> {
     // --- Auth negotiation ---
     let ver = stream.read_u8().await?;

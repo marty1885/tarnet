@@ -70,8 +70,8 @@ pub(crate) fn classify(msg: &[u8]) -> (Class, Option<u64>) {
         ChannelData | ChannelAck => (Class::Data, flow_of(4)),
         // Keyed by the origin's first bytes.
         Data | EncryptedData => (Class::Data, flow_of(6)),
-        DhtPut | DhtGet | DhtGetResponse | DhtWatch | DhtWatchNotify | DhtNeighbor
-        | SampleWalk | SampleResult | DirPublish | PathTrace | PathTraceResult => {
+        DhtPut | DhtGet | DhtGetResponse | DhtWatch | DhtWatchNotify | DhtNeighbor | DhtGetCancel
+        | CertRequest | CertChunk | SampleWalk | SampleResult | DirPublish | PathTrace | PathTraceResult => {
             (Class::Background, None)
         }
     }

@@ -1236,7 +1236,7 @@ mod cache_regressions {
     #[tokio::test]
     async fn an_expired_cache_version_cannot_be_replayed() {
         let node = Node::new(Keypair::generate());
-        let kp = Keypair::generate_ed25519();
+        let kp = Keypair::generate();
         let entries = vec![AddressEntry {
             landmark: PeerId([7; 32]),
             path: Vec::new(),

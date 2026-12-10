@@ -468,6 +468,8 @@ impl Node {
         // fail, and re-sign at once, so a root naming this host is never
         // signed again (copies already out there expire).
         self.drop_zone_label(&service_id, "peer").await;
+        // Intro points check our registration: they must find our certificate.
+        self.ensure_cert_published(&zone_keypair).await;
         let hops = self.identity_hops(&service_id).await;
         let mut intro_records = Vec::new();
         let mut intro_circuits: Vec<(PeerId, u32)> = Vec::new();
@@ -651,12 +653,25 @@ impl Node {
         };
 
         let peer_id = self.peer_id();
-        let record = crate::tns::build_peer_record(&zone_keypair, &peer_id);
-        // Re-signs the zone publication, with every label the zone publishes: this
-        // is the zone's refresh timer.
-        let peer = crate::tns::serialize_record_set(&[record]);
-        crate::tns::set_zone_label(self, &zone_keypair, "peer", Some(peer)).await?;
-        crate::tns::refresh_zone(self, &zone_keypair).await?;
+        // Keep the peer record we have while it still says the same thing:
+        // signatures are randomized, so a fresh one would look like a change
+        // and publish the label once more before the refresh below does.
+        let current = self.zone_label_current(&service_id, "peer").await;
+        let same = current.as_deref().and_then(|set| crate::tns::deserialize_record_set(set).ok()).is_some_and(|records| {
+            matches!(records.as_slice(), [r @ crate::tns::TnsRecord::Peer { peer_id: p, .. }]
+                if *p == peer_id && crate::tns::verify_peer_record(&self.certs, r, &service_id).is_ok())
+        });
+        let mut fresh = None;
+        if !same {
+            let record = crate::tns::build_peer_record(&zone_keypair, &peer_id);
+            let peer = crate::tns::serialize_record_set(&[record]);
+            if crate::tns::set_zone_label(self, &zone_keypair, "peer", Some(peer)).await? {
+                fresh = Some("peer");
+            }
+        }
+        // Re-signs the zone publication, with every label the zone publishes
+        // (but one just published): this is the zone's refresh timer.
+        crate::tns::refresh_zone_except(self, &zone_keypair, fresh).await?;
 
         log::info!("Published peer record for {:?} → {:?}", service_id, peer_id);
         Ok(())
@@ -1008,7 +1023,18 @@ impl Node {
             log::debug!("Hidden-service client did not become ready");
             return;
         };
-        match crate::circuit::verify_client_auth(&client_auth, &rendezvous_transcript, &service_sid, mode, &port) {
+        let check = |certs: &crate::identity::CertStore| {
+            crate::circuit::verify_client_auth(certs, &client_auth, &rendezvous_transcript, &service_sid, mode, &port)
+        };
+        let mut verdict = check(&self.certs);
+        if let Err(Error::NeedCert(r)) = verdict {
+            // Ask the client for its certificate over the joined circuit.
+            let end = super::certs::CircuitEnd::Initiator { circuit_id };
+            if self.fetch_cert_over_circuit(end, r).await {
+                verdict = check(&self.certs);
+            }
+        }
+        match verdict {
             Ok(client) => conn.remote_service_id = client,
             Err(e) => {
                 log::debug!("Hidden-service client refused: {}", e);

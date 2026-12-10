@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 async-trait = "0.1"
 blake3 = "1"
+sha3 = "0.10"
 tokio = { version = "1", features = ["sync", "io-util", "net"] }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }

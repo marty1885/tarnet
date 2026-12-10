@@ -556,6 +556,10 @@ pub enum Error {
     NotFound,
     #[error("replay detected: {0}")]
     Replay(String),
+    /// Signed by a rooted identity whose certificate this node doesn't have
+    /// yet: fetch it (see `Node::fetch_cert`) and check again.
+    #[error("signer's certificate unknown")]
+    NeedCert(tarnet_api::bundle::RootedRef),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

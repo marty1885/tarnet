@@ -672,8 +672,8 @@ fn signature_validation_on_get_response() {
     };
 
     // Verify that signature check fails
-    let valid = identity::verify_signed(
-        identity::SignedBy::AnyPeer,
+    let valid = identity::verify_peer(
+            identity::SignedBy::AnyPeer,
         Some(kp.identity.signing_algo() as u8),
         &pubkey,
         &put.signable_bytes(),
@@ -695,8 +695,8 @@ fn signature_validation_on_get_response() {
         walk: Default::default(),
     };
     put_valid.signature = kp.sign(&put_valid.signable_bytes());
-    let valid = identity::verify_signed(
-        identity::SignedBy::AnyPeer,
+    let valid = identity::verify_peer(
+            identity::SignedBy::AnyPeer,
         Some(kp.identity.signing_algo() as u8),
         &pubkey,
         &put_valid.signable_bytes(),
@@ -779,7 +779,7 @@ fn rekey_msg_roundtrip() {
     assert_eq!(decoded.epoch, 3);
 
     let check = |t: &[u8; 32], m: &RekeyMsg| {
-        identity::verify_signed(
+        identity::verify_peer(
             identity::SignedBy::AnyPeer,
             Some(kp.identity.signing_algo() as u8),
             &pubkey,
@@ -1329,8 +1329,7 @@ async fn hidden_service_rendezvous() {
     // Copy the actual descriptor and independently encrypted intro lanes.
     // Re-signing C's records on A would fork C's publication sequence.
     let mut keys = vec![tarnet::dht::zone_key(&service_id_c)];
-    keys.extend(tarnet::tns::label_lookup_keys(
-        &default_kp_c.identity.signing.signing_pubkey_bytes(), "intro",
+    keys.extend(tarnet::tns::label_lookup_keys(&tarnet::tns::ZoneKeys::of(&default_kp_c).unwrap(), "intro",
     ).unwrap());
     for key in keys {
         let records = node_c.dht_held(&key).await;

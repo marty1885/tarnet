@@ -416,7 +416,7 @@ mod tests {
 
     #[test]
     fn store_keeps_newest_and_expires() {
-        let kp = Keypair::generate_ed25519();
+        let kp = Keypair::generate();
         let mut store = DirStore::new(16);
         let now = Instant::now();
         assert!(store.put(record(&kp, 5, 60), now));
@@ -435,7 +435,7 @@ mod tests {
         // A replay of the signed record arrives with its full TTL: it keeps
         // the expiry held, and once the record expired here, only a higher
         // seq is stored again.
-        let kp = Keypair::generate_ed25519();
+        let kp = Keypair::generate();
         let mut store = DirStore::new(16);
         let now = Instant::now();
         let rec = record(&kp, 5, 60);
@@ -452,7 +452,7 @@ mod tests {
     fn store_is_bounded() {
         let mut store = DirStore::new(2);
         let now = Instant::now();
-        let kps: Vec<Keypair> = (0..3).map(|_| Keypair::generate_ed25519()).collect();
+        let kps: Vec<Keypair> = (0..3).map(|_| Keypair::generate()).collect();
         assert!(store.put(record(&kps[0], 1, 60), now));
         assert!(store.put(record(&kps[1], 1, 600), now));
         // Longer-lived than the soonest expiring: replaces it.
@@ -465,7 +465,7 @@ mod tests {
 
     #[test]
     fn hints_pick_the_cheapest_reachable_entry() {
-        let kp = Keypair::generate_ed25519();
+        let kp = Keypair::generate();
         let rec = AddressRecord::sign(
             &kp,
             1,
@@ -510,7 +510,7 @@ mod lifetime_regressions {
 
     #[test]
     fn replies_age_without_invalidating_signatures_or_extending_duplicates() {
-        let kp = Keypair::generate_ed25519();
+        let kp = Keypair::generate();
         let now = Instant::now();
         let mut store = DirStore::new(4);
         let record = VerifiedAddress::sign(&kp, 1, 60, Vec::new());
@@ -537,7 +537,7 @@ mod cache_failure_regressions {
 
     #[test]
     fn refetching_a_failed_version_cannot_restore_its_paths_or_deadline() {
-        let kp = crate::identity::Keypair::generate_ed25519();
+        let kp = crate::identity::Keypair::generate();
         let peer = kp.peer_id();
         let now = Instant::now();
         let landmark = PeerId([8; 32]);

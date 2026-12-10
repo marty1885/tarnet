@@ -22,6 +22,7 @@ use crate::types::{DhtId, Error, PeerId, RecordType, Result};
 use tarnet_api::types::ServiceId;
 
 pub(crate) mod publication;
+pub use publication::ZoneKeys;
 
 /// Re-export TnsRecord from the API crate (canonical definition).
 pub use tarnet_api::service::TnsRecord;
@@ -32,8 +33,11 @@ pub use tarnet_api::service::TnsResolution;
 pub const MAX_DELEGATION_DEPTH: usize = 16;
 /// How long to wait for a single DHT lookup step.
 const PER_STEP_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long to wait for the entire resolution chain.
-const TOTAL_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long to wait for the entire resolution chain. A step past
+/// `PER_STEP_TIMEOUT` is one still receiving a reply over a slow link.
+const TOTAL_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a label lookup asks one lane before asking the other three.
+const LANE_HEDGE_DELAY: Duration = Duration::from_secs(1);
 /// Negative cache TTL: how long to remember "name not found".
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
 /// Maximum entries in the TNS cache.
@@ -479,11 +483,11 @@ pub fn tns_encryption_key(zone: &ServiceId, label: &str) -> [u8; 32] {
     derive_tns_key(TNS_RECORD_ENC_LABEL, zone, label)
 }
 
-/// Independent lookup locations for a published label. The public key must
-/// first be authenticated against its SID using the ZoneKey descriptor.
-pub fn label_lookup_keys(public_key: &[u8], label: &str) -> Result<Vec<DhtId>> {
+/// Independent lookup locations for a published label. The zone keys must
+/// first be authenticated against the SID using the ZoneKey descriptor.
+pub fn label_lookup_keys(zone: &publication::ZoneKeys, label: &str) -> Result<Vec<DhtId>> {
     (0..publication::LANES)
-        .map(|lane| publication::label_key(public_key, label, lane).map(|(_, key)| key))
+        .map(|lane| publication::label_key(zone, label, lane).map(|(_, key)| key))
         .collect()
 }
 
@@ -605,11 +609,22 @@ pub(crate) fn build_bundle(
     b
 }
 
+/// The rooted reference a bundle's author signs with, if it is one (to
+/// fetch its certificate before [`open_bundle`]).
+pub(crate) fn bundle_signer_ref(plaintext: &[u8]) -> Option<tarnet_api::bundle::RootedRef> {
+    if plaintext.len() < 4 || plaintext[0] != TNS_BUNDLE_VERSION {
+        return None;
+    }
+    let pk_len = u16::from_be_bytes([plaintext[2], plaintext[3]]) as usize;
+    tarnet_api::bundle::RootedRef::parse(plaintext.get(4..4 + pk_len)?)
+}
+
 /// Parse and verify a bundle. Returns `(records, sequence, author)` only if the
 /// inner master signature is valid. When `require_owner` is true (single-owner
 /// TNS zones), the author's ServiceId must equal `namespace`; pools pass false
 /// (any member who knows the pool key may write, bound to the pool root).
 pub(crate) fn open_bundle(
+    certs: &crate::identity::CertStore,
     namespace: &ServiceId,
     label: &str,
     plaintext: &[u8],
@@ -645,7 +660,7 @@ pub(crate) fn open_bundle(
 
     let signable = bundle_signable(namespace, label, sequence, records_ser);
     // The author is whoever holds the key; owners are checked below.
-    if !crate::identity::verify_signed(crate::identity::SignedBy::AnyPeer, Some(algo_byte), pubkey, &signable, sig) {
+    if !crate::identity::verify_signed(certs, crate::identity::SignedBy::AnyIdentity, Some(algo_byte), pubkey, &signable, sig) {
         return None;
     }
     let author = ServiceId::from_signing_pubkey(pubkey);
@@ -827,7 +842,7 @@ async fn fetch_records(node: &Node, zone: &ServiceId, label: &str) -> Vec<TnsRec
     }
 
     let deadline = Instant::now() + PER_STEP_TIMEOUT;
-    let Some(pk) = fetch_zone_public_key(node, zone, deadline).await else {
+    let Some(pk) = fetch_zone_keys(node, zone, deadline).await else {
         let mut cache = node.tns_cache().lock().await;
         if let Some(records) = cache.get(zone, label) {
             return records.clone();
@@ -842,21 +857,23 @@ async fn fetch_records(node: &Node, zone: &ServiceId, label: &str) -> Vec<TnsRec
         .versions
         .get(&(*zone, label.to_string()))
         .map_or(0, |(sequence, _)| *sequence);
-    // Yield each candidate immediately and keep every lane open through the
-    // shared grace period, even if its receive queue is temporarily empty.
-    let searches = (0..publication::LANES).map(|lane| {
+    // One lane first: any lane holds the whole answer, and on a slow link
+    // asking all four at once means receiving four copies. The others join
+    // after `LANE_HEDGE_DELAY` (pushed back while a large reply is still
+    // arriving), or at once if the first lane's search ends empty.
+    let lane_search = |lane: u8| {
         use futures_util::stream;
         let pk = &pk;
         stream::once(async move {
             let (_, key) = publication::label_key(pk, label, lane).ok()?;
-            Some(node.dht_search_tns(key, deadline).await)
+            Some(node.dht_search_tns(key, Instant::now() + PER_STEP_TIMEOUT).await)
         })
         .flat_map(move |search| {
             stream::unfold(search, move |search| async move {
                 let mut search = search?;
                 while let Some(rec) = search.next().await {
                     if let Some((records, sequence)) =
-                        publication::open(zone, pk, label, lane, rec.record())
+                        publication::open(node.certs(), pk, label, lane, rec.record())
                     {
                         let expires = rec.record().expires;
                         if sequence >= floor && expires > Instant::now() {
@@ -868,26 +885,52 @@ async fn fetch_records(node: &Node, zone: &ServiceId, label: &str) -> Vec<TnsRec
             })
         })
         .boxed()
-    });
-    let mut searches = futures_util::stream::select_all(searches);
+    };
+    let first = rand::random::<u8>() % publication::LANES;
+    let mut searches = futures_util::stream::select_all([lane_search(first)]);
+    let mut hedge_at = Some(Instant::now() + LANE_HEDGE_DELAY);
     let mut best = None;
-    let mut finish = deadline;
-    while !searches.is_empty() && Instant::now() < finish {
-        match tokio::time::timeout_at(finish.into(), searches.next()).await {
-            Ok(Some(candidate)) => {
-                if best.is_none() {
-                    // A missing lane cannot impose its entire timeout after
-                    // any lane has supplied an authenticated answer.
-                    finish = deadline.min(Instant::now() + Duration::from_millis(150));
-                }
-                if best
-                    .as_ref()
-                    .map_or(true, |(_, sequence, _)| candidate.1 > *sequence)
-                {
-                    best = Some(candidate);
+    // Set by the first answer: a short grace for a newer one from lanes
+    // already asked. Until then each search keeps its own deadline, which
+    // it moves on while a reply is still arriving.
+    let mut finish: Option<Instant> = None;
+    loop {
+        if hedge_at.is_some_and(|at| searches.is_empty() || Instant::now() >= at) {
+            if !searches.is_empty() && node.dht_receiving_slowly().await {
+                hedge_at = Some(Instant::now() + LANE_HEDGE_DELAY);
+            } else {
+                hedge_at = None;
+                for lane in (0..publication::LANES).filter(|l| *l != first) {
+                    searches.push(lane_search(lane));
                 }
             }
-            _ => break,
+        }
+        if searches.is_empty() {
+            break;
+        }
+        let next = match finish.or(hedge_at) {
+            Some(at) => match tokio::time::timeout_at(at.into(), searches.next()).await {
+                Ok(n) => n,
+                Err(_) if finish.is_some() => break,
+                Err(_) => continue,
+            },
+            None => searches.next().await,
+        };
+        let Some(candidate) = next else { continue };
+        if finish.is_none() {
+            // A lane still searching cannot hold up an authenticated answer,
+            // and lanes not yet asked are not asked.
+            finish = Some(Instant::now() + Duration::from_millis(150));
+            hedge_at = None;
+        }
+        if best
+            .as_ref()
+            .map_or(true, |(_, sequence, _)| candidate.1 > *sequence)
+        {
+            best = Some(candidate);
+        }
+        if finish.is_some_and(|f| Instant::now() >= f) {
+            break;
         }
     }
     let mut cache = node.tns_cache().lock().await;
@@ -909,30 +952,35 @@ async fn fetch_records(node: &Node, zone: &ServiceId, label: &str) -> Vec<TnsRec
     Vec::new()
 }
 
-async fn fetch_zone_public_key(
-    node: &Node,
-    zone: &ServiceId,
-    deadline: Instant,
-) -> Option<Vec<u8>> {
+/// The zone's keys, from its ZoneKey descriptor (which carries a rooted
+/// zone's certificate; verifying it puts the certificate in the store).
+async fn fetch_zone_keys(node: &Node, zone: &ServiceId, deadline: Instant) -> Option<publication::ZoneKeys> {
     if let Some(pk) = node.tns_cache().lock().await.public_key(zone) {
-        return Some(pk);
+        // The signer is cached; its certificate may have been evicted or
+        // superseded since, in which case the descriptor is fetched again.
+        if let Some(keys) = publication::ZoneKeys::from_signer(node.certs(), &pk) {
+            return Some(keys);
+        }
     }
     let mut search = node.dht_search(crate::dht::zone_key(zone), deadline).await;
     while let Some(record) = search.next().await {
         let rec = record.record();
-        if rec.record_type != RecordType::ZoneKey
-            || rec.value != publication::KEY_MARKER
-            || ServiceId::from_signing_pubkey(&rec.signer_pubkey) != *zone
-            || crate::dht::VerifiedRecord::verify_incoming(rec.clone()).is_err()
-        {
+        if rec.record_type != RecordType::ZoneKey || ServiceId::from_signing_pubkey(&rec.signer_pubkey) != *zone {
             continue;
         }
-        let pk = rec.signer_pubkey.clone();
+        // Records held here (ours, or stored before the certificate store
+        // knew them) are checked again: that accepts the certificate.
+        if crate::dht::VerifiedRecord::verify_incoming(rec.clone(), node.certs()).is_err() {
+            continue;
+        }
+        let Some(keys) = publication::ZoneKeys::from_signer(node.certs(), &rec.signer_pubkey) else {
+            continue;
+        };
         node.tns_cache()
             .lock()
             .await
-            .remember_public_key(*zone, pk.clone());
-        return Some(pk);
+            .remember_public_key(*zone, rec.signer_pubkey.clone());
+        return Some(keys);
     }
     None
 }
@@ -1108,7 +1156,11 @@ pub fn build_peer_record(keypair: &Keypair, peer_id: &PeerId) -> TnsRecord {
 
 /// Verify a Peer record against the expected ServiceId.
 /// Returns the PeerId if valid, or an error if forged/mismatched.
-pub fn verify_peer_record(record: &TnsRecord, expected_service_id: &ServiceId) -> Result<PeerId> {
+pub fn verify_peer_record(
+    certs: &crate::identity::CertStore,
+    record: &TnsRecord,
+    expected_service_id: &ServiceId,
+) -> Result<PeerId> {
     let TnsRecord::Peer {
         signing_algo,
         signing_pubkey,
@@ -1121,6 +1173,7 @@ pub fn verify_peer_record(record: &TnsRecord, expected_service_id: &ServiceId) -
 
     let msg = peer_record_signable(peer_id);
     if !crate::identity::verify_signed(
+        certs,
         crate::identity::SignedBy::Service(expected_service_id),
         Some(*signing_algo),
         signing_pubkey,
@@ -1148,6 +1201,9 @@ async fn publish_label_snapshot(
     sequence: u64,
     descriptor: bool,
 ) -> Result<()> {
+    // The descriptor carries the certificate: once it is out, labels
+    // published soon after need not repeat it.
+    let descriptor = descriptor && !node.cert_recently_published(owner).await;
     // Mining and private signing do not block the async executor. Bound the
     // job to one label's four candidates; the zone map stays local.
     let signer = owner.clone();
@@ -1170,22 +1226,43 @@ async fn publish_label_snapshot(
         .await
         .map_err(|e| Error::Crypto(format!("TNS publication worker failed: {e}")))??;
     node.dht_publish_tns_batch(&owner.identity.service_id(), records)
-        .await
+        .await?;
+    if descriptor {
+        node.note_cert_published(owner).await;
+    }
+    Ok(())
 }
 
 /// Refresh the local working set as independent label publications, including
 /// persistent tombstones. No uploaded object contains the whole zone.
 pub async fn refresh_zone(node: &Node, zone_keypair: &Keypair) -> Result<()> {
+    refresh_zone_except(node, zone_keypair, None).await
+}
+
+/// [`refresh_zone`], leaving out `skip`: a label the caller has just
+/// published.
+pub(crate) async fn refresh_zone_except(node: &Node, zone_keypair: &Keypair, skip: Option<&str>) -> Result<()> {
     let _guard = node.zone_publication.lock().await;
     let sid = zone_keypair.identity.service_id();
     let (map, sequence) = node.zone_signing_snapshot(&sid).await;
-    let descriptor = crate::dht::VerifiedRecord::new_zone_key(
-        zone_keypair,
-        sequence,
-        Duration::from_secs(publication::TTL as u64),
-    );
-    let mut result = node.dht_publish_tns_batch(&sid, vec![descriptor]).await;
+    // A rooted zone's descriptor is its certificate: skip it while the copy
+    // out there is fresh. A throwaway's is small and always refreshed.
+    let mut result = Ok(());
+    if !node.cert_recently_published(zone_keypair).await {
+        let descriptor = crate::dht::VerifiedRecord::new_zone_key(
+            zone_keypair,
+            sequence,
+            Duration::from_secs(publication::TTL as u64),
+        );
+        result = node.dht_publish_tns_batch(&sid, vec![descriptor]).await;
+        if result.is_ok() {
+            node.note_cert_published(zone_keypair).await;
+        }
+    }
     for (label, set) in map {
+        if skip == Some(label.as_str()) {
+            continue;
+        }
         if let Err(error) = publish_label_snapshot(node, zone_keypair, &label, set, sequence, false).await {
             if result.is_ok() {
                 result = Err(error);
@@ -1295,13 +1372,12 @@ mod tests {
     use crate::identity::Keypair;
 
     async fn held_label(node: &Node, owner: &Keypair, label: &str) -> Vec<TnsRecord> {
-        let sid = owner.identity.service_id();
-        let pk = owner.identity.signing.signing_pubkey_bytes();
+        let zone = publication::ZoneKeys::of(owner).unwrap();
         let mut best = None;
         for lane in 0..publication::LANES {
-            let (_, key) = publication::label_key(&pk, label, lane).unwrap();
+            let (_, key) = publication::label_key(&zone, label, lane).unwrap();
             for r in node.dht_held(&key).await {
-                if let Some((set, sequence)) = publication::open(&sid, &pk, label, lane, &r) {
+                if let Some((set, sequence)) = publication::open(node.certs(), &zone, label, lane, &r) {
                     if best.as_ref().map_or(true, |(_, old)| sequence > *old) {
                         best = Some((set, sequence));
                     }
@@ -1314,7 +1390,7 @@ mod tests {
     #[tokio::test]
     async fn a_single_available_lane_resolves_without_waiting_for_missing_lanes() {
         let node = Node::new(Keypair::generate());
-        let owner = Keypair::generate();
+        let owner = Keypair::generate_light_identity();
         let sid = owner.identity.service_id();
         let descriptor = crate::dht::VerifiedRecord::new_zone_key(
             &owner,
@@ -1334,7 +1410,7 @@ mod tests {
     #[tokio::test]
     async fn refresh_continues_after_a_label_fails() {
         let node = Node::new(Keypair::generate());
-        let owner = Keypair::generate_ed25519();
+        let owner = Keypair::generate_throwaway();
         let sid = owner.identity.service_id();
         let oversized = vec![0; publication::MAX_VALUE_BYTES + 1];
         node.zone_published_update(&sid, "a", Some(oversized)).await;
@@ -1349,12 +1425,12 @@ mod tests {
     #[tokio::test]
     async fn edits_leave_other_label_publications_unchanged_and_failed_batches_publish_nothing() {
         let node = Node::new(Keypair::generate());
-        let owner = Keypair::generate_ed25519();
+        let owner = Keypair::generate_throwaway();
         publish(&node, &owner, "a", &[TnsRecord::Text("one".into())])
             .await
             .unwrap();
         let (_, q) =
-            publication::label_key(&owner.identity.signing.signing_pubkey_bytes(), "a", 0).unwrap();
+            publication::label_key(&publication::ZoneKeys::of(&owner).unwrap(), "a", 0).unwrap();
         let before = node.dht_held(&q).await[0].clone();
         publish(&node, &owner, "b", &[TnsRecord::Text("two".into())])
             .await
@@ -1368,7 +1444,7 @@ mod tests {
         let mut limits = crate::state::StorageLimits::default();
         limits.max_records = 4;
         let small = Node::with_db(Keypair::generate(), db.clone(), limits);
-        let rejected = Keypair::generate_ed25519();
+        let rejected = Keypair::generate_throwaway();
         assert!(publish(
             &small,
             &rejected,
@@ -1382,8 +1458,7 @@ mod tests {
             .await
             .is_empty());
         for lane in 0..publication::LANES {
-            let (_, q) = publication::label_key(
-                &rejected.identity.signing.signing_pubkey_bytes(),
+            let (_, q) = publication::label_key(&publication::ZoneKeys::of(&rejected).unwrap(),
                 "x",
                 lane,
             )
@@ -1405,10 +1480,10 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("tns-retire-{}.sqlite", rand::random::<u64>()));
         let db = std::sync::Arc::new(crate::state::StateDb::open(&path).unwrap());
-        let owner = Keypair::generate_ed25519();
+        let owner = Keypair::generate_throwaway();
         let sid = owner.identity.service_id();
         let node = Node::with_db(
-            Keypair::generate(),
+            Keypair::generate_light_identity(),
             db.clone(),
             crate::state::StorageLimits::default(),
         );
@@ -1427,7 +1502,7 @@ mod tests {
         assert_eq!(db.tns_tombstones(&sid).unwrap(), vec!["ssh"]);
         drop(node);
         let restarted = Node::with_db(
-            Keypair::generate(),
+            Keypair::generate_light_identity(),
             db.clone(),
             crate::state::StorageLimits::default(),
         );
@@ -1629,35 +1704,39 @@ mod tests {
 
     #[test]
     fn bundle_authenticates_owner_and_binding() {
-        let owner = Keypair::generate();
+        let owner = Keypair::generate_light_identity();
+        let attacker = Keypair::generate_light_identity();
+        let certs = crate::identity::CertStore::new();
+        for kp in [&owner, &attacker] {
+            certs.insert(&kp.identity.signing.cert().unwrap().bytes).unwrap();
+        }
         let zone = owner.identity.service_id();
         let label = "www";
         let recs = vec![TnsRecord::Text("ok".into())];
         let b = build_bundle(&owner, &zone, label, 7, &recs);
 
         // Valid: right owner, right (zone,label).
-        let (got, seq, author) = open_bundle(&zone, label, &b, true).unwrap();
+        let (got, seq, author) = open_bundle(&certs, &zone, label, &b, true).unwrap();
         assert_eq!(got, recs);
         assert_eq!(seq, 7);
         assert_eq!(author, zone);
 
         // Cross-label and cross-zone replay are rejected (signature binds both).
-        assert!(open_bundle(&zone, "mail", &b, true).is_none());
+        assert!(open_bundle(&certs, &zone, "mail", &b, true).is_none());
         let other = ServiceId::from_signing_pubkey(&[0x99; 32]);
-        assert!(open_bundle(&other, label, &b, true).is_none());
+        assert!(open_bundle(&certs, &other, label, &b, true).is_none());
 
         // Tamper: flip a byte in the records region → signature fails.
         let mut tampered = b.clone();
         let n = tampered.len();
         tampered[n / 2] ^= 0xFF;
-        assert!(open_bundle(&zone, label, &tampered, true).is_none());
+        assert!(open_bundle(&certs, &zone, label, &tampered, true).is_none());
 
         // A bundle signed by a NON-owner for `zone` is rejected under require_owner
         // (the forgery hole), but accepted in pool mode (any member may write).
-        let attacker = Keypair::generate();
         let evil = build_bundle(&attacker, &zone, label, 8, &recs);
-        assert!(open_bundle(&zone, label, &evil, true).is_none());
-        assert!(open_bundle(&zone, label, &evil, false).is_some());
+        assert!(open_bundle(&certs, &zone, label, &evil, true).is_none());
+        assert!(open_bundle(&certs, &zone, label, &evil, false).is_some());
     }
 
     #[test]
@@ -1669,7 +1748,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let node = Node::new(Keypair::generate());
-            let zone = Keypair::generate();
+            let zone = Keypair::generate_light_identity();
             let zone_id = zone.identity.service_id();
             let target = ServiceId::from_signing_pubkey(&[0x11; 32]);
 
@@ -1682,7 +1761,7 @@ mod tests {
             // ServiceId does not hash to this key, so the ingest gate drops it.
             let descriptor_key = crate::dht::zone_key(&zone_id);
             for _ in 0..64 {
-                let junk_kp = Keypair::generate();
+                let junk_kp = Keypair::generate_light_identity();
                 let value = publication::KEY_MARKER.to_vec();
                 let seq = node.next_dht_sequence().await;
                 let expires = crate::dht::expires_in(Duration::from_secs(600));
@@ -1705,7 +1784,7 @@ mod tests {
                     )),
                 };
                 // The gate rejects it; if it somehow didn't, this would store junk.
-                assert!(crate::dht::VerifiedRecord::verify_incoming(rec).is_err());
+                assert!(crate::dht::VerifiedRecord::verify_incoming(rec, node.certs()).is_err());
             }
 
             // The legitimate name still resolves.
@@ -1723,7 +1802,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let node = Node::new(Keypair::generate());
-            let zone = Keypair::generate();
+            let zone = Keypair::generate_light_identity();
             let zone_id = zone.identity.service_id();
             let a = ServiceId::from_signing_pubkey(&[0xA1; 32]);
             let b = ServiceId::from_signing_pubkey(&[0xB2; 32]);
@@ -1855,7 +1934,7 @@ mod tests {
         // without network (single-node, records go into local DHT store).
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let zone_kp = Keypair::generate();
+            let zone_kp = Keypair::generate_light_identity();
             let zone_id = zone_kp.identity.service_id();
             let node = Node::new(Keypair::generate());
 
@@ -1886,8 +1965,8 @@ mod tests {
             let node = Node::new(Keypair::generate());
 
             // Zone A delegates "blog" to Zone B.
-            let zone_a = Keypair::generate();
-            let zone_b = Keypair::generate();
+            let zone_a = Keypair::generate_light_identity();
+            let zone_b = Keypair::generate_light_identity();
 
             publish(
                 &node,
@@ -1920,7 +1999,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let node = Node::new(Keypair::generate());
-            let zone = Keypair::generate();
+            let zone = Keypair::generate_light_identity();
 
             let result = resolve(&node, zone.identity.service_id(), "nonexistent").await;
             match result {
@@ -1935,7 +2014,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let node = Node::new(Keypair::generate());
-            let zone = Keypair::generate();
+            let zone = Keypair::generate_light_identity();
 
             let records = vec![
                 TnsRecord::Identity(ServiceId::from_signing_pubkey(&[0x11; 32])),
@@ -1993,7 +2072,7 @@ mod tests {
             let node = Node::new(Keypair::generate());
             let default_sid = node.default_service_id().await;
             let default_kp = node.keypair_for_service(&default_sid).await.unwrap();
-            let zone = Keypair::generate();
+            let zone = Keypair::generate_light_identity();
             let target = ServiceId::from_signing_pubkey(&[0xAA; 32]);
 
             // Publish "tom" as Zone in our own zone
@@ -2031,8 +2110,8 @@ mod tests {
             let node = Node::new(Keypair::generate());
             let default_sid = node.default_service_id().await;
             let default_kp = node.keypair_for_service(&default_sid).await.unwrap();
-            let zone_a = Keypair::generate();
-            let zone_b = Keypair::generate();
+            let zone_a = Keypair::generate_light_identity();
+            let zone_b = Keypair::generate_light_identity();
 
             // "tom" in own zone → Zone to zone A
             publish(
@@ -2074,7 +2153,7 @@ mod tests {
         // "a" aliases to "b", "b" aliases to "a" → should not loop forever
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let zone = Keypair::generate();
+            let zone = Keypair::generate_light_identity();
             let node = Node::new(Keypair::generate());
 
             // "loop" → Alias("final.loop")  (restart with same name = cycle)
@@ -2117,7 +2196,7 @@ mod tests {
         // Zone delegates to itself → should not loop forever
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let zone = Keypair::generate();
+            let zone = Keypair::generate_light_identity();
             let node = Node::new(Keypair::generate());
 
             // "x" in zone delegates back to the same zone
@@ -2198,7 +2277,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let node = Node::new(Keypair::generate());
-            let zone = Keypair::generate();
+            let zone = Keypair::generate_light_identity();
             let zone_id = zone.identity.service_id();
             let target = ServiceId::from_signing_pubkey(&[0xBB; 32]);
 
@@ -2230,7 +2309,7 @@ mod tests {
         assert!(try_parse_service_id("ABCD").is_none());
 
         // Correct format should work
-        let kp = Keypair::generate();
+        let kp = Keypair::generate_light_identity();
         let sid = kp.identity.service_id();
         let encoded = format!("{}", sid);
         assert!(try_parse_service_id(&encoded).is_some());
@@ -2248,7 +2327,7 @@ mod tests {
 
     #[test]
     fn validate_alias_absolute() {
-        let kp = Keypair::generate();
+        let kp = Keypair::generate_light_identity();
         let sid = kp.identity.service_id();
         let target = format!("blog.{}", sid);
         assert!(validate_alias_target(&target).is_ok());
@@ -2419,7 +2498,7 @@ mod tests {
         // Resolving "blog" should follow the alias and return the Identity.
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let zone = Keypair::generate();
+            let zone = Keypair::generate_light_identity();
             let node = Node::new(Keypair::generate());
             let target = ServiceId::from_signing_pubkey(&[0xAA; 32]);
 
@@ -2447,8 +2526,8 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let node = Node::new(Keypair::generate());
-            let zone_a = Keypair::generate();
-            let zone_b = Keypair::generate();
+            let zone_a = Keypair::generate_light_identity();
+            let zone_b = Keypair::generate_light_identity();
             let target = ServiceId::from_signing_pubkey(&[0xBB; 32]);
 
             publish(
@@ -2484,8 +2563,8 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let node = Node::new(Keypair::generate());
-            let zone_a = Keypair::generate();
-            let zone_b = Keypair::generate();
+            let zone_a = Keypair::generate_light_identity();
+            let zone_b = Keypair::generate_light_identity();
             let zone_b_sid = zone_b.identity.service_id();
             let target = ServiceId::from_signing_pubkey(&[0xCC; 32]);
 
@@ -2520,7 +2599,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let node = Node::new(Keypair::generate());
-            let zone = Keypair::generate();
+            let zone = Keypair::generate_light_identity();
             let zone_sid = zone.identity.service_id();
             let serving = ServiceId::from_signing_pubkey(&[0xEE; 32]);
 
@@ -2562,8 +2641,8 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let node = Node::new(Keypair::generate());
-            let zone_a = Keypair::generate();
-            let alice = Keypair::generate();
+            let zone_a = Keypair::generate_light_identity();
+            let alice = Keypair::generate_light_identity();
             let alice_sid = alice.identity.service_id();
             let serving = ServiceId::from_signing_pubkey(&[0xAB; 32]);
 
@@ -2683,9 +2762,18 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// A certificate store that knows `kp` (if it is rooted).
+    fn certs_of(kp: &Keypair) -> crate::identity::CertStore {
+        let certs = crate::identity::CertStore::new();
+        if let Some(c) = kp.identity.signing.cert() {
+            certs.insert(&c.bytes).unwrap();
+        }
+        certs
+    }
+
     #[test]
-    fn record_roundtrip_peer_ed25519() {
-        let kp = Keypair::generate_ed25519();
+    fn record_roundtrip_peer_throwaway() {
+        let kp = Keypair::generate_throwaway();
         let peer_id = kp.peer_id();
         let record = build_peer_record(&kp, &peer_id);
         let bytes = tns_record_to_bytes(&record);
@@ -2695,13 +2783,13 @@ mod tests {
 
         // Verification should pass
         let service_id = kp.identity.service_id();
-        let verified_peer = verify_peer_record(&parsed, &service_id).unwrap();
+        let verified_peer = verify_peer_record(&certs_of(&kp), &parsed, &service_id).unwrap();
         assert_eq!(verified_peer, peer_id);
     }
 
     #[test]
-    fn record_roundtrip_peer_falcon_ed25519() {
-        let kp = Keypair::generate();
+    fn record_roundtrip_peer_rooted() {
+        let kp = Keypair::generate_light_identity();
         let peer_id = kp.peer_id();
         let record = build_peer_record(&kp, &peer_id);
         let bytes = tns_record_to_bytes(&record);
@@ -2711,24 +2799,24 @@ mod tests {
 
         // Verification should pass
         let service_id = kp.identity.service_id();
-        let verified_peer = verify_peer_record(&parsed, &service_id).unwrap();
+        let verified_peer = verify_peer_record(&certs_of(&kp), &parsed, &service_id).unwrap();
         assert_eq!(verified_peer, peer_id);
     }
 
     #[test]
     fn peer_record_rejects_wrong_service_id() {
-        let kp = Keypair::generate();
+        let kp = Keypair::generate_light_identity();
         let peer_id = kp.peer_id();
         let record = build_peer_record(&kp, &peer_id);
 
         // Verify against a different ServiceId — should fail
         let wrong_sid = ServiceId::from_signing_pubkey(&[0xFF; 32]);
-        assert!(verify_peer_record(&record, &wrong_sid).is_err());
+        assert!(verify_peer_record(&certs_of(&kp), &record, &wrong_sid).is_err());
     }
 
     #[test]
     fn peer_record_rejects_tampered_peer_id() {
-        let kp = Keypair::generate();
+        let kp = Keypair::generate_light_identity();
         let peer_id = kp.peer_id();
         let record = build_peer_record(&kp, &peer_id);
         let service_id = kp.identity.service_id();
@@ -2747,7 +2835,7 @@ mod tests {
                 peer_id: PeerId([0xDD; 32]),
                 signature: signature.clone(),
             };
-            assert!(verify_peer_record(&tampered, &service_id).is_err());
+            assert!(verify_peer_record(&certs_of(&kp), &tampered, &service_id).is_err());
         } else {
             panic!("expected Peer record");
         }
@@ -2841,7 +2929,7 @@ mod tests {
             let node = Node::new(Keypair::generate());
             let zone_id = node.default_service_id().await;
             let me = node.keypair_for_service(&zone_id).await.unwrap();
-            let friend = Keypair::generate();
+            let friend = Keypair::generate_light_identity();
             let friend_id = friend.identity.service_id();
             let serving = ServiceId::from_signing_pubkey(&[0x77; 32]);
 
@@ -2876,7 +2964,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let node = Node::with_db(Keypair::generate(), db.clone(), StorageLimits::default());
-            let friend = Keypair::generate();
+            let friend = Keypair::generate_light_identity();
             let friend_id = friend.identity.service_id();
             let target = ServiceId::from_signing_pubkey(&[0x55; 32]);
             publish(&node, &friend, "@", &[TnsRecord::Identity(target)]).await.unwrap();

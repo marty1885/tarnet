@@ -119,6 +119,8 @@ pub const METHOD_CREATE_EPHEMERAL: u16 = 0x0037;
 pub const METHOD_DROP_EPHEMERAL: u16 = 0x0038;
 /// Resolve a target like `connect_to` and connect as a source identity.
 pub const METHOD_CONNECT_TO_AS: u16 = 0x0039;
+/// Create a rooted identity with chosen root and signing algorithms.
+pub const METHOD_CREATE_IDENTITY_WITH_KEYS: u16 = 0x003A;
 
 // ── Response status codes ──
 

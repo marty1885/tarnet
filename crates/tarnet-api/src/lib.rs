@@ -1,4 +1,5 @@
 pub mod bundle;
+pub mod cert;
 pub mod error;
 pub mod ipc;
 pub mod service;

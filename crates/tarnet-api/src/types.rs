@@ -3,66 +3,88 @@ use std::fmt;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// Identity scheme. The byte values are identity v2's (wire v10); v1 values
-/// are rejected.
+/// What kind of identity to create. The byte values are identity v3's
+/// (wire v12); v2 values are rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum IdentityScheme {
-    /// Ed25519 only. Throwaway identities only: persistent identities and
-    /// PeerIds are hybrid.
-    Ed25519 = 0x11,
-    /// Ed25519 + Falcon-512 active, committing to ML-DSA-44 and SLH-DSA backups.
-    FalconEd25519 = 0x12,
+    /// A direct identity with one P-521 key: classical authentication, no
+    /// roots, no certificate. Throwaways only.
+    Throwaway = 0x32,
+    /// A rooted identity: its SID commits to root keys (SLH-DSA-SHAKE-256s +
+    /// ML-DSA-87), and a certificate names the keys it signs with.
+    Rooted = 0x33,
 }
 
 impl IdentityScheme {
-    pub const DEFAULT: Self = Self::FalconEd25519;
+    pub const DEFAULT: Self = Self::Rooted;
 
     pub fn from_u8(v: u8) -> Result<Self, &'static str> {
         match v {
-            0x11 => Ok(Self::Ed25519),
-            0x12 => Ok(Self::FalconEd25519),
-            _ => Err("unknown identity scheme"),
+            0x32 => Ok(Self::Throwaway),
+            0x33 => Ok(Self::Rooted),
+            _ => Err("unknown identity scheme (identities from before wire v12 must be recreated)"),
         }
     }
 
     pub fn signing_algo(self) -> SigningAlgo {
         match self {
-            Self::Ed25519 => SigningAlgo::Ed25519,
-            Self::FalconEd25519 => SigningAlgo::FalconEd25519,
+            Self::Throwaway => SigningAlgo::Direct,
+            Self::Rooted => SigningAlgo::Rooted,
         }
     }
 
     /// Every identity's static KEM is hybrid.
     pub fn kem_algo(self) -> KemAlgo {
-        KemAlgo::MlkemX25519
+        KemAlgo::MlKem1024P521
     }
 }
 
 impl fmt::Display for IdentityScheme {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Ed25519 => write!(f, "ed25519"),
-            Self::FalconEd25519 => write!(f, "falcon_ed25519"),
+            Self::Throwaway => write!(f, "throwaway"),
+            Self::Rooted => write!(f, "rooted"),
         }
     }
 }
 
-/// Identity class of a signer, carried on the wire next to its key bundle.
-/// It must match the bundle's committed set (see [`crate::bundle`]).
+/// The kind of a signer, carried on the wire next to its key bundle or
+/// reference. It must match what the bytes say (see [`crate::bundle::Kind`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum SigningAlgo {
-    Ed25519 = 0x11,
-    FalconEd25519 = 0x12,
+    /// A node's machine keys.
+    Machine = 0x01,
+    /// A direct identity (throwaway, disposable record key).
+    Direct = 0x02,
+    /// A rooted identity, signing with keys its certificate names.
+    Rooted = 0x03,
 }
 
 impl SigningAlgo {
     pub fn from_u8(v: u8) -> Result<Self, &'static str> {
         match v {
-            0x11 => Ok(Self::Ed25519),
-            0x12 => Ok(Self::FalconEd25519),
-            _ => Err("unknown signing algorithm"),
+            0x01 => Ok(Self::Machine),
+            0x02 => Ok(Self::Direct),
+            0x03 => Ok(Self::Rooted),
+            _ => Err("unknown signer kind"),
+        }
+    }
+
+    pub fn kind(self) -> crate::bundle::Kind {
+        match self {
+            Self::Machine => crate::bundle::Kind::Machine,
+            Self::Direct => crate::bundle::Kind::Direct,
+            Self::Rooted => crate::bundle::Kind::Rooted,
+        }
+    }
+
+    pub fn from_kind(k: crate::bundle::Kind) -> Self {
+        match k {
+            crate::bundle::Kind::Machine => Self::Machine,
+            crate::bundle::Kind::Direct => Self::Direct,
+            crate::bundle::Kind::Rooted => Self::Rooted,
         }
     }
 }
@@ -70,25 +92,26 @@ impl SigningAlgo {
 impl fmt::Display for SigningAlgo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Ed25519 => write!(f, "ed25519"),
-            Self::FalconEd25519 => write!(f, "falcon_ed25519"),
+            Self::Machine => write!(f, "machine"),
+            Self::Direct => write!(f, "direct"),
+            Self::Rooted => write!(f, "rooted"),
         }
     }
 }
 
-/// KEM algorithm. Every KEM is the hybrid ML-KEM-768 (FIPS 203) + X25519
-/// combination; the byte stays on the wire for future versions, and each
+/// KEM algorithm. Every KEM is ML-KEM-1024 (FIPS 203) + ECDH P-521,
+/// combined; the byte stays on the wire for future versions, and each
 /// version accepts exactly one value (no negotiation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum KemAlgo {
-    MlkemX25519 = 0x03,
+    MlKem1024P521 = 0x04,
 }
 
 impl KemAlgo {
     pub fn from_u8(v: u8) -> Result<Self, &'static str> {
         match v {
-            0x03 => Ok(Self::MlkemX25519),
+            0x04 => Ok(Self::MlKem1024P521),
             _ => Err("unknown KEM algorithm"),
         }
     }
@@ -97,17 +120,17 @@ impl KemAlgo {
 impl fmt::Display for KemAlgo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MlkemX25519 => write!(f, "mlkem_x25519"),
+            Self::MlKem1024P521 => write!(f, "mlkem1024_p521"),
         }
     }
 }
 
-/// BLAKE3-derived hash of signing public key, used as peer identity (32 bytes).
+/// Hash of a node's machine keys: its address on the network (32 bytes).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PeerId(pub [u8; 32]);
 
-/// Service identity: BLAKE3-derived hash of signing public key (32 bytes).
-/// Looked up via DHT to retrieve actual public keys.
+/// An identity's address (32 bytes): the hash of its root keys, or of its
+/// keys for a direct identity.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ServiceId(pub [u8; 32]);
 
@@ -180,13 +203,13 @@ impl ServiceId {
         &self.0
     }
 
-    /// The SID of an identity v2 key bundle. Bytes that aren't a canonical
-    /// bundle get a hash under a separate domain, which matches no identity:
-    /// signature checks reject them anyway.
+    /// The SID a signer (a bundle or a rooted reference) claims. Bytes that
+    /// aren't a canonical signer get a hash under a separate domain, which
+    /// matches no identity: signature checks reject them anyway.
     pub fn from_signing_pubkey(pubkey: &[u8]) -> Self {
-        match crate::bundle::Bundle::parse(pubkey) {
-            Some(b) => b.service_id(),
-            None => ServiceId(blake3::derive_key("tarnet invalid identity v2", pubkey)),
+        match crate::bundle::Signer::parse(pubkey) {
+            Some(s) => s.service_id(),
+            None => ServiceId(crate::bundle::h("tarnet invalid signer v3", &[pubkey])),
         }
     }
 
@@ -587,40 +610,28 @@ mod tests {
     }
 
     #[test]
-    fn service_id_variable_length_pubkey() {
-        // falcon_ed25519 pubkey is 929 bytes
-        let pubkey_short = [0x42; 32];
-        let pubkey_long = [0x42; 929];
-        let sid_short = ServiceId::from_signing_pubkey(&pubkey_short);
-        let sid_long = ServiceId::from_signing_pubkey(&pubkey_long);
-        // Different length inputs produce different IDs
-        assert_ne!(sid_short, sid_long);
+    fn service_id_of_a_rooted_reference_is_its_sid() {
+        let r = crate::bundle::RootedRef {
+            sid: ServiceId([7; 32]),
+            cert_id: [8; 32],
+        };
+        assert_eq!(ServiceId::from_signing_pubkey(&r.encode()), ServiceId([7; 32]));
     }
 
     #[test]
     fn identity_scheme_roundtrip() {
-        assert_eq!(
-            IdentityScheme::from_u8(0x11).unwrap(),
-            IdentityScheme::Ed25519
-        );
-        assert_eq!(
-            IdentityScheme::from_u8(0x12).unwrap(),
-            IdentityScheme::FalconEd25519
-        );
+        assert_eq!(IdentityScheme::from_u8(0x32).unwrap(), IdentityScheme::Throwaway);
+        assert_eq!(IdentityScheme::from_u8(0x33).unwrap(), IdentityScheme::Rooted);
+        // v2 schemes are refused.
+        assert!(IdentityScheme::from_u8(0x11).is_err());
+        assert!(IdentityScheme::from_u8(0x12).is_err());
     }
 
     #[test]
     fn identity_scheme_maps_to_algos() {
-        assert_eq!(IdentityScheme::Ed25519.signing_algo(), SigningAlgo::Ed25519);
-        assert_eq!(IdentityScheme::Ed25519.kem_algo(), KemAlgo::MlkemX25519);
-        assert_eq!(
-            IdentityScheme::FalconEd25519.signing_algo(),
-            SigningAlgo::FalconEd25519
-        );
-        assert_eq!(
-            IdentityScheme::FalconEd25519.kem_algo(),
-            KemAlgo::MlkemX25519
-        );
+        assert_eq!(IdentityScheme::Throwaway.signing_algo(), SigningAlgo::Direct);
+        assert_eq!(IdentityScheme::Rooted.signing_algo(), SigningAlgo::Rooted);
+        assert_eq!(IdentityScheme::Rooted.kem_algo(), KemAlgo::MlKem1024P521);
     }
 
     #[test]
@@ -662,24 +673,24 @@ mod tests {
 
     #[test]
     fn signing_algo_roundtrip() {
-        assert_eq!(SigningAlgo::from_u8(0x11).unwrap(), SigningAlgo::Ed25519);
-        assert_eq!(
-            SigningAlgo::from_u8(0x12).unwrap(),
-            SigningAlgo::FalconEd25519
-        );
+        for k in [SigningAlgo::Machine, SigningAlgo::Direct, SigningAlgo::Rooted] {
+            assert_eq!(SigningAlgo::from_u8(k as u8).unwrap(), k);
+            assert_eq!(SigningAlgo::from_kind(k.kind()), k);
+        }
     }
 
     #[test]
     fn signing_algo_rejects_unknown() {
         assert!(SigningAlgo::from_u8(0x00).is_err());
-        assert!(SigningAlgo::from_u8(0x01).is_err());
-        assert!(SigningAlgo::from_u8(0x02).is_err());
+        assert!(SigningAlgo::from_u8(0x11).is_err());
+        assert!(SigningAlgo::from_u8(0x12).is_err());
         assert!(SigningAlgo::from_u8(0xFF).is_err());
     }
 
     #[test]
     fn kem_algo_roundtrip() {
-        assert_eq!(KemAlgo::from_u8(0x03).unwrap(), KemAlgo::MlkemX25519);
+        assert_eq!(KemAlgo::from_u8(0x04).unwrap(), KemAlgo::MlKem1024P521);
+        assert!(KemAlgo::from_u8(0x03).is_err(), "v2 KEM refused");
     }
 
     #[test]

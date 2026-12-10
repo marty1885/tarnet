@@ -96,6 +96,15 @@ pub fn message_cost(mt: MessageType, payload: &[u8]) -> Cost {
             bytes: payload.len(),
         },
         M::DhtNeighbor => Cost::Free,
+        // Acts only on a token the sender itself issued through us.
+        M::DhtGetCancel => Cost::Free,
+        // A request costs a lookup; a chunk is up to 16 KB of record-like
+        // data we asked for (unsolicited ones are dropped).
+        M::CertRequest => Cost::Charge(&[R::DhtQuery]),
+        M::CertChunk => Cost::Records {
+            records: 1,
+            bytes: payload.len(),
+        },
         M::TunnelKeyExchange | M::TunnelKeyResponse => Cost::Charge(&[R::TunnelKex]),
         // Only valid inside tunnels; dropped if they arrive on a link.
         M::ChannelOpen | M::ChannelData | M::ChannelAck | M::ChannelClose => Cost::Free,
