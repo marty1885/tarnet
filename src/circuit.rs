@@ -40,6 +40,10 @@ pub const RELAY_MESSAGE_MAX: usize = 16 * 1024;
 const FIRST_PIECE_MAX: usize = CELL_PAYLOAD_MAX - 2 - 4;
 /// Payload bytes of a continuation cell (after its index and msg_id).
 const CONTINUE_PIECE_MAX: usize = CELL_PAYLOAD_MAX - 1 - 4;
+/// Pieces in the largest relay message; a [`RelayCellCommand::Repair`]
+/// bitmap has a bit for each.
+const MAX_PIECES: usize = 1 + (RELAY_MESSAGE_MAX - FIRST_PIECE_MAX).div_ceil(CONTINUE_PIECE_MAX);
+const _: () = assert!(MAX_PIECES <= 64);
 
 // --- Flow control constants ---
 /// Initial congestion window. Must be > SENDME_INC so the sender can push
@@ -100,6 +104,10 @@ pub struct CircuitTable {
     entries: HashMap<CircuitKey, CircuitAction>,
     /// When each entry last carried a cell (or was installed).
     last_used: HashMap<CircuitKey, Instant>,
+    /// Multi-cell messages we sent back toward each entry's originator (as
+    /// its endpoint, or as the hop answering an EXTEND), for repair. Goes
+    /// with the entry.
+    sent: HashMap<CircuitKey, SentRelay<()>>,
 }
 
 impl CircuitTable {
@@ -107,7 +115,16 @@ impl CircuitTable {
         Self {
             entries: HashMap::new(),
             last_used: HashMap::new(),
+            sent: HashMap::new(),
         }
+    }
+
+    /// The repair cache of messages sent back on entry `key`, if it exists.
+    pub fn sent_mut(&mut self, key: &CircuitKey) -> Option<&mut SentRelay<()>> {
+        if !self.entries.contains_key(key) {
+            return None;
+        }
+        Some(self.sent.entry(*key).or_default())
     }
 
     /// Allocate a random circuit ID for a link where we know whether we initiated it.
@@ -157,6 +174,7 @@ impl CircuitTable {
     /// Remove a circuit entry (teardown).
     pub fn remove(&mut self, key: &CircuitKey) -> Option<CircuitAction> {
         self.last_used.remove(key);
+        self.sent.remove(key);
         self.entries.remove(key)
     }
 
@@ -203,10 +221,12 @@ impl CircuitTable {
             keep
         });
         for (circuit_id, from_peer) in &removed {
-            self.last_used.remove(&CircuitKey {
+            let key = CircuitKey {
                 circuit_id: *circuit_id,
                 from_peer: *from_peer,
-            });
+            };
+            self.last_used.remove(&key);
+            self.sent.remove(&key);
         }
         removed
     }
@@ -319,6 +339,11 @@ pub enum RelayCellCommand {
     /// Reply to `CertRequest`:
     /// `sid(32) || cert_id(32) || total(u32) || offset(u32) || data`.
     CertData = 0x1A,
+    /// The receiver of an incomplete multi-cell message names the pieces it
+    /// has, and the sender resends the rest:
+    /// `stream_id(u16) || msg_id(4) || have(u64)`, bit `i` of `have` set for
+    /// piece `i` held (0 = the first piece).
+    Repair = 0x1B,
 }
 
 impl RelayCellCommand {
@@ -350,6 +375,7 @@ impl RelayCellCommand {
             0x18 => Ok(Self::StreamDataAck),
             0x19 => Ok(Self::CertRequest),
             0x1A => Ok(Self::CertData),
+            0x1B => Ok(Self::Repair),
             _ => Err(Error::Wire(format!("unknown relay cell command: {:#x}", v))),
         }
     }
@@ -524,7 +550,7 @@ fn message_id(command: RelayCellCommand, stream_id: u16, data: &[u8]) -> [u8; 4]
     h.as_bytes()[..4].try_into().unwrap()
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct PartialRelayMessage {
     /// From the first piece, once it arrived.
     head: Option<(RelayCellCommand, usize, Vec<u8>)>,
@@ -532,9 +558,40 @@ struct PartialRelayMessage {
     rest: std::collections::BTreeMap<u8, Vec<u8>>,
     /// Index of the piece flagged last, once it arrived.
     last: Option<u8>,
+    /// When a piece last arrived.
+    last_piece: Instant,
+    /// When a repair was last asked for.
+    asked: Option<Instant>,
+    /// Repairs asked for so far.
+    repairs: u8,
+    /// Someone is watching it to ask for repairs.
+    watched: bool,
 }
 
 impl PartialRelayMessage {
+    fn new(now: Instant) -> Self {
+        Self {
+            head: None,
+            rest: Default::default(),
+            last: None,
+            last_piece: now,
+            asked: None,
+            repairs: 0,
+            watched: false,
+        }
+    }
+
+    /// Bit `i` set for each piece `i` held.
+    fn have(&self) -> u64 {
+        let mut have = self.head.is_some() as u64;
+        for i in self.rest.keys() {
+            if (*i as usize) < 64 {
+                have |= 1 << i;
+            }
+        }
+        have
+    }
+
     fn bytes_held(&self) -> usize {
         self.head.as_ref().map_or(0, |(_, _, b)| b.len()) + self.rest.values().map(Vec::len).sum::<usize>()
     }
@@ -568,16 +625,33 @@ impl PartialRelayMessage {
 /// retransmission fills the gaps of an earlier attempt instead of having to
 /// arrive whole: on a 50% lossy path a four-cell message would otherwise get
 /// through one try in sixteen.
+///
+/// A partial message is repaired: whoever feeds pieces in takes the newly
+/// started ones from [`take_unwatched`](Self::take_unwatched) and asks
+/// [`repair`](Self::repair) what to do about each until it is gone.
 #[derive(Default, Clone)]
 pub struct RelayAssembler {
-    partials: HashMap<(u16, [u8; 4]), PartialRelayMessage>,
+    partials: HashMap<RelaySlot, PartialRelayMessage>,
     /// Insertion order of `partials`, oldest first, for eviction.
-    order: std::collections::VecDeque<(u16, [u8; 4])>,
-    /// Recently completed messages. A retransmission of one is still
-    /// assembled and delivered (its handler answers again: the first answer
-    /// may have been lost), but stray late pieces of one are the first to go
-    /// when room is needed.
-    done: std::collections::VecDeque<(u16, [u8; 4])>,
+    order: std::collections::VecDeque<RelaySlot>,
+    /// Recently completed messages, oldest first. A retransmission of one
+    /// means the sender didn't hear the answer: the message is delivered
+    /// again (its handler answers again) on the first piece that arrives,
+    /// while its content is kept; after that it is assembled afresh. Stray
+    /// late pieces of one are the first to go when room is needed.
+    done: std::collections::VecDeque<DoneRelayMessage>,
+}
+
+/// A multi-cell message's stream id and message id.
+pub type RelaySlot = (u16, [u8; 4]);
+
+#[derive(Clone)]
+struct DoneRelayMessage {
+    slot: RelaySlot,
+    /// Kept for redelivery while young and within [`DONE_RELAY_BYTES`].
+    message: Option<RelayCell>,
+    completed: Instant,
+    delivered: Instant,
 }
 
 /// Messages in reassembly at once, per circuit direction. The oldest goes
@@ -585,6 +659,45 @@ pub struct RelayAssembler {
 const MAX_PARTIAL_RELAY_MESSAGES: usize = 4;
 /// Completed message ids remembered per circuit direction.
 const DONE_RELAY_MESSAGES: usize = 8;
+/// Bytes of completed messages kept for redelivery, per circuit direction.
+const DONE_RELAY_BYTES: usize = 32 * 1024;
+/// How long a completed message is kept for redelivery.
+const DONE_RELAY_TTL: Duration = Duration::from_secs(30);
+/// A retransmission's pieces arrive together: one redelivery per burst.
+const REDELIVER_GAP: Duration = Duration::from_millis(500);
+/// Repairs asked for one message before leaving it to the sender's retry.
+pub const MAX_RELAY_REPAIRS: u8 = 6;
+
+/// What to do next about a partial message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepairStep {
+    /// Completed or dropped: stop watching.
+    Gone,
+    /// Pieces may still be on their way: look again then.
+    Wait(Instant),
+    /// Send this [`RelayCellCommand::Repair`] payload.
+    Ask(Vec<u8>),
+}
+
+/// A `Repair` payload: `stream_id(u16) || msg_id(4) || have(u64)`.
+pub fn repair_payload(slot: RelaySlot, have: u64) -> Vec<u8> {
+    let mut p = Vec::with_capacity(14);
+    p.extend_from_slice(&slot.0.to_be_bytes());
+    p.extend_from_slice(&slot.1);
+    p.extend_from_slice(&have.to_be_bytes());
+    p
+}
+
+/// Parse a `Repair` payload.
+pub fn parse_repair(data: &[u8]) -> Option<(RelaySlot, u64)> {
+    if data.len() != 14 {
+        return None;
+    }
+    let stream_id = u16::from_be_bytes([data[0], data[1]]);
+    let id = <[u8; 4]>::try_from(&data[2..6]).unwrap();
+    let have = u64::from_be_bytes(data[6..14].try_into().unwrap());
+    Some(((stream_id, id), have))
+}
 
 impl std::fmt::Debug for RelayAssembler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -597,9 +710,47 @@ impl RelayAssembler {
         self.partials.is_empty()
     }
 
+    /// Partial messages nobody watches yet; they are marked watched.
+    pub fn take_unwatched(&mut self) -> Vec<RelaySlot> {
+        self.partials
+            .iter_mut()
+            .filter(|(_, p)| !p.watched)
+            .map(|(slot, p)| {
+                p.watched = true;
+                *slot
+            })
+            .collect()
+    }
+
+    /// What to do about the partial message `slot` at `now`: ask for the
+    /// missing pieces once `gap` has passed with nothing arriving and
+    /// `retry` since the last ask (time for its answer to cross the
+    /// circuit), at most [`MAX_RELAY_REPAIRS`] times.
+    pub fn repair(&mut self, slot: RelaySlot, now: Instant, gap: Duration, retry: Duration) -> RepairStep {
+        let Some(p) = self.partials.get_mut(&slot) else {
+            return RepairStep::Gone;
+        };
+        let due = (p.last_piece + gap).max(p.asked.map_or(now, |at| at + retry));
+        if now < due {
+            return RepairStep::Wait(due);
+        }
+        if p.repairs >= MAX_RELAY_REPAIRS {
+            p.watched = false;
+            return RepairStep::Gone;
+        }
+        p.repairs += 1;
+        p.asked = Some(now);
+        RepairStep::Ask(repair_payload(slot, p.have()))
+    }
+
     /// Add a piece. Returns a complete message when this piece finishes one
-    /// (or is a whole single-cell message).
+    /// (or is a whole single-cell message), or redelivers a recently
+    /// completed one whose retransmission this piece starts.
     pub fn push(&mut self, piece: RelayPiece) -> Option<RelayCell> {
+        self.push_at(piece, Instant::now())
+    }
+
+    fn push_at(&mut self, piece: RelayPiece, now: Instant) -> Option<RelayCell> {
         let RelayPiece {
             command,
             stream_id,
@@ -630,20 +781,33 @@ impl RelayAssembler {
         };
         let slot = (stream_id, id);
         if !self.partials.contains_key(&slot) {
+            if let Some(d) = self.done.iter_mut().find(|d| d.slot == slot) {
+                if let Some(message) = &d.message {
+                    if now.saturating_duration_since(d.completed) < DONE_RELAY_TTL {
+                        if now.saturating_duration_since(d.delivered) < REDELIVER_GAP {
+                            return None;
+                        }
+                        d.delivered = now;
+                        return Some(message.clone());
+                    }
+                    d.message = None;
+                }
+            }
             if self.partials.len() >= MAX_PARTIAL_RELAY_MESSAGES {
                 let victim = self
                     .order
                     .iter()
-                    .position(|s| self.done.contains(s))
+                    .position(|s| self.done.iter().any(|d| d.slot == *s))
                     .unwrap_or(0);
                 if let Some(evicted) = self.order.remove(victim) {
                     self.partials.remove(&evicted);
                 }
             }
-            self.partials.insert(slot, PartialRelayMessage::default());
+            self.partials.insert(slot, PartialRelayMessage::new(now));
             self.order.push_back(slot);
         }
         let partial = self.partials.get_mut(&slot).expect("inserted above");
+        partial.last_piece = now;
         if partial.bytes_held() + bytes.len() > RELAY_MESSAGE_MAX {
             return None;
         }
@@ -662,18 +826,114 @@ impl RelayAssembler {
         if message_id(command, stream_id, &buf) != id {
             return None;
         }
-        if !self.done.contains(&slot) {
-            if self.done.len() >= DONE_RELAY_MESSAGES {
-                self.done.pop_front();
-            }
-            self.done.push_back(slot);
-        }
-        Some(RelayCell {
+        let message = RelayCell {
             command,
             stream_id,
             data: buf,
-        })
+        };
+        self.done.retain(|d| d.slot != slot);
+        if self.done.len() >= DONE_RELAY_MESSAGES {
+            self.done.pop_front();
+        }
+        self.done.push_back(DoneRelayMessage {
+            slot,
+            message: Some(message.clone()),
+            completed: now,
+            delivered: now,
+        });
+        // Keep the newest contents within the byte budget.
+        let mut kept = 0;
+        for d in self.done.iter_mut().rev() {
+            let n = d.message.as_ref().map_or(0, |m| m.data.len());
+            if kept + n > DONE_RELAY_BYTES {
+                d.message = None;
+            } else {
+                kept += n;
+            }
+        }
+        Some(message)
     }
+}
+
+/// Multi-cell messages recently sent in one circuit direction, so a
+/// [`RelayCellCommand::Repair`] can be answered with only the missing
+/// pieces. `T` says where they went (a hop index for an initiator).
+#[derive(Debug, Clone)]
+pub struct SentRelay<T> {
+    sent: std::collections::VecDeque<SentRelayMessage<T>>,
+}
+
+#[derive(Debug, Clone)]
+struct SentRelayMessage<T> {
+    slot: RelaySlot,
+    to: T,
+    pieces: Vec<RelayPiece>,
+    at: Instant,
+    repairs_answered: usize,
+}
+
+impl<T> Default for SentRelay<T> {
+    fn default() -> Self {
+        Self { sent: Default::default() }
+    }
+}
+
+/// Multi-cell messages kept per circuit direction for repair.
+const SENT_RELAY_MESSAGES: usize = 4;
+/// How long a sent message can be repaired.
+pub const SENT_RELAY_TTL: Duration = Duration::from_secs(30);
+/// Repairs answered per message: a receiver can't make us resend forever.
+const MAX_REPAIRS_ANSWERED: usize = 2 * MAX_RELAY_REPAIRS as usize;
+
+impl<T: PartialEq + Copy> SentRelay<T> {
+    pub fn is_empty(&self) -> bool {
+        self.sent.is_empty()
+    }
+
+    /// Remember `pieces` (one message) if it took more than one cell.
+    pub fn record(&mut self, to: T, pieces: &[RelayPiece], now: Instant) {
+        let Some(slot) = pieces_slot(pieces) else { return };
+        self.sent
+            .retain(|m| !(m.slot == slot && m.to == to) && now.saturating_duration_since(m.at) < SENT_RELAY_TTL);
+        if self.sent.len() >= SENT_RELAY_MESSAGES {
+            self.sent.pop_front();
+        }
+        self.sent.push_back(SentRelayMessage {
+            slot,
+            to,
+            pieces: pieces.to_vec(),
+            at: now,
+            repairs_answered: 0,
+        });
+    }
+
+    /// The pieces of message `slot` sent to `to` that `have` lacks.
+    pub fn missing(&mut self, to: T, slot: RelaySlot, have: u64, now: Instant) -> Vec<RelayPiece> {
+        let Some(m) = self.sent.iter_mut().find(|m| {
+            m.slot == slot && m.to == to && now.saturating_duration_since(m.at) < SENT_RELAY_TTL
+        }) else {
+            return Vec::new();
+        };
+        if m.repairs_answered >= MAX_REPAIRS_ANSWERED {
+            return Vec::new();
+        }
+        m.repairs_answered += 1;
+        m.pieces
+            .iter()
+            .enumerate()
+            .filter(|(n, _)| have & (1 << n) == 0)
+            .map(|(_, p)| p.clone())
+            .collect()
+    }
+}
+
+/// The slot of a multi-cell message's pieces; `None` for a single cell.
+fn pieces_slot(pieces: &[RelayPiece]) -> Option<RelaySlot> {
+    let first = pieces.first()?;
+    if pieces.len() < 2 || first.data.len() < 6 {
+        return None;
+    }
+    Some((first.stream_id, first.data[2..6].try_into().unwrap()))
 }
 
 /// Compute a digest of DATA cell payload for SENDME authentication.
@@ -716,6 +976,9 @@ pub struct OutboundCircuit {
     pub created_at: Instant,
     /// Multi-cell messages arriving from the circuit's hops.
     pub assembler: RelayAssembler,
+    /// Multi-cell messages sent to the circuit's hops, by hop index, for
+    /// repair.
+    pub sent: SentRelay<usize>,
     /// End-to-end rekeys of the innermost layer.
     pub rekey: LayerRekeyState,
 }
@@ -738,6 +1001,7 @@ impl OutboundCircuit {
             last_activity: Instant::now(),
             created_at: Instant::now(),
             assembler: Default::default(),
+            sent: Default::default(),
             rekey: LayerRekeyState::default(),
         }
     }
@@ -782,12 +1046,26 @@ impl OutboundCircuit {
         relay_cell: &RelayCell,
         hop_index: usize,
     ) -> Result<(PeerId, CircuitId, Vec<[u8; CELL_SIZE]>)> {
-        let cells = relay_cell
-            .pieces()?
+        let pieces = relay_cell.pieces()?;
+        self.sent.record(hop_index, &pieces, Instant::now());
+        let cells = pieces
             .iter()
             .map(|piece| self.layers.seal_to(hop_index, &piece.to_cell()))
             .collect();
         Ok((self.first_hop, self.first_hop_circuit_id, cells))
+    }
+
+    /// Answer a `Repair` from the last hop: the missing pieces of a message
+    /// we sent it, sealed for it. Empty when there is nothing to resend.
+    pub fn repair_cells(&mut self, data: &[u8]) -> (PeerId, CircuitId, Vec<[u8; CELL_SIZE]>) {
+        let last = self.last();
+        let cells = parse_repair(data)
+            .map(|(slot, have)| self.sent.missing(last, slot, have, Instant::now()))
+            .unwrap_or_default()
+            .iter()
+            .map(|piece| self.layers.seal_to(last, &piece.to_cell()))
+            .collect();
+        (self.first_hop, self.first_hop_circuit_id, cells)
     }
 
     /// Send a relay message of any size to the circuit's last hop.
@@ -2123,14 +2401,81 @@ mod tests {
         }
         assert_eq!(out.unwrap().data, cell.data);
         assert!(a.is_empty());
-        // A whole retransmission of a completed message is delivered again:
-        // the sender retries because our answer was lost, and the handler
-        // must get the chance to answer again.
-        let mut again = None;
+        // A retransmission of a completed message is delivered again on its
+        // first piece: the sender retries because our answer was lost, and
+        // the handler must get the chance to answer again. The rest of that
+        // burst doesn't deliver it a third time.
+        let later = Instant::now() + REDELIVER_GAP;
+        assert_eq!(a.push_at(pieces[2].clone(), later).unwrap().data, cell.data);
         for p in &pieces {
-            again = a.push(p.clone()).or(again);
+            assert!(a.push_at(p.clone(), later).is_none());
         }
-        assert_eq!(again.unwrap().data, cell.data);
+        assert!(a.is_empty(), "redelivery holds no partial");
+    }
+
+    #[test]
+    fn partial_messages_ask_for_exactly_what_is_missing() {
+        let (cell, pieces) = pieces_of(1900, 3);
+        let t0 = Instant::now();
+        let (gap, retry) = (Duration::from_millis(300), Duration::from_secs(1));
+        let mut a = RelayAssembler::default();
+        for i in [0, 2] {
+            assert!(a.push_at(pieces[i].clone(), t0).is_none());
+        }
+        let slots = a.take_unwatched();
+        assert_eq!(slots.len(), 1);
+        assert!(a.take_unwatched().is_empty(), "watched once");
+        let slot = slots[0];
+        // Too soon: more pieces may be on their way.
+        assert_eq!(a.repair(slot, t0, gap, retry), RepairStep::Wait(t0 + gap));
+        let RepairStep::Ask(payload) = a.repair(slot, t0 + gap, gap, retry) else { panic!("should ask") };
+        let (asked, have) = parse_repair(&payload).unwrap();
+        assert_eq!(asked, slot);
+        assert_eq!(have, 0b101);
+        // The next ask waits for the answer to cross the circuit.
+        assert_eq!(a.repair(slot, t0 + gap, gap, retry), RepairStep::Wait(t0 + gap + retry));
+
+        // The sender resends only what is missing.
+        let mut sent = SentRelay::<()>::default();
+        sent.record((), &pieces, t0);
+        let resend = sent.missing((), slot, have, t0);
+        assert_eq!(resend.len(), pieces.len() - 2);
+        let mut out = None;
+        for p in resend {
+            out = a.push_at(p, t0 + gap).or(out);
+        }
+        assert_eq!(out.unwrap().data, cell.data);
+        assert_eq!(a.repair(slot, t0 + gap * 9, gap, retry), RepairStep::Gone);
+    }
+
+    #[test]
+    fn repairs_are_bounded_both_ways() {
+        let (_, pieces) = pieces_of(1900, 1);
+        let t0 = Instant::now();
+        let mut a = RelayAssembler::default();
+        a.push_at(pieces[0].clone(), t0);
+        let slot = a.take_unwatched()[0];
+        let mut asks = 0;
+        let mut now = t0;
+        loop {
+            now += Duration::from_secs(5);
+            match a.repair(slot, now, Duration::ZERO, Duration::ZERO) {
+                RepairStep::Ask(_) => asks += 1,
+                RepairStep::Gone => break,
+                RepairStep::Wait(_) => {}
+            }
+        }
+        assert_eq!(asks, MAX_RELAY_REPAIRS as usize);
+        let mut sent = SentRelay::<()>::default();
+        sent.record((), &pieces, t0);
+        let answered = (0..100).filter(|_| !sent.missing((), slot, 0, t0).is_empty()).count();
+        assert_eq!(answered, MAX_REPAIRS_ANSWERED);
+        // Nothing is kept for a single-cell message, or past its lifetime.
+        let (_, one) = pieces_of(10, 1);
+        sent.record((), &one, t0);
+        let mut fresh = SentRelay::<()>::default();
+        fresh.record((), &pieces, t0);
+        assert!(fresh.missing((), slot, 0, t0 + SENT_RELAY_TTL).is_empty());
     }
 
     #[test]

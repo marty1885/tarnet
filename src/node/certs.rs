@@ -26,10 +26,13 @@ const MAX_FETCHES: usize = 16;
 /// How long a failed fetch is remembered, so a stream of references to an
 /// unknown certificate doesn't start a walk each.
 const FAILED_TTL: Duration = Duration::from_secs(30);
-/// Wait for one chunk from a neighbour.
+/// Longest wait for one chunk.
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(10);
+/// First wait for a chunk, before it doubles on each miss (but never below
+/// twice the chunk's airtime on the link it comes over).
+const CHUNK_FIRST_WAIT: Duration = Duration::from_secs(2);
 /// Times a chunk is asked for before the fetch gives up on that source.
-const CHUNK_TRIES: u32 = 3;
+const CHUNK_TRIES: u32 = 5;
 /// The whole fetch from one source (a neighbour or a circuit): a 35 KB
 /// certificate at 1 KB/s, with room to spare. Past it the source is dropped
 /// even if it is still trickling bytes, so it can't hold a fetch permit.
@@ -289,7 +292,24 @@ impl Default for CertFetchState {
     }
 }
 
+/// How long to wait for a chunk after `misses` unanswered asks: doubling
+/// from [`CHUNK_FIRST_WAIT`] (or `floor`, if longer) up to [`CHUNK_TIMEOUT`].
+/// A lost request costs a short wait, not the longest.
+fn chunk_wait(misses: u32, floor: Duration) -> Duration {
+    (CHUNK_FIRST_WAIT.max(floor) * 2u32.pow(misses.min(4))).min(CHUNK_TIMEOUT.max(floor))
+}
+
 impl Node {
+    /// Time to receive one served chunk over the link to `peer`.
+    async fn chunk_airtime(&self, peer: &PeerId) -> Duration {
+        self.links
+            .lock()
+            .await
+            .get(peer)
+            .map(|l| l.message_airtime(SERVE_CHUNK + 128))
+            .unwrap_or_default()
+    }
+
     /// The node's certificate store.
     pub fn certs(&self) -> &CertStore {
         &self.certs
@@ -407,6 +427,7 @@ impl Node {
         let deadline = tokio::time::Instant::now() + FETCH_DEADLINE;
         let mut got = Collect::default();
         let mut misses = 0;
+        let floor = self.chunk_airtime(&peer).await * 2;
         loop {
             let offset = got.offset();
             let key = (peer, r.cert_id, offset);
@@ -417,7 +438,7 @@ impl Node {
                 offset,
             };
             let sent = self.send_to_peer(&peer, &req.to_wire().encode()).await;
-            let wait = deadline.min(tokio::time::Instant::now() + CHUNK_TIMEOUT);
+            let wait = deadline.min(tokio::time::Instant::now() + chunk_wait(misses, floor));
             let chunk = match sent {
                 Ok(()) => tokio::time::timeout_at(wait, rx).await.ok().and_then(|c| c.ok()),
                 Err(_) => None,
@@ -536,6 +557,14 @@ impl Node {
         let deadline = tokio::time::Instant::now() + FETCH_DEADLINE;
         let mut got = Collect::default();
         let mut misses = 0;
+        let via = match end.neighbour() {
+            Some(peer) => Some(peer),
+            None => self.circuits.outbound.lock().await.get(&end.circuit_id()).map(|c| c.first_hop),
+        };
+        let floor = match via {
+            Some(peer) => self.chunk_airtime(&peer).await * 2,
+            None => Duration::ZERO,
+        };
         loop {
             let offset = got.offset();
             let key = (end.neighbour(), end.circuit_id(), r.cert_id, offset);
@@ -548,7 +577,7 @@ impl Node {
             let sent = self
                 .send_cert_cell(end, crate::circuit::RelayCellCommand::CertRequest, &req.to_bytes())
                 .await;
-            let wait = deadline.min(tokio::time::Instant::now() + CHUNK_TIMEOUT);
+            let wait = deadline.min(tokio::time::Instant::now() + chunk_wait(misses, floor));
             let chunk = match sent {
                 Ok(()) => tokio::time::timeout_at(wait, rx).await.ok().and_then(|c| c.ok()),
                 Err(_) => return false,
@@ -658,6 +687,17 @@ mod tests {
         deliver(&waiters, &1, chunk(1, 0, 1));
         assert!(b.try_recv().is_ok());
         assert!(waiters.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn chunk_waits_grow_from_short_and_respect_slow_links() {
+        assert_eq!(chunk_wait(0, Duration::ZERO), CHUNK_FIRST_WAIT);
+        assert_eq!(chunk_wait(1, Duration::ZERO), CHUNK_FIRST_WAIT * 2);
+        assert_eq!(chunk_wait(9, Duration::ZERO), CHUNK_TIMEOUT);
+        // A 4 KiB chunk on a 1 KB/s link: never wait less than it takes.
+        let slow = Duration::from_secs(9);
+        assert_eq!(chunk_wait(0, slow), slow);
+        assert_eq!(chunk_wait(3, slow), CHUNK_TIMEOUT);
     }
 
     #[test]

@@ -4,6 +4,12 @@ use zeroize::Zeroizing;
 /// How long the initiator waits for CircuitCreated, resending CREATE every
 /// `CREATE_RESEND_INTERVAL` meanwhile.
 const CREATE_TIMEOUT: Duration = Duration::from_secs(8);
+/// Least quiet time after a multi-cell message's last piece before its
+/// missing pieces are asked for.
+const REPAIR_GAP_MIN: Duration = Duration::from_millis(300);
+/// Least time between two repair requests for one message: the answer has
+/// to cross the circuit.
+const REPAIR_RETRY_MIN: Duration = Duration::from_secs(1);
 const CREATE_RESEND_INTERVAL: Duration = Duration::from_secs(1);
 /// Floor for one EXTEND step's wait; see [`Node::extend_step_timeout`].
 const EXTEND_STEP_FLOOR: Duration = Duration::from_millis(1500);
@@ -538,14 +544,19 @@ impl Node {
                         // A forwarding hop still recognises TRUNCATE addressed
                         // to it: the initiator uses it to undo an EXTEND whose
                         // reply never came.
+                        // And REPAIR: its EXTENDED reply, sent once it began
+                        // forwarding, may have lost pieces.
                         Peeled::Mine(body) => {
                             drop(table);
-                            if RelayPiece::from_cell(&body)
-                                .is_ok_and(|p| p.command == RelayCellCommand::Truncate)
-                            {
-                                return self.handle_truncate(from, circuit_id).await;
+                            match RelayPiece::from_cell(&body) {
+                                Ok(p) if p.command == RelayCellCommand::Truncate => {
+                                    return self.handle_truncate(from, circuit_id).await;
+                                }
+                                Ok(p) if p.command == RelayCellCommand::Repair && !p.more => {
+                                    return self.answer_repair(from, circuit_id, &p.data).await;
+                                }
+                                _ => return Ok(()),
                             }
-                            return Ok(());
                         }
                     },
                     Some(hop) => {
@@ -585,6 +596,20 @@ impl Node {
                         let decoded = circuit.recv_relay_message(&cell);
                         if decoded.is_ok() {
                             circuit.last_activity = Instant::now();
+                        }
+                        let unwatched = circuit.assembler.take_unwatched();
+                        if !unwatched.is_empty() {
+                            self.watch_outbound_partials(circuit_id, from, unwatched);
+                        }
+                        if let Ok(Some(rc)) = &decoded {
+                            if rc.command == RelayCellCommand::Repair {
+                                let (fh, cid, cells) = circuit.repair_cells(&rc.data);
+                                drop(circuits);
+                                for cell in &cells {
+                                    self.send_to_peer_critical(&fh, &encode_circuit_relay_cell(cid, cell)).await?;
+                                }
+                                return Ok(());
+                            }
                         }
                         drop(circuits);
                         let decoded = match decoded {
@@ -771,18 +796,25 @@ impl Node {
         };
         // Pieces of a larger message are held on the circuit entry, so they
         // go away with the circuit.
-        let relay_cell = {
+        let (relay_cell, unwatched) = {
             let mut table = self.circuits.table.lock().await;
             let Some(CircuitAction::Endpoint { assembler, .. }) = table.lookup_mut(&key) else {
                 return Ok(());
             };
-            match assembler.push(piece) {
-                Some(relay_cell) => relay_cell,
-                None => return Ok(()),
-            }
+            let relay_cell = assembler.push(piece);
+            (relay_cell, assembler.take_unwatched())
+        };
+        if !unwatched.is_empty() {
+            self.watch_endpoint_partials(from, circuit_id, unwatched);
+        }
+        let Some(relay_cell) = relay_cell else {
+            return Ok(());
         };
 
         match relay_cell.command {
+            RelayCellCommand::Repair => {
+                self.answer_repair(from, circuit_id, &relay_cell.data).await
+            }
             RelayCellCommand::Truncate => self.handle_truncate(from, circuit_id).await,
             RelayCellCommand::Extend => {
                 self.handle_extend_at_relay(from, circuit_id, &relay_cell.data)
@@ -854,7 +886,42 @@ impl Node {
             stream_id: 0,
             data: data.to_vec(),
         };
-        for piece in message.pieces()? {
+        let pieces = message.pieces()?;
+        if pieces.len() > 1 {
+            let key = CircuitKey {
+                circuit_id,
+                from_peer: from,
+            };
+            if let Some(sent) = self.circuits.table.lock().await.sent_mut(&key) {
+                sent.record((), &pieces, Instant::now());
+            }
+        }
+        self.send_backward_pieces(from, circuit_id, &pieces).await
+    }
+
+    /// Resend the pieces a `Repair` from the originator says are missing
+    /// from a message we sent back on this circuit.
+    async fn answer_repair(&self, from: PeerId, circuit_id: u32, data: &[u8]) -> Result<()> {
+        let key = CircuitKey {
+            circuit_id,
+            from_peer: from,
+        };
+        let pieces = match crate::circuit::parse_repair(data) {
+            Some((slot, have)) => self
+                .circuits
+                .table
+                .lock()
+                .await
+                .sent_mut(&key)
+                .map(|sent| sent.missing((), slot, have, Instant::now()))
+                .unwrap_or_default(),
+            None => return Ok(()),
+        };
+        self.send_backward_pieces(from, circuit_id, &pieces).await
+    }
+
+    async fn send_backward_pieces(&self, from: PeerId, circuit_id: u32, pieces: &[crate::circuit::RelayPiece]) -> Result<()> {
+        for piece in pieces {
             let encoded = self
                 .seal_backward(circuit_id, from, &piece.to_cell())
                 .await
@@ -862,6 +929,91 @@ impl Node {
             self.send_to_peer_critical(&from, &encoded).await?;
         }
         Ok(())
+    }
+
+    /// How long a partial message waits with nothing arriving before its
+    /// missing pieces are asked for, and between asks, on a circuit whose
+    /// cells come from `neighbour`. A message's pieces are sent back to
+    /// back, so a quiet spell of a few cell times means the rest was lost.
+    async fn repair_timing(&self, neighbour: &PeerId) -> (Duration, Duration) {
+        let airtime = self
+            .links
+            .lock()
+            .await
+            .get(neighbour)
+            .map(|l| l.message_airtime(crate::onion::CELL_SIZE + 4))
+            .unwrap_or_default();
+        let gap = (airtime * 4).max(REPAIR_GAP_MIN);
+        let retry = (airtime * 16).max(REPAIR_RETRY_MIN);
+        (gap, retry)
+    }
+
+    /// Watch partial messages on a circuit we are the endpoint of and ask
+    /// the initiator for their missing pieces.
+    fn watch_endpoint_partials(&self, from: PeerId, circuit_id: u32, slots: Vec<crate::circuit::RelaySlot>) {
+        let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) else { return };
+        for slot in slots {
+            let node = node.clone();
+            tokio::spawn(async move {
+                let key = CircuitKey {
+                    circuit_id,
+                    from_peer: from,
+                };
+                let (gap, retry) = node.repair_timing(&from).await;
+                loop {
+                    let step = match node.circuits.table.lock().await.lookup_mut(&key) {
+                        Some(CircuitAction::Endpoint { assembler, .. }) => {
+                            assembler.repair(slot, Instant::now(), gap, retry)
+                        }
+                        _ => crate::circuit::RepairStep::Gone,
+                    };
+                    match step {
+                        crate::circuit::RepairStep::Gone => break,
+                        crate::circuit::RepairStep::Wait(at) => tokio::time::sleep_until(at.into()).await,
+                        crate::circuit::RepairStep::Ask(payload) => {
+                            if node
+                                .send_endpoint_relay_cell(from, circuit_id, RelayCellCommand::Repair, &payload)
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// Watch partial messages arriving on a circuit we built and ask its
+    /// last hop for their missing pieces.
+    fn watch_outbound_partials(&self, circuit_id: u32, first_hop: PeerId, slots: Vec<crate::circuit::RelaySlot>) {
+        let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) else { return };
+        for slot in slots {
+            let node = node.clone();
+            tokio::spawn(async move {
+                let (gap, retry) = node.repair_timing(&first_hop).await;
+                loop {
+                    let step = match node.circuits.outbound.lock().await.get_mut(&circuit_id) {
+                        Some(c) => c.assembler.repair(slot, Instant::now(), gap, retry),
+                        None => crate::circuit::RepairStep::Gone,
+                    };
+                    match step {
+                        crate::circuit::RepairStep::Gone => break,
+                        crate::circuit::RepairStep::Wait(at) => tokio::time::sleep_until(at.into()).await,
+                        crate::circuit::RepairStep::Ask(payload) => {
+                            if node
+                                .send_circuit_data_cmd(circuit_id, RelayCellCommand::Repair, &payload)
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
     }
 
     /// Handle TRUNCATE at the hop it is addressed to: undo whatever this hop

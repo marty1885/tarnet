@@ -659,10 +659,33 @@ stream is refused ends the attempt.
   message, so a retransmission has the same id: the receiving hop keeps
   pieces by (stream id, msg_id) and fills gaps from retransmissions, checks
   the id on completion, keeps at most 4 partial messages per direction and
-  remembers the last 8 completed ones, delivering a whole retransmission of
-  one again so its handler can repeat a lost answer (wire v10; see
-  [identity v2](identity.md), "Circuits"). Single-cell messages may arrive in
+  remembers the last 8 completed ones (wire v10; see [identity
+  v2](identity.md), "Circuits"). Single-cell messages may arrive in
   between. Messages are capped at 16 KB.
+* **Repair of multi-cell messages** (wire v12). Post-quantum sizes put most
+  control messages over one cell (EXTEND/EXTENDED, STREAM_BEGIN and READY
+  with a signature, INTRODUCE, certificate slices of ~9 cells), and
+  resending a whole message until every cell arrives in one attempt fails
+  on a lossy path. So the receiver asks for what is missing:
+  * `Repair` (relay cell 0x1B) is `stream_id(u16) || msg_id(4) ||
+    have(u64)`, bit `i` of `have` set for each piece `i` held (0 = the first
+    piece; a 16 KB message is 34 pieces). It goes back the way the message
+    came: from an endpoint or extending hop to the initiator, or from the
+    initiator to the hop the message came from (a hop already forwarding
+    still answers a `Repair` for its EXTENDED).
+  * The receiver asks once nothing has arrived for 4 cell airtimes on the
+    link it comes over (at least 300 ms), then at most every 16 cell
+    airtimes (at least 1 s), 6 times in all; after that the sender's own
+    retry is left to finish it.
+  * The sender keeps its last 4 multi-cell messages per circuit direction
+    for 30 s and resends only the missing pieces, answering at most 12
+    `Repair`s per message. The cache goes away with the circuit entry.
+  * A retransmission of a recently completed message (30 s, newest 32 KB
+    per direction) is delivered again on its first piece, at most once per
+    500 ms, so its handler can repeat an answer that was lost without the
+    whole message crossing again. Older ones are assembled afresh.
+  * At 50% loss a 9-cell message completes in two or three round trips;
+    whole-message retries needed every cell in one attempt (one in 512).
 * **Stream message framing.** A stream's channel packet is `kind(u8) ||
   body`: `0` a whole application message, `1` FIN, `2` a fragment
   `msg_id(u16) || index(u16) || count(u16) || bytes` of a message larger than

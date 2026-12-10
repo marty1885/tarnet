@@ -416,7 +416,8 @@ The structure is unchanged ([routing](routing.md), "Onion circuits").
     multi-cell handler answers a repeat idempotently), but stray late pieces
     of one are evicted first when room is needed.
   * At 50% loss, a four-cell message needs about two retransmissions instead
-    of sixteen tries.
+    of sixteen tries. v3 adds receiver-driven repair (`Repair`, relay cell
+    0x1B): see [routing](routing.md), "Repair of multi-cell messages".
 
 ### Tunnels
 
@@ -769,7 +770,9 @@ No wire change.
     signing key before the certificate's roots are.
 * **Slow links** (local policy). Very slow links (around 2 KB/s) are no
   longer a target, and their end-to-end test was removed. What remains:
-  * certificates are served in 4 KiB chunks with 10 s per chunk;
+  * certificates are served in 4 KiB chunks; a fetcher waits 2 s for a
+    chunk (at least twice its airtime on the link), doubling on each miss up
+    to 10 s, 5 tries per chunk within 60 s;
   * a TNS lookup asks one label lane first and waits for replies still
     arriving (see [TNS](tns.md));
   * DHT searches cancel their walks when they end;
