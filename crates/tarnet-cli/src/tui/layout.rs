@@ -547,7 +547,7 @@ fn peer_items(app: &App, inner: usize) -> Vec<ListItem<'static>> {
                 Span::styled(format!("{:>8}", link.map_or("-".into(), |l| format_rtt(l.rtt_us))), muted()),
             ];
             if show_transport {
-                if let Some(l) = link {
+                if let Some(l) = link.filter(|l| l.state == "active") {
                     spans.push(Span::styled(
                         format!("  {}", truncate(&l.transport, inner.saturating_sub(id_w + 13))),
                         fg(ACCENT),
@@ -564,6 +564,32 @@ fn node_details(app: &App, width: usize, lines: &mut Vec<Line<'static>>) {
         lines.push(note("Waiting for daemon status…"));
         return;
     };
+    if let Some(peer) = app.sorted_peers().get(app.selected) {
+        lines.push(section("Selected peer"));
+        lines.push(kv_fit("Peer ID", &peer.peer_id.to_string(), width));
+        for (label, state) in [("Active", "active"), ("Standby", "standby")] {
+            let mut transports: Vec<_> = peer
+                .links
+                .iter()
+                .filter(|link| link.state == state)
+                .map(|link| link.transport.as_str())
+                .collect();
+            transports.sort_unstable();
+            transports.dedup();
+            if transports.is_empty() {
+                lines.push(kv(label, "None"));
+            } else {
+                for (index, transport) in transports.into_iter().enumerate() {
+                    lines.push(kv_fit(if index == 0 { label } else { "" }, transport, width));
+                }
+            }
+        }
+        let mut links: Vec<_> = peer.links.iter().collect();
+        links.sort_by_key(|link| (link.state != "active", link.transport.as_str(), link.link_id));
+        link_table(&links, width, lines);
+        lines.push(blank());
+    }
+
     lines.push(section("This node"));
     lines.push(kv_fit("Peer ID", &s.peer_id.to_string(), width));
     lines.push(kv("Uptime", format_uptime(s.uptime_secs)));
@@ -592,15 +618,6 @@ fn node_details(app: &App, width: usize, lines: &mut Vec<Line<'static>>) {
     lines.push(section("DHT"));
     lines.push(kv("Records", format!("{} under {} keys", s.dht.stored_records, s.dht.stored_keys)));
     lines.push(kv("Watches", format!("{} local · {} remote", s.dht.local_watches, s.dht.remote_watches)));
-
-    if let Some(peer) = app.sorted_peers().get(app.selected) {
-        lines.push(blank());
-        lines.push(section("Selected peer"));
-        lines.push(kv_fit("Peer ID", &peer.peer_id.to_string(), width));
-        let mut links: Vec<_> = peer.links.iter().collect();
-        links.sort_by_key(|l| l.state != "active");
-        link_table(&links, width, lines);
-    }
 }
 
 // ── Identities ──

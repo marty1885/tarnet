@@ -44,6 +44,14 @@ tarnet-client = { path = "crates/tarnet-client" }
 [features]
 default = ["mainline-bootstrap"]
 mainline-bootstrap = ["mainline", "sha1_smol"]
+bluetooth = ["dep:bluer", "dep:dbus", "dep:tempfile"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bluer = { version = "0.17.4", features = ["bluetoothd", "l2cap"], optional = true }
+dbus = { version = "0.9", features = ["vendored"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tempfile = { version = "3", optional = true }
 
 # The post-quantum primitives are unusably slow unoptimised; tests generate
 # many identities.

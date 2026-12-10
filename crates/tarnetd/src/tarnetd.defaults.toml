@@ -38,6 +38,11 @@ path = "/tarnet"
 # is not advertised — only usable via explicit --connect ws://... bootstrap.
 # public_url = "wss://relay.example.com/tarnet"
 
+[transport.bluetooth]
+# Enable Bluetooth LE peer links alongside other transports (macOS and Linux).
+# Included by default in macOS and Linux builds.
+enabled = true
+
 [core]
 # Maximum number of inbound (responder) links. 0 = unlimited.
 max_inbound = 128

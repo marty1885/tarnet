@@ -958,6 +958,11 @@ async fn fetch_records(node: &Node, zone: &ServiceId, label: &str) -> Vec<TnsRec
         if cache.accept_version(*zone, label, sequence) {
             let ttl = expires.saturating_duration_since(Instant::now());
             if !ttl.is_zero() {
+                let ttl = if label == "@" && records.is_empty() {
+                    ttl.min(NEGATIVE_CACHE_TTL)
+                } else {
+                    ttl
+                };
                 cache.insert(*zone, label.to_string(), records.clone(), ttl);
                 return records;
             }
@@ -1269,6 +1274,7 @@ pub(crate) async fn refresh_zone_except(node: &Node, zone_keypair: &Keypair, ski
     let _guard = node.zone_publication.lock().await;
     let sid = zone_keypair.identity.service_id();
     let (map, sequence) = node.zone_signing_snapshot(&sid).await;
+    let missing_apex = !map.is_empty() && !map.contains_key("@") && skip != Some("@");
     // A rooted zone's descriptor is its certificate: skip it while the copy
     // out there is fresh. A throwaway's is small and always refreshed.
     let mut result = Ok(());
@@ -1291,6 +1297,14 @@ pub(crate) async fn refresh_zone_except(node: &Node, zone_keypair: &Keypair, ski
             if result.is_ok() {
                 result = Err(error);
             }
+        }
+    }
+    // Terminal delegations check the target zone's apex. A signed empty set
+    // avoids a DHT timeout. Publish it after the zone's explicit records.
+    if missing_apex && result.is_ok() {
+        let empty = serialize_record_set(&[]);
+        if let Err(e) = publish_label_snapshot(node, zone_keypair, "@", empty, sequence, false).await {
+            log::debug!("Could not publish empty TNS apex for {:?}: {}", sid, e);
         }
     }
     result
@@ -1444,6 +1458,29 @@ mod tests {
         assert!(refresh_zone(&node, &owner).await.is_err());
         assert!(!node.dht_held(&crate::dht::zone_key(&sid)).await.is_empty());
         assert_eq!(held_label(&node, &owner, "b").await, expected);
+    }
+
+    #[tokio::test]
+    async fn refreshed_zone_without_apex_resolves_delegation_promptly() {
+        let node = Node::new(Keypair::generate());
+        let home_sid = node.default_service_id().await;
+        let home = node.keypair_for_service(&home_sid).await.unwrap();
+        let owner = Keypair::generate_throwaway();
+        let sid = owner.identity.service_id();
+        let delegation = vec![TnsRecord::Zone(sid)];
+        publish(&node, &home, "miku", &delegation).await.unwrap();
+        node.zone_published_update(
+            &sid,
+            "www",
+            Some(serialize_record_set(&[TnsRecord::Text("present".into())])),
+        )
+        .await;
+        refresh_zone(&node, &owner).await.unwrap();
+
+        let answer = tokio::time::timeout(Duration::from_secs(2), resolve_name(&node, "miku"))
+            .await
+            .expect("the signed empty apex should avoid the DHT deadline");
+        assert!(matches!(answer, TnsResolution::Records(records) if records == delegation));
     }
 
     #[tokio::test]
@@ -2967,6 +3004,7 @@ mod tests {
             let serving = ServiceId::from_signing_pubkey(&[0x77; 32]);
 
             publish(&node, &friend, "@", &[TnsRecord::VHost(serving)]).await.unwrap();
+            refresh_zone(&node, &friend).await.unwrap();
             publish(&node, &me, "friend", &[TnsRecord::Zone(friend_id)]).await.unwrap();
 
             match resolve_name(&node, "friend").await {

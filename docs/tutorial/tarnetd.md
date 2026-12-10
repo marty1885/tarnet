@@ -30,6 +30,9 @@ enabled = true   # NAT traversal via WebRTC
 
 [transport.ws]
 enabled = false  # WebSocket (useful behind reverse proxies)
+
+[transport.bluetooth]
+enabled = true   # Bluetooth LE alongside other transports (macOS and Linux)
 ```
 
 **Bootstrap:**

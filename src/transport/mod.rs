@@ -1,3 +1,5 @@
+#[cfg(all(feature = "bluetooth", any(target_os = "linux", target_os = "macos")))]
+pub mod bluetooth;
 pub mod firewall;
 pub(crate) mod metered;
 pub mod tcp;

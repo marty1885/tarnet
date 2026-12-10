@@ -24,5 +24,6 @@ mdns-sd = "0.11"
 rand = "0.8"
 
 [features]
-default = ["mainline-bootstrap"]
+default = ["mainline-bootstrap", "bluetooth"]
 mainline-bootstrap = ["tarnet/mainline-bootstrap"]
+bluetooth = ["tarnet/bluetooth"]

@@ -96,10 +96,6 @@ const KEEPALIVE_DEAD_TIMEOUT: Duration = Duration::from_secs(180);
 /// the handshake is dropped: the initiator gave up
 /// (its handshake times out after 30s), the link only black-holes traffic.
 const UNCONFIRMED_LINK_TIMEOUT: Duration = Duration::from_secs(60);
-/// Maximum random padding bytes added to each heartbeat. The padding size
-/// is drawn uniformly from [0, this] so heartbeat packets don't form a
-/// fingerprintable fixed-size class on the wire.
-const HEARTBEAT_MAX_PADDING: usize = 256;
 /// Maximum messages waiting for one circuit's FIFO worker.  A peer that can
 /// outpace circuit processing must not be able to grow memory without bound.
 const CIRCUIT_QUEUE_SIZE: usize = 256;
@@ -1568,20 +1564,12 @@ impl Node {
 
                 for (peer, link_id, link) in due {
                     if reported.contains(&(peer, link_id)) { continue; }
-                    use rand::RngCore;
-                    let pad_len = {
-                        use rand::Rng;
-                        rand::thread_rng().gen_range(0..=HEARTBEAT_MAX_PADDING)
-                    };
-                    let mut padding = vec![0u8; pad_len];
-                    rand::thread_rng().fill_bytes(&mut padding);
                     let ka_msg = KeepaliveMsg {
                         ping_id: Some(rand::random()),
                         probe_nonce: Some(rand::random()),
-                        padding,
+                        padding: Vec::new(),
                     };
-                    let encoded = ka_msg.to_wire().encode();
-                    let _ = link.send_deferred(&encoded).await;
+                    let _ = link.send_keepalive(ka_msg).await;
                 }
                 let at = {
                     let links = hb_links.lock().await;
@@ -3033,13 +3021,14 @@ async fn discovery_single_peer(
                             connect_addr,
                             addr
                         );
+                        let registered_link = Arc::downgrade(&link);
                         let _ = event_tx.send(NodeEvent::LinkUp(remote, link)).await;
 
                         backoff = INITIAL_BACKOFF;
 
                         loop {
                             tokio::time::sleep(Duration::from_secs(5)).await;
-                            if !links.lock().await.contains_key(&remote) {
+                            if !links.lock().await.contains_link(&remote, &registered_link) {
                                 log::info!("Discovery link to {:?} lost, reconnecting...", remote);
                                 break;
                             }
@@ -3136,10 +3125,9 @@ async fn bootstrap_single_peer(
     let mut first_attempt = true;
 
     loop {
-        // Try TCP first (handles mainline: prefix and regular addresses)
-        let tcp_result = resolve_bootstrap_addr(&addr);
+        let resolved = resolve_bootstrap_addr(&addr);
 
-        if let Some(connect_addr) = tcp_result {
+        if let Some(connect_addr) = resolved {
             match discovery.connect(&connect_addr).await {
                 Ok(transport) => {
                     match PeerLink::initiator(transport, &identity, None).await {
@@ -3147,6 +3135,7 @@ async fn bootstrap_single_peer(
                             let link = Arc::new(link);
                             let remote = link.remote_peer();
                             log::info!("Bootstrap connected to {:?} via {}", remote, addr);
+                            let registered_link = Arc::downgrade(&link);
                             let _ = event_tx.send(NodeEvent::LinkUp(remote, link)).await;
 
                             backoff = INITIAL_BACKOFF;
@@ -3155,7 +3144,7 @@ async fn bootstrap_single_peer(
                             // Wait until this link drops, then retry
                             loop {
                                 tokio::time::sleep(Duration::from_secs(5)).await;
-                                if !links.lock().await.contains_key(&remote) {
+                                if !links.lock().await.contains_link(&remote, &registered_link) {
                                     log::info!(
                                         "Bootstrap link to {:?} lost, reconnecting...",
                                         remote

@@ -468,6 +468,16 @@ impl LinkTable {
             .unwrap_or(false)
     }
 
+    /// Check whether a particular connection is still registered for this peer.
+    pub(crate) fn contains_link(&self, peer: &PeerId, link: &std::sync::Weak<PeerLink>) -> bool {
+        self.peers.get(peer).is_some_and(|transport| {
+            transport
+                .links
+                .values()
+                .any(|entry| std::ptr::eq(Arc::as_ptr(&entry.link), link.as_ptr()))
+        })
+    }
+
     /// Get all connected peer IDs.
     pub fn keys(&self) -> impl Iterator<Item = &PeerId> {
         self.peers.keys()
@@ -1110,11 +1120,14 @@ mod tests {
         let peer = link_a.remote_peer();
 
         let mut table = LinkTable::new();
+        let outbound = Arc::downgrade(&link_a);
         let (id_a, _) = table.insert(peer, link_a);
         let (_id_b, _) = table.insert(peer, link_b.clone());
 
+        assert!(table.contains_link(&peer, &outbound));
         // Remove first link — second should take over
         assert_eq!(table.remove_link(&peer, id_a), Removed::Link);
+        assert!(!table.contains_link(&peer, &outbound));
         assert!(table.get(&peer).is_some());
         assert!(Arc::ptr_eq(table.get(&peer).unwrap(), &link_b));
     }

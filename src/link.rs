@@ -47,6 +47,7 @@ const SLOW_LINK_BPS: u64 = 100_000;
 /// Maximum time a deferred (non-critical) message waits before being flushed,
 /// even if no high-priority message arrives to share its frame.
 const DEFERRED_FLUSH_MS: u64 = 30;
+const KEEPALIVE_MAX_PADDING: usize = 256;
 
 const TAG_SIZE: usize = 16;
 const SEQ_SIZE: usize = 8;
@@ -1505,19 +1506,26 @@ impl PeerLink {
         if !self.rtt.lock().unwrap().allow_reply(now) {
             return;
         }
-        use rand::Rng;
-        let padding = {
-            let mut rng = rand::thread_rng();
-            let mut padding = vec![0; rng.gen_range(0..=256)];
-            rng.fill_bytes(&mut padding);
-            padding
-        };
         let pong = crate::wire::KeepaliveMsg {
             ping_id: None,
             probe_nonce: ka.probe_nonce,
-            padding,
+            padding: Vec::new(),
         };
-        let _ = self.send_deferred(&pong.to_wire().encode()).await;
+        let _ = self.send_keepalive(pong).await;
+    }
+
+    pub(crate) async fn send_keepalive(&self, mut message: crate::wire::KeepaliveMsg) -> Result<()> {
+        // Bluetooth frames are already padded by the link layer. Extra
+        // keepalive padding can force a second frame onto a slow radio.
+        if self.transport_name() == "bluetooth" {
+            message.padding.clear();
+        } else {
+            use rand::Rng;
+            let mut rng = rand::thread_rng();
+            message.padding.resize(rng.gen_range(0..=KEEPALIVE_MAX_PADDING), 0);
+            rng.fill_bytes(&mut message.padding);
+        }
+        self.send_deferred(&message.to_wire().encode()).await
     }
 
     /// Reject a message the link can't carry.
@@ -2414,6 +2422,7 @@ mod tests {
         /// Sizes of the frames sent, dropped or not.
         sizes: Arc<std::sync::Mutex<Vec<usize>>>,
         bps: Option<u64>,
+        name: &'static str,
     }
 
     fn lossy_pair(drop_a: &[usize], drop_b: &[usize]) -> (LossyMem, LossyMem) {
@@ -2426,6 +2435,7 @@ mod tests {
             sent: Default::default(),
             sizes: Default::default(),
             bps: None,
+            name: "lossy-mem",
         };
         (mk(tx_a, rx_b, drop_a), mk(tx_b, rx_a, drop_b))
     }
@@ -2452,7 +2462,7 @@ mod tests {
             false
         }
         fn name(&self) -> &'static str {
-            "lossy-mem"
+            self.name
         }
         fn bandwidth_hint(&self) -> Option<u64> {
             self.bps
@@ -2500,6 +2510,36 @@ mod tests {
         assert_eq!(&frame[..SEQ_SIZE], &1u64.to_be_bytes(), "seq travels in clear");
         frame[SEQ_SIZE - 1] = 5; // claim another seq
         assert!(responder.decrypt(&frame).is_err());
+    }
+
+    #[tokio::test]
+    async fn bluetooth_keepalive_uses_one_frame_in_each_direction() {
+        let (mut a, mut b) = lossy_pair(&[], &[]);
+        a.name = "bluetooth";
+        b.name = "bluetooth";
+        a.bps = Some(512);
+        b.bps = Some(512);
+        let sent_a = SentLog::of(&a);
+        let sent_b = SentLog::of(&b);
+        let (initiator, responder) = handshake_over(a, b).await;
+        let before = (sent_a.count(), sent_b.count());
+
+        initiator
+            .send_keepalive(crate::wire::KeepaliveMsg {
+                ping_id: Some(1),
+                probe_nonce: Some([3; 16]),
+                padding: vec![0; KEEPALIVE_MAX_PADDING],
+            })
+            .await
+            .unwrap();
+        let ping = WireMessage::decode(&recv_good(&responder).await).unwrap();
+        let ping = crate::wire::KeepaliveMsg::from_bytes(&ping.payload).unwrap();
+        responder.handle_keepalive(&ping).await;
+        let pong = WireMessage::decode(&recv_good(&initiator).await).unwrap();
+        let pong = crate::wire::KeepaliveMsg::from_bytes(&pong.payload).unwrap();
+        assert!(pong.ping_id.is_none());
+        assert_eq!(pong.probe_nonce, ping.probe_nonce);
+        assert_eq!((sent_a.count(), sent_b.count()), (before.0 + 1, before.1 + 1));
     }
 
     #[tokio::test]

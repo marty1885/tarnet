@@ -93,6 +93,36 @@ $ tarnet tarify ssh alice
 
 See the [tutorial](docs/tutorial/) for the full guide.
 
+## Bluetooth LE
+
+macOS and Linux builds enable Bluetooth LE by default. Install with
+`cargo install --path crates/tarnetd --locked`. On macOS, the build uses
+the Swift compiler from the Xcode command-line tools. Core Bluetooth is
+linked into `tarnetd`, and the daemon runs its Bluetooth workers by
+relaunching itself. Linux uses BlueZ to advertise and kernel L2CAP sockets
+for peer traffic.
+
+Use `--no-bluetooth` or set `enabled = false` under `[transport.bluetooth]`
+to turn it off. Bluetooth runs alongside the other peer transports. Either
+node can advertise and accept links while initiating outbound links from
+its configured bootstrap addresses.
+
+- **Dial from Linux.** Use `bt://AA:BB:CC:DD:EE:FF` for a peer's public LE
+  address, or append `/random` for a random address. Append `/0xPSM` to specify
+  the channel, for example `bt://AA:BB:CC:DD:EE:FF/random/0xc0`.
+  Linux listeners use `0x81` by default. macOS logs its assigned PSM at
+  startup and includes it in the advertised name, such as `TN-c0`.
+- **Dial from macOS.** Use `bt://auto` for the first nearby Tarnet
+  advertisement or `bt://PERIPHERAL-UUID` to select the Core Bluetooth
+  UUID logged during discovery. Append `/0xPSM` if specifying the channel
+  manually. macOS may ask for Bluetooth permission.
+
+For an isolated radio test, start both daemons with fresh configuration
+directories and add `--no-tcp --no-ws --no-webrtc --no-mdns --no-mainline`.
+Check that `tarnet status` shows an active `bluetooth` link. Use
+`tarnet listen --port radio-test` on one peer and
+`tarnet connect <service-id> --port radio-test` on the other to exchange messages.
+
 ## Interactive dashboard
 
 Run `tarnet tui` on a machine with a running `tarnetd`. The interface uses Ratatui with Crossterm for terminal input. It shows the node's identities, local service configuration files, TNS labels, and live name resolution in one terminal. Use `--socket` or `--data-dir` for a nondefault daemon socket and `--services-dir` if the daemon uses a custom exposure directory.

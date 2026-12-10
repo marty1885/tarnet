@@ -114,8 +114,10 @@ impl WebRtcConnector {
             Some(Duration::from_secs(30)), // failed_timeout (default 25s)
             Some(Duration::from_secs(5)),  // keep_alive_interval (default 2s)
         );
-        setting_engine.set_host_acceptance_min_wait(Some(Duration::from_secs(3)));
-        setting_engine.set_srflx_acceptance_min_wait(Some(Duration::from_secs(3)));
+        // ICE's UDP bind path has no interface scope for link-local IPv6.
+        setting_engine.set_ip_filter(Box::new(|ip| {
+            !matches!(ip, std::net::IpAddr::V6(ip) if ip.is_unicast_link_local())
+        }));
 
         let api = APIBuilder::new()
             .with_media_engine(media_engine)

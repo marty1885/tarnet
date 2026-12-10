@@ -32,6 +32,7 @@ pub struct TransportConfig {
     pub tcp: TcpConfig,
     pub webrtc: WebRtcConfig,
     pub ws: WsConfig,
+    pub bluetooth: BluetoothConfig,
 }
 
 impl Default for TransportConfig {
@@ -40,6 +41,21 @@ impl Default for TransportConfig {
             tcp: TcpConfig::default(),
             webrtc: WebRtcConfig::default(),
             ws: WsConfig::default(),
+            bluetooth: BluetoothConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct BluetoothConfig {
+    pub enabled: bool,
+}
+
+impl Default for BluetoothConfig {
+    fn default() -> Self {
+        Self {
+            enabled: cfg!(all(feature = "bluetooth", any(target_os = "linux", target_os = "macos"))),
         }
     }
 }
@@ -199,6 +215,8 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
 /// CLI flag overrides. `None` means "not specified, use config/default".
 #[derive(Debug, Default)]
 pub struct CliOverrides {
+    pub bluetooth: Option<bool>,
+    pub no_tcp: bool,
     pub listen: Option<Vec<String>>,
     pub bootstrap: Option<Vec<String>>,
     pub discovery: Option<Vec<String>>,
@@ -230,6 +248,8 @@ pub struct CliOverrides {
 #[derive(Debug)]
 #[allow(dead_code)]
 pub struct ResolvedConfig {
+    pub bluetooth: bool,
+    pub ws_connector: bool,
     pub listen_addrs: Vec<String>,
     pub bootstrap: Vec<String>,
     pub discovery: Vec<String>,
@@ -319,20 +339,26 @@ pub fn resolve(
     });
 
     ResolvedConfig {
-        listen_addrs: cli.listen.unwrap_or(config.transport.tcp.listen),
+        bluetooth: cli.bluetooth.unwrap_or(config.transport.bluetooth.enabled),
+        ws_connector: cli.ws_enabled != Some(false),
+        listen_addrs: if cli.no_tcp {
+            Vec::new()
+        } else {
+            cli.listen.unwrap_or(config.transport.tcp.listen)
+        },
         bootstrap: cli.bootstrap.unwrap_or(config.bootstrap.peers),
         discovery: cli.discovery.unwrap_or(config.bootstrap.discovery),
         mainline: cli.mainline.unwrap_or(config.bootstrap.mainline),
         webrtc_enabled: !cli.no_webrtc && config.transport.webrtc.enabled,
         webrtc_stun,
         tcp_stun,
-        tcp_advertise,
+        tcp_advertise: !cli.no_tcp && tcp_advertise,
         tcp_public_addr,
         ws_enabled,
         ws_listen,
         ws_path,
-        ws_public_url,
-        mdns: !cli.no_mdns && config.bootstrap.mdns,
+        ws_public_url: if cli.ws_enabled == Some(false) { None } else { ws_public_url },
+        mdns: !cli.no_tcp && !cli.no_mdns && config.bootstrap.mdns,
         socks_enabled: !cli.no_socks && config.socks.enabled,
         socks_bind: cli.socks_bind.unwrap_or(config.socks.bind),
         socks_allow_clearnet: cli
@@ -377,6 +403,30 @@ pub fn write_defaults_file(config_dir: &Path) {
             "Failed to write defaults reference to {}: {}",
             path.display(),
             e
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bluetooth_can_be_disabled_in_config_and_overridden_on_the_command_line() {
+        let path = Path::new("/tmp");
+        let config = || toml::from_str("[transport.bluetooth]\nenabled = false").unwrap();
+        assert!(!resolve(path, path, config(), CliOverrides::default()).bluetooth);
+        assert!(
+            resolve(
+                path,
+                path,
+                config(),
+                CliOverrides {
+                    bluetooth: Some(true),
+                    ..Default::default()
+                },
+            )
+            .bluetooth
         );
     }
 }

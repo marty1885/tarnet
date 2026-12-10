@@ -73,8 +73,33 @@ impl MdnsDials {
 /// How long one mDNS address gets to accept a TCP connection.
 const MDNS_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+fn main() {
+    #[cfg(all(target_os = "macos", feature = "bluetooth"))]
+    {
+        use std::ffi::{c_char, CString};
+        use std::os::unix::ffi::OsStrExt;
+
+        extern "C" {
+            fn tarnet_bluetooth_main(mode: *const c_char, value: *const c_char);
+        }
+
+        let mut args = std::env::args_os().skip(1);
+        if args.next().as_deref() == Some(tarnet::transport::bluetooth::CHILD_MODE.as_ref()) {
+            let Some((mode, value)) = args.next().zip(args.next()) else {
+                std::process::exit(2);
+            };
+            let mode = CString::new(mode.as_bytes()).expect("OS argument contains no NUL");
+            let value = CString::new(value.as_bytes()).expect("OS argument contains no NUL");
+            // Both C strings remain valid for the Swift entry point's lifetime.
+            unsafe { tarnet_bluetooth_main(mode.as_ptr(), value.as_ptr()) };
+            return;
+        }
+    }
+    run();
+}
+
 #[tokio::main]
-async fn main() {
+async fn run() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let args: Vec<String> = std::env::args().collect();
@@ -115,6 +140,26 @@ async fn main() {
 
     let opts = config::resolve(&data_dir, &config_dir, cfg, cli);
 
+    let bluetooth: Option<Box<dyn tarnet::transport::Discovery>> = if opts.bluetooth {
+        #[cfg(all(feature = "bluetooth", any(target_os = "linux", target_os = "macos")))]
+        {
+            match tarnet::transport::bluetooth::BluetoothDiscovery::open().await {
+                Ok(discovery) => Some(Box::new(discovery)),
+                Err(error) => {
+                    log::warn!("Bluetooth unavailable: {error}");
+                    None
+                }
+            }
+        }
+        #[cfg(not(all(feature = "bluetooth", any(target_os = "linux", target_os = "macos"))))]
+        {
+            log::warn!("Bluetooth requires a macOS or Linux build with the bluetooth feature");
+            None
+        }
+    } else {
+        None
+    };
+
     let identity = load_or_generate_identity(&opts.identity_path);
     let db = Arc::new(StateDb::open(&opts.state_path).unwrap_or_else(|e| {
         eprintln!(
@@ -149,10 +194,20 @@ async fn main() {
         log::warn!("landmark = \"always\" on a node that doesn't qualify by default");
     }
 
-    let tcp_discovery = TcpDiscovery::bind(&opts.listen_addrs)
-        .await
-        .expect("Failed to bind TCP");
-    let local_addrs = tcp_discovery.local_addrs().to_vec();
+    let tcp_discovery = if opts.listen_addrs.is_empty() {
+        None
+    } else {
+        Some(
+            TcpDiscovery::bind(&opts.listen_addrs)
+                .await
+                .expect("Failed to bind TCP"),
+        )
+    };
+    let local_addrs = tcp_discovery
+        .as_ref()
+        .map(|discovery| discovery.local_addrs())
+        .unwrap_or_default()
+        .to_vec();
 
     // Enable mainline DHT bootstrap announcing if requested
     #[cfg(feature = "mainline-bootstrap")]
@@ -448,8 +503,9 @@ async fn main() {
         }
     });
 
-    // Build composite discovery (TCP + optional WS listener + always WS connector)
-    let discovery: Box<dyn tarnet::transport::Discovery> = if opts.ws_enabled {
+    let mut discoveries: Vec<Box<dyn tarnet::transport::Discovery>> =
+        bluetooth.into_iter().collect();
+    if opts.ws_enabled {
         let ws_discovery =
             tarnet::transport::ws::WsDiscovery::bind(&opts.ws_listen, opts.ws_path.clone())
                 .await
@@ -459,18 +515,14 @@ async fn main() {
             ws_discovery.local_addr(),
             ws_discovery.path(),
         );
-        // WS first so connect() dispatches ws:// URLs before TCP tries them
-        Box::new(MultiDiscovery::new(vec![
-            Box::new(ws_discovery),
-            Box::new(tcp_discovery),
-        ]))
-    } else {
-        // No WS listener, but outbound ws:// / wss:// connects still work
-        Box::new(MultiDiscovery::new(vec![
-            Box::new(tarnet::transport::ws::WsConnector::new()),
-            Box::new(tcp_discovery),
-        ]))
-    };
+        discoveries.push(Box::new(ws_discovery));
+    } else if opts.ws_connector {
+        discoveries.push(Box::new(tarnet::transport::ws::WsConnector::new()));
+    }
+    if let Some(tcp_discovery) = tcp_discovery {
+        discoveries.push(Box::new(tcp_discovery));
+    }
+    let discovery = Box::new(MultiDiscovery::new(discoveries));
 
     // Run the overlay node (blocking)
     if let Err(e) = node.run(discovery, opts.bootstrap, opts.discovery).await {
@@ -613,6 +665,15 @@ fn parse_cli(args: &[String]) -> (Option<PathBuf>, Option<PathBuf>, CliOverrides
                 i += 1;
                 listen_addrs.push(next_arg(i, "--listen").clone());
             }
+            "--no-tcp" => {
+                cli.no_tcp = true;
+            }
+            "--bluetooth" => {
+                cli.bluetooth = Some(true);
+            }
+            "--no-bluetooth" => {
+                cli.bluetooth = Some(false);
+            }
             "--identity" => {
                 i += 1;
                 cli.identity = Some(PathBuf::from(next_arg(i, "--identity")));
@@ -627,6 +688,9 @@ fn parse_cli(args: &[String]) -> (Option<PathBuf>, Option<PathBuf>, CliOverrides
             }
             "--mainline" => {
                 cli.mainline = Some(true);
+            }
+            "--no-mainline" => {
+                cli.mainline = Some(false);
             }
             "--stun" => {
                 i += 1;
@@ -756,15 +820,21 @@ fn print_usage() {
     eprintln!("  --data-dir <dir>        Data directory (default: $XDG_DATA_HOME/tarnet)");
     eprintln!("  --config-dir <dir>      Config directory (default: $XDG_CONFIG_HOME/tarnet)");
     eprintln!("  --listen <addr>         TCP listen address (repeatable; default: 0.0.0.0:7946)");
+    eprintln!("  --no-tcp                Disable direct TCP peer links");
+    eprintln!("  --bluetooth             Enable Bluetooth LE peer links (default on macOS and Linux)");
+    eprintln!("  --no-bluetooth          Disable Bluetooth LE peer links");
     eprintln!("  --identity <file>       Identity key file (default: <data-dir>/identity.key)");
     eprintln!(
         "  --state <file>          Persistent SQLite state DB (default: <data-dir>/state.sqlite3)"
     );
     eprintln!("  --bootstrap <uri>       Bootstrap peer transport URI (repeatable):");
-    eprintln!("                            tcp://host:port  wss://host/path  ws://host/path");
+    eprintln!(
+        "                            tcp://host:port  wss://host/path  ws://host/path  bt://peer"
+    );
     eprintln!("  --discovery <uri>       Discover peers via resolution protocol (repeatable):");
     eprintln!("                            mainline:<hex>");
     eprintln!("  --mainline              Announce on BitTorrent mainline DHT for remote bootstrap");
+    eprintln!("  --no-mainline           Disable BitTorrent mainline DHT announcements");
     eprintln!("  --advertise-tcp         Advertise TCP address in hello records (default: off)");
     eprintln!(
         "  --stun <url>            Override STUN server (repeatable; applies to TCP and WebRTC)"

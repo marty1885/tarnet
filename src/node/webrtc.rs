@@ -444,7 +444,15 @@ async fn send_on_channel(
         };
         let encoded = enc_msg.to_wire_encrypted().encode();
 
-        sender.routed(&dest, &hints, &encoded).await?;
+        if let Err(error) = sender.routed(&dest, &hints, &encoded).await {
+            if !is_reliable {
+                return Err(error);
+            }
+            // The reliable channel still owns this message and will retry it.
+            // Keep consuming candidates so one failed first send doesn't
+            // discard the rest of the ICE gathering results.
+            log::debug!("WebRTC signaling to {dest:?} queued for retransmission: {error}");
+        }
     }
     Ok(())
 }
