@@ -120,7 +120,9 @@ record:
   `kind` drops the rest of the frame.
 * **Fragments.** A wire message larger than one frame is split into fragments
   sharing `msg_id`. Index and count are 16-bit: a maximum-size wire message
-  (64 KB) needs about 290 fragments in a 256 B frame. The receiver reassembles per `(link,
+  (64 KB) needs about 290 fragments in a 256 B frame. Receivers reject empty
+  fragments and counts above the maximum at the 64-byte minimum frame
+  size, allowing for a short first fragment. The receiver reassembles per `(link,
   msg_id)`; a partial message is dropped after a timeout or when too many are in
   progress. Without repair, a lost fragment loses the whole message.
 * **Fragment repair (NACK).** Best effort, for lossy paths where resending
@@ -137,7 +139,8 @@ record:
     and steps the backoff down once, so on a path that delays rather than
     loses, NACKs answered by late fragments don't use up the budget. Each reset
     needs a fragment not seen before, so a message gets at most 5 plus its
-    fragment count.
+    fragment count. Split each list of missing indices across NACK records
+    that fit the local frame size.
   * The sender keeps the fragments of recently sent messages in a small
     per-link buffer and resends the listed ones at the message's original
     priority. It ignores a NACK for a `msg_id` it no longer holds.
@@ -672,25 +675,30 @@ stream is refused ends the attempt.
     piece; a 16 KB message is 34 pieces). It goes back the way the message
     came: from an endpoint or extending hop to the initiator, or from the
     initiator to the hop the message came from (a hop already forwarding
-    still answers a `Repair` for its EXTENDED).
+    still answers a `Repair` for its EXTENDED). An initiator can answer a
+    repair from the rendezvous hop after installing the end-to-end layer.
+    It resends only messages cached for that authenticated hop.
   * The receiver asks once nothing has arrived for 4 cell airtimes on the
     link it comes over (at least 300 ms), then at most every 16 cell
     airtimes (at least 1 s), 6 times in all; after that the sender's own
-    retry is left to finish it.
+    retry is left to finish it. One watcher handles the partials in each
+    circuit direction, and only a new piece resets the quiet period.
   * The sender keeps its last 4 multi-cell messages per circuit direction
     for 30 s and resends only the missing pieces, answering at most 12
     `Repair`s per message. The cache goes away with the circuit entry.
   * A retransmission of a recently completed message (30 s, newest 32 KB
     per direction) is delivered again on its first piece, at most once per
     500 ms, so its handler can repeat an answer that was lost without the
-    whole message crossing again. Older ones are assembled afresh.
+    whole message crossing again. The piece must match the cached message
+    at its claimed index. Older ones are assembled afresh.
   * At 50% loss a 9-cell message completes in two or three round trips;
     whole-message retries needed every cell in one attempt (one in 512).
 * **Stream message framing.** A stream's channel packet is `kind(u8) ||
   body`: `0` a whole application message, `1` FIN, `2` a fragment
   `msg_id(u16) || index(u16) || count(u16) || bytes` of a message larger than
   one cell. Fragments are reassembled in any order, so unordered and
-  unreliable streams keep message boundaries.
+  unreliable streams keep message boundaries. A reliable stream closes
+  when it drops acknowledged fragments or reaches FIN with incomplete messages.
   A DATA cell carries `seq(u32) || timestamp(u16) || packet`, the timestamp
   being the sender's own millisecond clock when that copy went out; a
   StreamAck may end with `echo(u16)`, the timestamp of the last DATA received

@@ -254,9 +254,6 @@ pub struct CircuitState {
     /// Pending circuit extensions: circuit_id → oneshot sender for CircuitCreated.
     /// Used to wake the telescoping build when a hop confirms.
     pub pending_extends: Arc<Mutex<HashMap<u32, oneshot::Sender<Vec<u8>>>>>,
-    /// Rendezvous circuits whose client proof the service is still
-    /// checking: a retransmitted READY is not answered until it is done.
-    pub verifying_ready: Arc<std::sync::Mutex<HashSet<u32>>>,
     /// Expected peer for an initial CircuitCreated response (before hop keys exist).
     pub pending_create_peers: Arc<Mutex<HashMap<u32, PeerId>>>,
     /// Pending relay extends: outbound_circuit_id → (inbound_from, inbound_circuit_id).
@@ -326,7 +323,6 @@ impl CircuitState {
             table: Arc::new(Mutex::new(CircuitTable::new())),
             outbound: Arc::new(Mutex::new(HashMap::new())),
             pending_extends: Arc::new(Mutex::new(HashMap::new())),
-            verifying_ready: Arc::new(std::sync::Mutex::new(HashSet::new())),
             pending_create_peers: Arc::new(Mutex::new(HashMap::new())),
             relay_extend_pending: Arc::new(Mutex::new(crate::bounded::BoundedMap::new(
                 circuit::MAX_PENDING_LEGS,
@@ -500,8 +496,7 @@ const LOOPBACK_LIMIT: SourceLimit = SourceLimit {
     burst: 256.0,
     per_sec: 32.0,
 };
-/// Sources remembered. Past this, those with nothing in progress are
-/// forgotten (their rate history with them).
+/// Sources remembered. A fully refilled, idle source can be forgotten.
 const MAX_SOURCES: usize = 16 * 1024;
 
 /// The address a handshake limit is counted against, and its limit.
@@ -532,10 +527,10 @@ struct SourceState {
 
 /// Handshakes per source (see [`SOURCE_LIMIT`]).
 #[derive(Clone, Default)]
-struct SourceSlots(Arc<std::sync::Mutex<HashMap<std::net::IpAddr, SourceState>>>);
+pub(crate) struct SourceSlots(Arc<std::sync::Mutex<HashMap<std::net::IpAddr, SourceState>>>);
 
 /// One handshake's place in [`SourceSlots`], released on drop.
-struct SourceSlot {
+pub(crate) struct SourceSlot {
     slots: SourceSlots,
     source: std::net::IpAddr,
 }
@@ -543,7 +538,7 @@ struct SourceSlot {
 impl SourceSlots {
     /// A slot for a handshake from `ip`; `None` if its source has too many
     /// in progress or has started too many lately.
-    fn try_acquire(&self, ip: std::net::IpAddr) -> Option<SourceSlot> {
+    pub(crate) fn try_acquire(&self, ip: std::net::IpAddr) -> Option<SourceSlot> {
         self.try_acquire_at(ip, Instant::now())
     }
 
@@ -551,7 +546,14 @@ impl SourceSlots {
         let (source, limit) = handshake_source(ip);
         let mut map = self.0.lock().unwrap();
         if map.len() >= MAX_SOURCES && !map.contains_key(&source) {
-            map.retain(|_, s| s.in_progress > 0);
+            map.retain(|source, s| {
+                let (_, limit) = handshake_source(*source);
+                let elapsed = now.saturating_duration_since(s.refilled).as_secs_f64();
+                s.in_progress > 0 || s.tokens + elapsed * limit.per_sec < limit.burst
+            });
+            if map.len() >= MAX_SOURCES {
+                return None;
+            }
         }
         let s = map.entry(source).or_insert(SourceState {
             in_progress: 0,

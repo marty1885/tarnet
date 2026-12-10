@@ -208,8 +208,8 @@ cert_id = H("tarnet keyset id v2", body)
   |---|---|---|---|
   | `0x0001` | `sign-key` | `algo(u32) \|\| pk` | At least one; at most one per algorithm |
   | `0x0002` | `blind-key` | `algo(u32) \|\| pk` | At most one; the TNS envelope key (P-521 today) |
-  | `0x0003` | `retired` | empty, critical | The identity is retired: refuse every signature |
-  | `0x0004` | `successor` | `sid(32)` | A hint that the identity continues as another SID |
+  | `0x0003` | `retired` | empty, critical | Refuse signatures by the identity except on the ZoneKey descriptor carrying this certificate |
+  | `0x0004` | `successor` | `sid(32)` | At most one. A hint that the identity continues as another SID |
 
 * **Sequence:** a verifier keeps the highest sequence it has accepted for each
   SID (its floor). It refuses a certificate below the floor, and a different
@@ -752,18 +752,24 @@ No wire change.
     on top of the global cap. Loopback (local tools, tests, a reverse proxy
     on the same host) is one source with 64 at once, 256 then 32 per
     second;
+  * WebSocket upgrades also have per-source limits before the Tarnet
+    handshake, with the same address grouping and loopback allowance;
   * new rekey requests from a peer are answered at most 4 at once and 2 per
     second after that; retries of an answered request are free, and an
     ignored request is retried by its sender;
   * handshake, rekey, record and certificate public-key operations run on
     the blocking pool, at most one per core at a time, not on the async
     workers;
-  * partly reassembled messages are capped per process: 32 MiB across all
-    links and, separately, 64 MiB across all streams, so streams can't
-    starve link messages. A fragment over its cap drops its message; a
-    reliable stream that loses one this way closes;
-  * certificate fetches are deduplicated, capped per neighbour (4) and per
-    circuit (1), and bounded by a 60 s deadline; a node never serves its
+  * partly reassembled messages, including a charge for each fragment's
+    bookkeeping, are capped per process: 32 MiB across all links and,
+    separately, 64 MiB across all streams, so streams can't starve link
+    messages. A fragment over its cap drops its message; a reliable stream
+    that loses one this way closes;
+  * certificate fetches are deduplicated by SID and certificate id, capped
+    per neighbour (4, including endpoint circuits) and per circuit (1).
+    Up to 64 background verifications, 8 per neighbour and 1 per circuit,
+    may retain a message pending a certificate. Each transfer has a 60 s
+    deadline that includes sending requests; a node never serves its
     hidden identities' certificates (they are in the DHT), and serves each
     neighbour or circuit at most 32 chunks in a burst then 8 per second;
   * a ZoneKey record's signature is checked under its certificate's

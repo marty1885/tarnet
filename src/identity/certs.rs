@@ -209,6 +209,15 @@ impl CertStore {
         self.insert_inner(bytes, true)
     }
 
+    /// Drop the local copy when the identity is removed, retaining the
+    /// public verification floor in case its certificate is learned again.
+    pub(crate) fn remove_pinned(&self, sid: &ServiceId) {
+        let mut g = self.inner.lock().unwrap();
+        if g.certs.get(sid).is_some_and(|entry| entry.pinned) {
+            g.certs.remove(sid);
+        }
+    }
+
     fn insert_inner(&self, bytes: &[u8], pin: bool) -> Result<Arc<Cert>, CertError> {
         let id = cert::cert_id(bytes);
         if let Some(sid) = bytes.get(1..33) {
@@ -218,8 +227,12 @@ impl CertStore {
             if let Some(e) = g.certs.get_mut(&sid) {
                 if e.cert.id() == id {
                     e.used = tick;
+                    let newly_pinned = pin && !e.pinned;
                     e.pinned |= pin;
                     let c = e.cert.clone();
+                    if newly_pinned {
+                        g.bytes -= c.bytes.len();
+                    }
                     if let Some(f) = g.floors.get_mut(&sid) {
                         f.used = tick;
                     }
@@ -257,9 +270,13 @@ impl CertStore {
         }
         let pinned = pin || g.certs.get(&c.sid).is_some_and(|e| e.pinned);
         if let Some(old) = g.certs.insert(c.sid, Entry { cert: c.clone(), used, pinned }) {
-            g.bytes -= old.cert.bytes.len();
+            if !old.pinned {
+                g.bytes -= old.cert.bytes.len();
+            }
         }
-        g.bytes += c.bytes.len();
+        if !pinned {
+            g.bytes += c.bytes.len();
+        }
         g.evict();
         Ok(c)
     }
@@ -322,6 +339,20 @@ mod tests {
         assert!(matches!(store.lookup(&r), Lookup::Missing));
         assert!(store.is_superseded(&r));
         assert_eq!(store.insert(&c1).unwrap_err(), CertError::Stale);
+    }
+
+    #[test]
+    fn pinning_moves_a_certificate_out_of_the_cache_budget() {
+        let kp = light();
+        let cert = kp.identity.signing.cert().unwrap();
+        let store = CertStore::new();
+        store.insert(&cert.bytes).unwrap();
+        assert_eq!(store.inner.lock().unwrap().bytes, cert.bytes.len());
+        store.insert_pinned(&cert.bytes).unwrap();
+        assert_eq!(store.inner.lock().unwrap().bytes, 0);
+        store.remove_pinned(&cert.sid);
+        assert!(store.current(&cert.sid).is_none());
+        assert!(store.inner.lock().unwrap().floors.contains_key(&cert.sid));
     }
 
     #[test]

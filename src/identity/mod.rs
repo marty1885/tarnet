@@ -545,7 +545,8 @@ impl IdentityKeypair {
     /// roots, and refuses if they no longer match the certificate (a library
     /// changed a frozen derivation).
     pub fn recertify(&self, signing: &[u32], generation: u32) -> Result<Self, &'static str> {
-        let seq = self.signing.cert().ok_or("not a rooted identity")?.seq + 1;
+        let seq = self.signing.cert().ok_or("not a rooted identity")?.seq
+            .checked_add(1).ok_or("certificate sequence exhausted")?;
         self.recertify_at(seq, signing, generation)
     }
 
@@ -681,6 +682,9 @@ impl IdentityKeypair {
                 let falcon_sk = Zeroizing::new(r.read_bytes(falcon_len).map_err(bad)?);
                 let cert_len = r.read_u32().map_err(bad)? as usize;
                 let cert = Cert::parse(&r.read_bytes(cert_len).map_err(bad)?)?;
+                if !certs::verify_roots(&cert) {
+                    return Err("stored certificate not signed by its roots");
+                }
                 let falcon = if falcon_len == 0 {
                     None
                 } else {
@@ -1094,6 +1098,53 @@ mod tests {
         let back = IdentityKeypair::from_bytes(&id.to_bytes()).unwrap();
         assert_eq!(back.service_id(), sid);
         assert!(verify_signed(&certs, SignedBy::Service(&sid), None, &signer, b"m", &back.sign(b"m")));
+    }
+
+    #[test]
+    fn stored_rooted_identity_requires_a_valid_certificate() {
+        let identity = Keypair::generate_light_identity().identity;
+        let mut bytes = identity.to_bytes();
+        assert!(IdentityKeypair::from_bytes(&bytes).is_ok());
+        *bytes.last_mut().unwrap() ^= 1;
+        assert!(IdentityKeypair::from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn zone_descriptor_delivers_root_signed_retirement() {
+        use crate::dht::{DhtStore, RecordSource, VerifiedRecord};
+
+        let owner = Keypair::generate_light_identity();
+        let signing = &owner.identity.signing;
+        let cert = signing.cert().unwrap();
+        let root = derive_or_err(ROOT_LABEL, &owner.identity.seed, algo::MLDSA87, &[]).unwrap();
+        let mut fields = cert.sign_keys.iter()
+            .map(|(algo, key)| Field::key(cert::field::SIGN_KEY, *algo, key))
+            .collect::<Vec<_>>();
+        fields.push(Field { ty: cert::field::RETIRED, flags: cert::FLAG_CRITICAL, value: vec![] });
+        let mut bytes = cert::encode_body(cert.seq + 1, &cert.root_refs(), fields);
+        bytes.extend(KeySet(vec![(algo::MLDSA87, Arc::new(root))]).sign(&cert::signed_message(&bytes)));
+        let retired_cert = Arc::new(Cert::parse(&bytes).unwrap());
+        let mut retired = owner.clone();
+        retired.identity.signing = SigningKeypair::rooted_from(
+            retired_cert, signing.keys.clone(), Arc::new(signing.blind_key().unwrap().clone()), 0,
+        );
+
+        let ttl = std::time::Duration::from_secs(60);
+        let before = VerifiedRecord::new_zone_key(&owner, 100, ttl);
+        let after = VerifiedRecord::new_zone_key(&retired, 1, ttl);
+        let key = before.record().key;
+        let verifier = CertStore::new();
+        let mut store = DhtStore::new(&owner.peer_id());
+        let before = VerifiedRecord::verify_incoming(before.into_inner(), &verifier).unwrap();
+        assert!(store.put_from(before, RecordSource::Local));
+        let after = VerifiedRecord::verify_incoming(after.into_inner(), &verifier).unwrap();
+        assert!(store.put_from(after, RecordSource::Local));
+        assert_eq!(store.get(&key)[0].sequence, 1);
+        let sid = owner.identity.service_id();
+        let signer = retired.identity.signing.signing_pubkey_bytes();
+        assert!(!verify_signed(
+            &verifier, SignedBy::Service(&sid), None, &signer, b"record", &retired.identity.sign(b"record"),
+        ));
     }
 
     #[test]

@@ -1437,6 +1437,13 @@ pub struct CertChunkMsg {
 }
 
 impl CertChunkMsg {
+    pub(crate) fn rooted_ref(&self) -> tarnet_api::bundle::RootedRef {
+        tarnet_api::bundle::RootedRef {
+            sid: tarnet_api::types::ServiceId(self.sid),
+            cert_id: self.cert_id,
+        }
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(72 + self.data.len());
         buf.extend_from_slice(&self.sid);

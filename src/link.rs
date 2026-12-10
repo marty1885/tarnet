@@ -1238,7 +1238,7 @@ impl PeerLink {
             MAX_PARTIAL_MESSAGES,
             Duration::from_secs(5).max(tx_time(transport.as_ref(), MAX_LINK_MESSAGE as u64) * 4),
             stall,
-        )));
+        ).fit_nacks_in(frame_plain)));
         let sent_fragments = Arc::new(std::sync::Mutex::new(SentFragments::new(
             FRAGMENT_REPAIR_BYTES,
             Duration::from_secs(5).max(frame_time * 16),
@@ -1622,7 +1622,6 @@ impl PeerLink {
     fn ingest_frame(&self, frame: &[u8]) {
         use crate::link_frame::{parse_frame, Record};
         let now = std::time::Instant::now();
-        let mut repairs = Vec::new();
         let mut inbox = self.inbox.lock().unwrap();
         for record in parse_frame(frame) {
             match record {
@@ -1639,18 +1638,21 @@ impl PeerLink {
                             .unwrap()
                             .insert(msg_id, index, count, bytes, now);
                     inbox.extend(done);
-                    repairs.extend(nacks);
+                    for nack in nacks {
+                        if self.outbound_tx.try_send(Outgoing::Repair(nack)).is_err() {
+                            break;
+                        }
+                    }
                     self.repair_notify.notify_one();
                 }
                 Record::Nack { msg_id, missing } => {
-                    repairs.extend(self.sent_fragments.lock().unwrap().lookup(msg_id, &missing, now));
+                    let mut sent = self.sent_fragments.lock().unwrap();
+                    for rec in sent.lookup(msg_id, &missing, now) {
+                        let Ok(permit) = self.outbound_tx.try_reserve() else { break };
+                        permit.send(Outgoing::Repair(rec.clone()));
+                    }
                 }
             }
-        }
-        drop(inbox);
-        for rec in repairs {
-            // Best effort: a full repair queue costs only the repair.
-            let _ = self.outbound_tx.try_send(Outgoing::Repair(rec));
         }
     }
 

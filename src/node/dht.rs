@@ -405,8 +405,12 @@ impl Node {
                     Err(crate::dht::Rejected::NeedCert(r)) => {
                         // Fetch the certificate from the sender, off this
                         // handler, then store the record if it now verifies.
-                        if let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) {
+                        if let (Some(node), Some(permit)) = (
+                            self.weak_self.get().and_then(|w| w.upgrade()),
+                            self.reserve_cert_verification(from),
+                        ) {
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 if !node.fetch_cert(r, Some(from)).await {
                                     log::debug!("DHT PUT from {:?}: signer's certificate not found, dropping", from);
                                     return;
@@ -590,8 +594,12 @@ impl Node {
                 }
                 Err(crate::dht::Rejected::NeedCert(r)) => {
                     let (rec, tx) = (rec.clone(), tx.clone());
-                    if let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) {
+                    if let (Some(node), Some(permit)) = (
+                        self.weak_self.get().and_then(|w| w.upgrade()),
+                        self.reserve_cert_verification(from),
+                    ) {
                         tokio::spawn(async move {
+                            let _permit = permit;
                             if node.fetch_cert(r, Some(from)).await {
                                 if let Ok(verified) = node.verify_response(resp_key, &rec).await {
                                     let _ = tx.try_send(verified);
@@ -675,9 +683,13 @@ impl Node {
             match self.verify_put(&notify.put).await {
                 Ok(record) => self.tell_app(record).await,
                 Err(crate::dht::Rejected::NeedCert(r)) => {
-                    if let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) {
+                    if let (Some(node), Some(permit)) = (
+                        self.weak_self.get().and_then(|w| w.upgrade()),
+                        self.reserve_cert_verification(from),
+                    ) {
                         let put = notify.put.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             if node.fetch_cert(r, Some(from)).await {
                                 if let Ok(record) = node.verify_put(&put).await {
                                     node.tell_app(record).await;

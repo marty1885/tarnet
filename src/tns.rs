@@ -452,6 +452,9 @@ pub fn deserialize_record_set(data: &[u8]) -> Result<Vec<TnsRecord>> {
         records.push(record);
         offset += consumed;
     }
+    if offset != data.len() {
+        return Err(Error::Wire("trailing bytes in TNS record set".into()));
+    }
     Ok(records)
 }
 
@@ -885,7 +888,13 @@ async fn fetch_records(node: &Node, zone: &ServiceId, label: &str) -> Vec<TnsRec
             stream::unfold(search, move |search| async move {
                 let mut search = search?;
                 while let Some(rec) = search.next().await {
-                    if let Some(o) = publication::open(node.certs(), pk, label, lane, rec.record()) {
+                    let certs = node.certs().clone();
+                    let zone = pk.clone();
+                    let label = label.to_string();
+                    let opened = crate::cpu::offload(move || {
+                        publication::open(&certs, &zone, &label, lane, rec.record())
+                    }).await;
+                    if let Some(o) = opened {
                         if o.sequence >= floor && o.expires > Instant::now() {
                             return Some(((o.records, o.sequence, o.expires), Some(search)));
                         }
@@ -981,16 +990,20 @@ async fn fetch_zone_keys(node: &Node, zone: &ServiceId, deadline: Instant) -> Op
         }
         // Records held here (ours, or stored before the certificate store
         // knew them) are checked again: that accepts the certificate.
-        if crate::dht::VerifiedRecord::verify_incoming(rec.clone(), node.certs()).is_err() {
+        let certs = node.certs().clone();
+        let signer = rec.signer_pubkey.clone();
+        if crate::cpu::offload(move || {
+            crate::dht::VerifiedRecord::verify_incoming(record.into_inner(), &certs)
+        }).await.is_err() {
             continue;
         }
-        let Some(keys) = publication::ZoneKeys::from_signer(node.certs(), &rec.signer_pubkey) else {
+        let Some(keys) = publication::ZoneKeys::from_signer(node.certs(), &signer) else {
             continue;
         };
         node.tns_cache()
             .lock()
             .await
-            .remember_public_key(*zone, rec.signer_pubkey.clone());
+            .remember_public_key(*zone, signer);
         return Some(keys);
     }
     None
@@ -1530,6 +1543,15 @@ mod tests {
         drop(restarted);
         drop(db);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn record_set_consumes_its_entire_encoding() {
+        let records = vec![TnsRecord::Text("text".into())];
+        let mut encoded = serialize_record_set(&records);
+        assert_eq!(deserialize_record_set(&encoded).unwrap(), records);
+        encoded.push(0);
+        assert!(deserialize_record_set(&encoded).is_err());
     }
 
     #[test]

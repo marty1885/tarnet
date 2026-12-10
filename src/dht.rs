@@ -9,7 +9,7 @@ use crate::identity::{dht_id_from_peer_id, Keypair};
 use crate::state::{PersistedRecord, StorageLimits};
 use crate::types::{ContentHandle, DhtId, PeerId, RecordType, Result};
 use crate::wire::{walk_flags, WalkHeader};
-use tarnet_api::types::ServiceId;
+use tarnet_api::types::{ServiceId, SigningAlgo};
 
 /// 64-byte XOF hash.
 fn hash_64(input: &[u8]) -> [u8; 64] {
@@ -244,6 +244,20 @@ impl DhtRecord {
     }
 }
 
+/// Compare certificate generations before publication counters for rooted
+/// descriptors. Other record types use only their publication counter.
+fn record_version(record: &DhtRecord) -> (u64, u64) {
+    use tarnet_api::bundle::RootedRef;
+    let certificate_sequence = if record.record_type == RecordType::ZoneKey
+        && RootedRef::parse(&record.signer_pubkey).is_some()
+    {
+        record.value.get(33..41).map_or(0, |bytes| u64::from_be_bytes(bytes.try_into().unwrap()))
+    } else {
+        0
+    };
+    (certificate_sequence, record.sequence)
+}
+
 /// Canonical bytes covered by a signed DHT record's signature:
 /// `key || record_type || sequence(BE) || value`.
 ///
@@ -336,43 +350,51 @@ impl std::fmt::Display for Rejected {
 /// before the roots are checked, so it can't make this node pay for them.
 fn check_zone_key(
     value: &[u8],
+    signer: &PeerId,
+    signer_algo: u8,
     signer_pubkey: &[u8],
     signable: &[u8],
     signature: &[u8],
     certs: &crate::identity::CertStore,
-) -> std::result::Result<(), Rejected> {
+) -> std::result::Result<bool, Rejected> {
     use tarnet_api::bundle::Signer;
     match Signer::parse(signer_pubkey) {
         Some(Signer::Rooted(r)) => {
+            if r.sid.0 != signer.0 || signer_algo != SigningAlgo::Rooted as u8 {
+                return Err("zone descriptor signer mismatch".into());
+            }
             if tarnet_api::cert::cert_id(value) != r.cert_id {
                 return Err("zone descriptor doesn't carry its signer's certificate".into());
             }
-            if !matches!(certs.lookup(&r), crate::identity::Lookup::Found(_)) {
-                let c = tarnet_api::cert::Cert::parse(value)
-                    .map_err(|_| Rejected::Invalid("invalid zone descriptor certificate"))?;
-                if c.sid != r.sid
-                    || !crate::identity::policy::check(
-                        &c.sign_key_refs(),
-                        crate::identity::policy::SIGNING,
-                        signable,
-                        signature,
-                    )
-                {
-                    return Err("not signed by its signer".into());
-                }
+            let cert = match certs.lookup(&r) {
+                crate::identity::Lookup::Found(cert) => cert,
+                crate::identity::Lookup::Missing => std::sync::Arc::new(tarnet_api::cert::Cert::parse(value)
+                    .map_err(|_| Rejected::Invalid("invalid zone descriptor certificate"))?),
+            };
+            if cert.sid != r.sid
+                || !crate::identity::policy::check(
+                    &cert.sign_key_refs(),
+                    crate::identity::policy::SIGNING,
+                    signable,
+                    signature,
+                )
+            {
+                return Err("not signed by its signer".into());
             }
             certs.insert(value).map_err(|e| match e {
                 crate::identity::CertError::Stale => Rejected::Invalid("zone descriptor certificate superseded"),
                 crate::identity::CertError::Conflict => Rejected::Invalid("zone descriptor certificate conflicts"),
                 _ => Rejected::Invalid("invalid zone descriptor certificate"),
             })?;
-            Ok(())
+            // The descriptor delivers the root-signed retirement certificate
+            // even though the identity can no longer sign any other record.
+            Ok(true)
         }
         Some(Signer::Bundle(b)) if b.kind == tarnet_api::bundle::Kind::Direct => {
             if value != crate::tns::publication::KEY_MARKER {
                 return Err("invalid TNS public key descriptor".into());
             }
-            Ok(())
+            Ok(false)
         }
         _ => Err("zone descriptor not signed by an identity".into()),
     }
@@ -461,8 +483,10 @@ pub fn verify_incoming_record(
         return Err("hello not stored at its signer's identity key".into());
     }
     let signable = record_signable(key, record_type, sequence, value);
-    if record_type == RecordType::ZoneKey {
-        check_zone_key(value, signer_pubkey, &signable, signature, certs)?;
+    if record_type == RecordType::ZoneKey
+        && check_zone_key(value, signer, signer_algo, signer_pubkey, &signable, signature, certs)?
+    {
+        return Ok(());
     }
     match crate::identity::check_signed(
         certs,
@@ -766,7 +790,7 @@ pub struct DhtStore {
     /// TTL; instead, a record that died here is never stored here again,
     /// unless its owner signs a higher sequence. Remembered for the type's
     /// TTL cap, the longest any copy could claim to live.
-    dead: crate::bounded::BoundedMap<([u8; 64], [u8; 32]), u64>,
+    dead: crate::bounded::BoundedMap<([u8; 64], [u8; 32]), (u64, u64)>,
     /// Records (key, signer) that must never reach the database: a
     /// throwaway identity's. They live in memory only.
     memory_only: std::collections::HashSet<([u8; 64], [u8; 32])>,
@@ -853,8 +877,8 @@ impl DhtStore {
                 .flatten()
                 .filter(|old| old.record.signer == new.record.signer)
                 .all(|old| {
-                    new.record.sequence > old.record.sequence
-                        || (new.record.sequence == old.record.sequence
+                    record_version(&new.record) > record_version(&old.record)
+                        || (record_version(&new.record) == record_version(&old.record)
                             && new.record.value == old.record.value)
                 })
         })
@@ -1052,7 +1076,7 @@ impl DhtStore {
         }
 
         let key = *record.key.as_bytes();
-        let (signer, sequence, record_type) = (record.signer, record.sequence, record.record_type);
+        let (signer, record_type) = (record.signer, record.record_type);
         // Reserve the space that eviction cannot recover. Refuse a new local
         // publication before mutating anything if pinned records exhaust a cap.
         let candidate = StoredRecord::new(record, source);
@@ -1111,7 +1135,8 @@ impl DhtStore {
         let held = entries
             .iter()
             .find(|e| e.record.signer == signer)
-            .map(|e| e.record.sequence);
+            .map(|e| record_version(&e.record));
+        let version = record_version(record);
         // `SignedContent` and `Content` also accept a repeat of the version
         // held (it keeps the deadline held).
         let allow_equal = matches!(
@@ -1143,13 +1168,13 @@ impl DhtStore {
         let Some(e) = self.records.get(&key).and_then(|entries| {
             entries.iter().find(|e| {
                 e.record.signer == signer
-                    && e.record.sequence == sequence
+                    && record_version(&e.record) == version
                     && e.record.record_type == record_type
             })
         }) else {
             return refused;
         };
-        let news = held.map_or(true, |seq| sequence > seq);
+        let news = held.map_or(true, |previous| version > previous);
         if news || (!was_local && e.source == RecordSource::Local) {
             self.mirror_put(e);
         }
@@ -1245,7 +1270,8 @@ impl DhtStore {
             // died is remembered for the full cap after it died. Full: a
             // replay of this one may be stored again.
             let k = (*r.key.as_bytes(), dead_id(r));
-            let seq = self.dead.get(&k).map_or(r.sequence, |s| (*s).max(r.sequence));
+            let version = record_version(r);
+            let seq = self.dead.get(&k).map_or(version, |s| (*s).max(version));
             let _ = self.dead.upsert(k, seq);
         }
         self.dead.expire(now);
@@ -1255,7 +1281,7 @@ impl DhtStore {
     fn died_here(&self, record: &DhtRecord) -> bool {
         self.dead
             .get(&(*record.key.as_bytes(), dead_id(record)))
-            .is_some_and(|seq| record.sequence <= *seq)
+            .is_some_and(|version| record_version(record) <= *version)
     }
 
     /// Our DHT ID.
@@ -1482,7 +1508,9 @@ fn upsert_by_signer(
     {
         // A strictly higher sequence is a genuinely newer record (sequence is
         // signed, so only the owner can produce one) — take it wholesale.
-        if record.sequence > existing.record.sequence {
+        let version = record_version(record);
+        let existing_version = record_version(&existing.record);
+        if version > existing_version {
             if existing.source == RecordSource::Local {
                 incoming.source = RecordSource::Local;
             }
@@ -1494,7 +1522,7 @@ fn upsert_by_signer(
         // gains nothing: the record keeps its absolute deadline, which only a
         // higher sequence (signed, so only the owner's) can renew.
         if (allow_equal || source == RecordSource::Local)
-            && record.sequence == existing.record.sequence
+            && version == existing_version
             && record.record_type == existing.record.record_type
             && record.value == existing.record.value
             && record.signer_algo == existing.record.signer_algo

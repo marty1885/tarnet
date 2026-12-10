@@ -7,6 +7,7 @@ pub(super) struct StreamState {
     pub app_tx: mpsc::WeakSender<Vec<u8>>,
     pub channel: Mutex<Channel>,
     pub notify: tokio::sync::Notify,
+    pub accepted: std::sync::atomic::AtomicBool,
     remote_fin: std::sync::Mutex<Option<u32>>,
     remote_closed: std::sync::atomic::AtomicBool,
     /// Packet delivery runs separately from the circuit's receive/ACK lane.
@@ -116,11 +117,13 @@ fn stamp(epoch: Instant) -> u16 {
     epoch.elapsed().as_millis() as u16
 }
 /// Bounds on partially received application messages per stream. On a
-/// reliable stream every missing fragment is still on its way (it holds a
-/// channel window slot until acknowledged), so these only trip for a
-/// misbehaving peer; on an unreliable stream they also shed messages whose
-/// fragments were lost. The oldest partial message is dropped first.
-const MAX_PARTIAL_MESSAGES: usize = 256;
+/// reliable stream a reassembly drop closes the stream because accepted
+/// fragments won't be sent again, so the bounds cover a full receive window
+/// (every message there partial; 512-byte cells keep its bytes far below the
+/// byte cap). On an unreliable stream the oldest partial message is dropped
+/// first.
+const MAX_PARTIAL_MESSAGES: usize = RECEIVE_WINDOW as usize;
+const _: () = assert!(RECEIVE_WINDOW as usize * PACKET_MAX <= MAX_PARTIAL_BYTES);
 const MAX_PARTIAL_BYTES: usize = 4 * 1024 * 1024;
 
 /// Split an application message into channel packets.
@@ -163,9 +166,7 @@ struct FragmentAssembler {
     partials: HashMap<u16, PartialMessage>,
     bytes: usize,
     arrivals: u64,
-    /// A message was dropped because the process-wide reassembly budget was
-    /// spent. A reliable stream can't recover it (its fragments were
-    /// acknowledged) and must close rather than deliver around the hole.
+    /// A message was dropped after its fragments entered the receive window.
     lost: bool,
 }
 
@@ -183,12 +184,14 @@ impl FragmentAssembler {
             .map(|(id, _)| *id);
         if let Some(p) = oldest.and_then(|id| self.partials.remove(&id)) {
             self.bytes -= p.frags.bytes();
+            self.lost = true;
         }
     }
 
     /// Add a fragment packet body; returns the message it completes.
     fn push(&mut self, body: &[u8]) -> Option<Vec<u8>> {
-        if body.len() < FRAGMENT_FIELDS {
+        if body.len() <= FRAGMENT_FIELDS {
+            self.lost = true;
             return None;
         }
         let msg_id = u16::from_be_bytes([body[0], body[1]]);
@@ -196,7 +199,19 @@ impl FragmentAssembler {
         let count = u16::from_be_bytes([body[4], body[5]]);
         let bytes = &body[FRAGMENT_FIELDS..];
         if count < 2 || index >= count {
+            self.lost = true;
             return None;
+        }
+        if let Some(partial) = self.partials.get(&msg_id) {
+            if partial.frags.count() != count {
+                let partial = self.partials.remove(&msg_id)?;
+                self.bytes -= partial.frags.bytes();
+                self.lost = true;
+                return None;
+            }
+            if partial.frags.has(index) {
+                return None;
+            }
         }
         self.arrivals += 1;
         if !self.partials.contains_key(&msg_id) && self.partials.len() >= MAX_PARTIAL_MESSAGES {
@@ -213,11 +228,6 @@ impl FragmentAssembler {
                 first_arrival: arrivals,
                 frags: crate::link_frame::Fragments::new(count, crate::link_frame::Pool::Stream),
             });
-        if partial.frags.count() != count {
-            let p = self.partials.remove(&msg_id)?;
-            self.bytes -= p.frags.bytes();
-            return None;
-        }
         match partial.frags.insert(index, bytes) {
             Some(added) => self.bytes += added,
             None => {
@@ -393,6 +403,7 @@ impl Node {
                 ordered,
             )),
             notify: tokio::sync::Notify::new(),
+            accepted: std::sync::atomic::AtomicBool::new(false),
             remote_fin: std::sync::Mutex::new(None),
             remote_closed: std::sync::atomic::AtomicBool::new(false),
             delivery_tx,
@@ -454,7 +465,7 @@ impl Node {
                         _ => None,
                     };
                     if reliable && fragments.lost {
-                        log::warn!("stream {:?} closed: reassembly memory exhausted, a message was lost", key);
+                        log::warn!("stream {:?} closed: fragment reassembly lost a message", key);
                         break 'delivery;
                     }
                     if let Some(message) = message {
@@ -494,6 +505,10 @@ impl Node {
                         before(fin, ack) && before(fin.wrapping_add(RECEIVE_WINDOW), receive_limit)
                     })
                 {
+                    if !fragments.partials.is_empty() {
+                        log::warn!("stream {:?} closed with incomplete messages at FIN", key);
+                        break;
+                    }
                     delivery_endpoints.data_txs.lock().await.remove(&key);
                     stream.flow.lock().unwrap().schedule_ack(true);
                     stream.remote_closed.store(true, Ordering::Release);

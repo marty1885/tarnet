@@ -284,6 +284,7 @@ impl Node {
 
         // Its zone's working set: nothing re-signs or refreshes it again.
         self.zone_published.lock().await.remove(&sid);
+        self.forget_cert_publication(&sid).await;
         self.tns_cache().lock().await.forget_zone(&sid);
 
         // Its own DHT records stop being republished and leave the database.

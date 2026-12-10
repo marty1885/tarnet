@@ -154,6 +154,7 @@ impl WsDiscovery {
 
         tokio::spawn(async move {
             let upgrades = Arc::new(Semaphore::new(MAX_PENDING_UPGRADES));
+            let sources = crate::node::SourceSlots::default();
             loop {
                 let accepted = tokio::select! {
                     _ = tx.closed() => break,
@@ -164,11 +165,15 @@ impl WsDiscovery {
                         let Ok(upgrade) = upgrades.clone().try_acquire_owned() else {
                             continue;
                         };
+                        let Some(source) = sources.try_acquire(peer_addr.ip()) else {
+                            continue;
+                        };
                         let _ = super::tcp::apply_keepalive(&stream);
                         let tx = tx.clone();
                         let path = accept_path.clone();
                         tokio::spawn(async move {
                             let _upgrade = upgrade;
+                            let _source = source;
                             let result = tokio::time::timeout(UPGRADE_TIMEOUT, async {
                                 let ws = ws_accept(stream, &path).await?;
                                 if let Ok(slot) = tx.reserve().await {

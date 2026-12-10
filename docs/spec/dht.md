@@ -182,6 +182,13 @@ lifetime instead:
   republish, and a replay can only bring back the one immutable blob its key
   admits.
 
+For a rooted `ZoneKey`, storage compares the root-signed certificate
+sequence before the record's publication sequence. Within the same
+certificate, the normal publication and replay rules apply. A descriptor may
+carry a retired certificate so readers can learn the retirement. Its envelope
+still has to verify under the keys named by that certificate, and the retired
+certificate cannot authenticate ordinary records.
+
 A replay can still seed a node that never held the record, for at most the
 type's cap. Owners end a record early by publishing a higher sequence.
 

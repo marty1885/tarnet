@@ -32,6 +32,12 @@ const NACK_MAX_INDICES: usize = 255;
 /// Smallest frame plaintext a link may use: room for a fragment header and
 /// some payload.
 pub(crate) const MIN_FRAME_PLAIN: usize = 64;
+/// Even at the minimum frame size, only the first and last pieces can be
+/// shorter than a full fragment.
+const MAX_LINK_FRAGMENTS: usize =
+    1 + (MAX_MESSAGE - 32).div_ceil(MIN_FRAME_PLAIN - FRAGMENT_HEADER);
+/// Account for the map entry and allocation as well as the fragment payload.
+const FRAGMENT_OVERHEAD: usize = 96;
 
 /// A decoded record.
 #[derive(Debug, PartialEq, Eq)]
@@ -177,9 +183,9 @@ pub(crate) fn encode_message_into(
 }
 
 /// Encode NACK records for `missing` fragments of `msg_id`.
-pub(crate) fn encode_nack(msg_id: u16, missing: &[u16]) -> Vec<Vec<u8>> {
+fn encode_nack(msg_id: u16, missing: &[u16], max_indices: usize) -> Vec<Vec<u8>> {
     missing
-        .chunks(NACK_MAX_INDICES)
+        .chunks(max_indices)
         .map(|part| {
             let mut rec = Vec::with_capacity(4 + 2 * part.len());
             rec.push(REC_NACK);
@@ -323,7 +329,7 @@ impl Fragments {
         if self.parts.contains_key(&index) {
             return Some(0);
         }
-        if !self.pool.reserve(bytes.len()) {
+        if !self.pool.reserve(bytes.len() + FRAGMENT_OVERHEAD) {
             return None;
         }
         self.parts.insert(index, bytes.to_vec());
@@ -343,13 +349,18 @@ impl Fragments {
     }
 
     pub(crate) fn into_message(mut self) -> Vec<u8> {
-        std::mem::take(&mut self.parts).into_values().flatten().collect()
+        let charged = self.bytes + self.parts.len() * FRAGMENT_OVERHEAD;
+        let message = std::mem::take(&mut self.parts).into_values().flatten().collect();
+        self.bytes = 0;
+        self.pool.held().fetch_sub(charged, std::sync::atomic::Ordering::AcqRel);
+        message
     }
 }
 
 impl Drop for Fragments {
     fn drop(&mut self) {
-        self.pool.held().fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
+        let charged = self.bytes + self.parts.len() * FRAGMENT_OVERHEAD;
+        self.pool.held().fetch_sub(charged, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -380,6 +391,7 @@ pub(crate) struct Reassembler {
     /// doesn't start a partial that can never complete.
     done: VecDeque<u16>,
     max_partials: usize,
+    nack_indices: usize,
     timeout: Duration,
     /// Silence on a partial message before the receiver NACKs it.
     stall: Duration,
@@ -402,9 +414,15 @@ impl Reassembler {
             partials: HashMap::new(),
             done: VecDeque::new(),
             max_partials,
+            nack_indices: NACK_MAX_INDICES,
             timeout,
             stall,
         }
+    }
+
+    pub(crate) fn fit_nacks_in(mut self, frame_plain: usize) -> Self {
+        self.nack_indices = ((frame_plain - 4) / 2).min(NACK_MAX_INDICES);
+        self
     }
 
     fn remember_done(&mut self, msg_id: u16) {
@@ -424,7 +442,9 @@ impl Reassembler {
         bytes: &[u8],
         now: Instant,
     ) -> (Option<Vec<u8>>, Vec<Vec<u8>>) {
-        if self.done.contains(&msg_id) {
+        if self.done.contains(&msg_id) || count == 0 || count as usize > MAX_LINK_FRAGMENTS
+            || index >= count || bytes.is_empty()
+        {
             return (None, Vec::new());
         }
         let mut nacks = Vec::new();
@@ -432,12 +452,14 @@ impl Reassembler {
         // their last fragment go by: whatever they still miss is lost.
         for (&id, p) in self.partials.iter_mut() {
             let count = p.frags.count();
-            if id != msg_id && p.nacks < MAX_NACKS_PER_MESSAGE && p.gap_nacked_below < count {
+            if id != msg_id && msg_id.wrapping_sub(id) < 0x8000
+                && p.nacks < MAX_NACKS_PER_MESSAGE && p.gap_nacked_below < count
+            {
                 let missing = p.frags.missing(count);
-                if !missing.is_empty() && msg_id.wrapping_sub(id) < 0x8000 {
+                if !missing.is_empty() {
                     p.gap_nacked_below = count;
                     p.nacks += 1;
-                    nacks.extend(encode_nack(id, &missing));
+                    nacks.extend(encode_nack(id, &missing, self.nack_indices));
                 }
             }
         }
@@ -468,13 +490,13 @@ impl Reassembler {
             return (None, nacks);
         }
         p.last_rx = now;
-        if p.frags.bytes() + bytes.len() > MAX_MESSAGE {
+        let new = !p.frags.has(index);
+        if new && p.frags.bytes() + bytes.len() > MAX_MESSAGE {
             // More than any wire message: the sender is lying about count.
             self.partials.remove(&msg_id);
             self.remember_done(msg_id);
             return (None, nacks);
         }
-        let new = !p.frags.has(index);
         if p.frags.insert(index, bytes).is_none() {
             log::debug!("reassembly budget spent: dropping a partial message");
             self.partials.remove(&msg_id);
@@ -506,7 +528,7 @@ impl Reassembler {
             if !missing.is_empty() {
                 p.gap_nacked_below = index;
                 p.nacks += 1;
-                nacks.extend(encode_nack(msg_id, &missing));
+                nacks.extend(encode_nack(msg_id, &missing, self.nack_indices));
             }
         }
         (None, nacks)
@@ -534,7 +556,7 @@ impl Reassembler {
                     p.backoff = p.backoff.saturating_add(1);
                     p.nack_after = crate::types::jittered(self.stall * (1u32 << p.backoff.min(8)));
                     p.last_rx = now;
-                    nacks.extend(encode_nack(id, &missing));
+                    nacks.extend(encode_nack(id, &missing, self.nack_indices));
                 }
             }
         }
@@ -623,20 +645,17 @@ impl SentFragments {
 
     /// Fragment records to resend for a NACK. Unknown or expired messages
     /// yield nothing.
-    pub(crate) fn lookup(&mut self, msg_id: u16, missing: &[u16], now: Instant) -> Vec<Vec<u8>> {
+    pub(crate) fn lookup<'a>(&'a mut self, msg_id: u16, missing: &'a [u16], now: Instant)
+        -> impl Iterator<Item = &'a Vec<u8>>
+    {
         while let Some(&front) = self.order.front() {
             match self.by_id.get(&front) {
                 Some((t, _)) if now.duration_since(*t) <= self.max_age => break,
                 _ => self.evict_front(),
             }
         }
-        let Some((_, recs)) = self.by_id.get(&msg_id) else {
-            return Vec::new();
-        };
-        missing
-            .iter()
-            .filter_map(|&i| recs.get(i as usize).cloned())
-            .collect()
+        let recs = self.by_id.get(&msg_id).map(|(_, recs)| recs.as_slice()).unwrap_or_default();
+        missing.iter().filter_map(|&i| recs.get(i as usize))
     }
 }
 
@@ -913,12 +932,24 @@ mod tests {
     }
 
     #[test]
+    fn repair_records_fit_the_local_frame() {
+        let now = Instant::now();
+        let mut r = Reassembler::new(8, Duration::from_secs(5), Duration::from_secs(1))
+            .fit_nacks_in(MIN_FRAME_PLAIN);
+        let (_, nacks) = r.insert(1, 99, 100, b"last fragment", now);
+        assert!(nacks.len() > 1);
+        assert!(nacks.iter().all(|nack| nack.len() <= MIN_FRAME_PLAIN));
+        let indices: Vec<_> = nacked(&nacks).into_iter().flat_map(|(_, indices)| indices).collect();
+        assert_eq!(indices, (0..99).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn partial_larger_than_any_message_is_dropped() {
         let t0 = Instant::now();
         let mut r = Reassembler::new(8, Duration::from_secs(60), Duration::from_secs(60));
         let chunk = [7u8; 1000];
         for index in 0..=(MAX_MESSAGE / chunk.len()) as u16 {
-            assert!(r.insert(9, index, u16::MAX, &chunk, t0).0.is_none());
+            assert!(r.insert(9, index, MAX_LINK_FRAGMENTS as u16, &chunk, t0).0.is_none());
         }
         assert!(r.is_empty(), "oversized partial kept");
     }
@@ -958,9 +989,9 @@ mod tests {
         let mut id = 0;
         sent.remember(&encode_message(&[1u8; 400], 128, &mut id), t0);
         sent.remember(&encode_message(&[2u8; 400], 128, &mut id), t0);
-        assert!(sent.lookup(0, &[0], t0).is_empty(), "evicted by byte cap");
-        assert_eq!(sent.lookup(1, &[0, 1], t0).len(), 2);
-        assert!(sent.lookup(1, &[0], t0 + Duration::from_secs(11)).is_empty(), "expired");
+        assert!(sent.lookup(0, &[0], t0).next().is_none(), "evicted by byte cap");
+        assert_eq!(sent.lookup(1, &[0, 1], t0).count(), 2);
+        assert!(sent.lookup(1, &[0], t0 + Duration::from_secs(11)).next().is_none(), "expired");
     }
 
     #[test]

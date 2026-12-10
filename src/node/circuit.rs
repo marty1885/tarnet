@@ -486,7 +486,7 @@ fn stream_begin_again(
     circuit_id: u32,
     payload: Vec<u8>,
 ) -> futures_util::future::BoxFuture<'static, Result<()>> {
-    Box::pin(async move { node.handle_stream_begin(from, circuit_id, &payload).await })
+    Box::pin(async move { node.handle_stream_begin(from, circuit_id, &payload, false).await })
 }
 
 impl Node {
@@ -597,13 +597,13 @@ impl Node {
                         if decoded.is_ok() {
                             circuit.last_activity = Instant::now();
                         }
-                        let unwatched = circuit.assembler.take_unwatched();
-                        if !unwatched.is_empty() {
-                            self.watch_outbound_partials(circuit_id, from, unwatched);
+                        if let Some(watcher) = circuit.assembler.start_watching() {
+                            let end = super::certs::CircuitEnd::Initiator { circuit_id };
+                            self.watch_relay_partials(end, from, watcher);
                         }
-                        if let Ok(Some(rc)) = &decoded {
+                        if let Ok((origin, Some(rc))) = &decoded {
                             if rc.command == RelayCellCommand::Repair {
-                                let (fh, cid, cells) = circuit.repair_cells(&rc.data);
+                                let (fh, cid, cells) = circuit.repair_cells(*origin, &rc.data);
                                 drop(circuits);
                                 for cell in &cells {
                                     self.send_to_peer_critical(&fh, &encode_circuit_relay_cell(cid, cell)).await?;
@@ -614,8 +614,8 @@ impl Node {
                         drop(circuits);
                         let decoded = match decoded {
                             // Piece of a multi-cell message; more to come.
-                            Ok(None) => return Ok(()),
-                            Ok(Some(relay_cell)) => Ok(relay_cell),
+                            Ok((_, None)) => return Ok(()),
+                            Ok((_, Some(relay_cell))) => Ok(relay_cell),
                             Err(e) => Err(e),
                         };
                         if let Ok(relay_cell) = decoded {
@@ -661,13 +661,10 @@ impl Node {
                                 // proof has been accepted.
                                 let waiting = self.circuits.pending_extends.lock().await.remove(&circuit_id);
                                 if let Some(tx) = waiting {
-                                    self.circuits.verifying_ready.lock().unwrap().insert(circuit_id);
-                                    if tx.send(relay_cell.data).is_err() {
-                                        self.circuits.verifying_ready.lock().unwrap().remove(&circuit_id);
-                                    }
-                                } else if self.circuits.verifying_ready.lock().unwrap().contains(&circuit_id) {
-                                    // Still checking the client: no answer yet.
-                                } else if self.endpoints.streams.lock().await.contains_key(&key) {
+                                    let _ = tx.send(relay_cell.data);
+                                } else if self.circuits.outbound.lock().await.get(&circuit_id)
+                                    .is_some_and(|circuit| circuit.client_ready_verified)
+                                {
                                     self.send_circuit_data_cmd(
                                         circuit_id,
                                         RelayCellCommand::StreamConnected,
@@ -796,16 +793,17 @@ impl Node {
         };
         // Pieces of a larger message are held on the circuit entry, so they
         // go away with the circuit.
-        let (relay_cell, unwatched) = {
+        let (relay_cell, watcher) = {
             let mut table = self.circuits.table.lock().await;
             let Some(CircuitAction::Endpoint { assembler, .. }) = table.lookup_mut(&key) else {
                 return Ok(());
             };
             let relay_cell = assembler.push(piece);
-            (relay_cell, assembler.take_unwatched())
+            (relay_cell, assembler.start_watching())
         };
-        if !unwatched.is_empty() {
-            self.watch_endpoint_partials(from, circuit_id, unwatched);
+        if let Some(watcher) = watcher {
+            let end = super::certs::CircuitEnd::Endpoint { from, circuit_id };
+            self.watch_relay_partials(end, from, watcher);
         }
         let Some(relay_cell) = relay_cell else {
             return Ok(());
@@ -826,7 +824,7 @@ impl Node {
                 self.handle_stream_data_ack(key, &relay_cell.data).await
             }
             RelayCellCommand::StreamBegin => {
-                self.handle_stream_begin(from, circuit_id, &relay_cell.data)
+                self.handle_stream_begin(from, circuit_id, &relay_cell.data, true)
                     .await
             }
             RelayCellCommand::StreamEnd => {
@@ -948,72 +946,42 @@ impl Node {
         (gap, retry)
     }
 
-    /// Watch partial messages on a circuit we are the endpoint of and ask
-    /// the initiator for their missing pieces.
-    fn watch_endpoint_partials(&self, from: PeerId, circuit_id: u32, slots: Vec<crate::circuit::RelaySlot>) {
-        let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) else { return };
-        for slot in slots {
-            let node = node.clone();
-            tokio::spawn(async move {
-                let key = CircuitKey {
-                    circuit_id,
-                    from_peer: from,
-                };
-                let (gap, retry) = node.repair_timing(&from).await;
-                loop {
-                    let step = match node.circuits.table.lock().await.lookup_mut(&key) {
-                        Some(CircuitAction::Endpoint { assembler, .. }) => {
-                            assembler.repair(slot, Instant::now(), gap, retry)
-                        }
-                        _ => crate::circuit::RepairStep::Gone,
-                    };
-                    match step {
-                        crate::circuit::RepairStep::Gone => break,
-                        crate::circuit::RepairStep::Wait(at) => tokio::time::sleep_until(at.into()).await,
-                        crate::circuit::RepairStep::Ask(payload) => {
-                            if node
-                                .send_endpoint_relay_cell(from, circuit_id, RelayCellCommand::Repair, &payload)
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    }
+    /// Watch all partial messages for this circuit direction in one task.
+    fn watch_relay_partials(&self, end: super::certs::CircuitEnd, neighbour: PeerId, watcher: Arc<()>) {
+        use super::certs::CircuitEnd;
+        use crate::circuit::RepairStep;
 
-    /// Watch partial messages arriving on a circuit we built and ask its
-    /// last hop for their missing pieces.
-    fn watch_outbound_partials(&self, circuit_id: u32, first_hop: PeerId, slots: Vec<crate::circuit::RelaySlot>) {
         let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) else { return };
-        for slot in slots {
-            let node = node.clone();
-            tokio::spawn(async move {
-                let (gap, retry) = node.repair_timing(&first_hop).await;
-                loop {
-                    let step = match node.circuits.outbound.lock().await.get_mut(&circuit_id) {
-                        Some(c) => c.assembler.repair(slot, Instant::now(), gap, retry),
-                        None => crate::circuit::RepairStep::Gone,
-                    };
-                    match step {
-                        crate::circuit::RepairStep::Gone => break,
-                        crate::circuit::RepairStep::Wait(at) => tokio::time::sleep_until(at.into()).await,
-                        crate::circuit::RepairStep::Ask(payload) => {
-                            if node
-                                .send_circuit_data_cmd(circuit_id, RelayCellCommand::Repair, &payload)
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
+        tokio::spawn(async move {
+            let (gap, retry) = node.repair_timing(&neighbour).await;
+            loop {
+                let now = Instant::now();
+                let step = match end {
+                    CircuitEnd::Endpoint { from, circuit_id } => {
+                        let key = CircuitKey { circuit_id, from_peer: from };
+                        match node.circuits.table.lock().await.lookup_mut(&key) {
+                            Some(CircuitAction::Endpoint { assembler, .. }) => assembler.repair(&watcher, now, gap, retry),
+                            _ => RepairStep::Gone,
                         }
                     }
+                    CircuitEnd::Initiator { circuit_id } => {
+                        match node.circuits.outbound.lock().await.get_mut(&circuit_id) {
+                            Some(c) => c.assembler.repair(&watcher, now, gap, retry),
+                            None => RepairStep::Gone,
+                        }
+                    }
+                };
+                match step {
+                    RepairStep::Gone => break,
+                    // Recheck at the minimum gap so a newly arrived partial
+                    // doesn't wait for a different message's repair timer.
+                    RepairStep::Wait(at) => tokio::time::sleep_until(at.min(now + gap).into()).await,
+                    RepairStep::Ask(payload) => {
+                        let _ = node.send_cert_cell(end, RelayCellCommand::Repair, &payload).await;
+                    }
                 }
-            });
-        }
+            }
+        });
     }
 
     /// Handle TRUNCATE at the hop it is addressed to: undo whatever this hop
@@ -1055,6 +1023,7 @@ impl Node {
         from: PeerId,
         circuit_id: u32,
         payload: &[u8],
+        allow_cert_fetch: bool,
     ) -> Result<()> {
         let key = CircuitKey {
             circuit_id,
@@ -1066,7 +1035,10 @@ impl Node {
         // just re-send StreamConnected (the first one may have been dropped).
         {
             let streams = self.endpoints.streams.lock().await;
-            if streams.contains_key(&key) {
+            if let Some(stream) = streams.get(&key) {
+                if !stream.accepted.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 drop(streams);
                 log::debug!(
                     "STREAM_BEGIN retransmit on circuit {}, re-sending StreamConnected",
@@ -1105,13 +1077,20 @@ impl Node {
             .ok_or_else(|| Error::Crypto("no handshake for this circuit".into()))
             .and_then(|b| crate::circuit::verify_client_auth(&self.certs, &client_auth, &b, &service_id, mode, &port));
         if let Err(Error::NeedCert(r)) = client {
+            if !allow_cert_fetch {
+                return Ok(());
+            }
             // Ask the client for its certificate over this circuit, off this
             // handler, then handle this STREAM_BEGIN again. Waiting for a
             // retransmission instead would need every cell of it to arrive
             // again: on a lossy path that can take many tries.
-            if let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) {
+            if let (Some(node), Some(permit)) = (
+                self.weak_self.get().and_then(|w| w.upgrade()),
+                self.reserve_circuit_cert_verification(CircuitKey { circuit_id, from_peer: from }),
+            ) {
                 let payload = payload.to_vec();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let end = super::certs::CircuitEnd::Endpoint { from, circuit_id };
                     if !node.fetch_cert_over_circuit(end, r).await {
                         log::debug!("STREAM_BEGIN rejected: client certificate not found");
@@ -1154,6 +1133,9 @@ impl Node {
         // them.
         let refused = {
             let mut owners = self.endpoints.stream_owners.lock().await;
+            if owners.contains_key(&key) {
+                return Ok(());
+            }
             let peer_count = owners.values().filter(|p| **p == from).count();
             if owners.len() >= super::MAX_STREAMS_GLOBAL {
                 Some("global stream limit reached".to_string())
@@ -1210,6 +1192,11 @@ impl Node {
             return Ok(());
         }
 
+        {
+            let streams = self.endpoints.streams.lock().await;
+            let Some(stream) = streams.get(&key) else { return Ok(()) };
+            stream.accepted.store(true, Ordering::Release);
+        }
         // Send StreamConnected back to the initiator.
         self.send_endpoint_relay_cell(from, circuit_id, RelayCellCommand::StreamConnected, &[])
             .await?;
@@ -1624,7 +1611,16 @@ impl Node {
     /// DESTROY both ways, so a circuit whose ends vanished without a DESTROY
     /// doesn't hold state forever.
     pub(super) async fn expire_idle_relay_entries(&self, max_idle: Duration) {
-        let idle = self.circuits.table.lock().await.idle_entries(max_idle);
+        let now = Instant::now();
+        let idle = {
+            let mut table = self.circuits.table.lock().await;
+            table.prune_repair_caches(now);
+            table.idle_entries(max_idle)
+        };
+        for circuit in self.circuits.outbound.lock().await.values_mut() {
+            circuit.sent.prune(now);
+            circuit.assembler.prune_completed(now);
+        }
         for key in idle {
             // Tearing down one direction of a pair removes the other too.
             if self.circuits.table.lock().await.lookup(&key).is_none() {
@@ -1891,17 +1887,21 @@ impl Node {
         };
         let me = self.peer_id();
         match verify_intro_register(&self.certs, payload, &me, &transcript) {
-            Ok(sid) => self.complete_intro_register(from, circuit_id, sid).await,
+            Ok(sid) => self.complete_intro_register(from, circuit_id, transcript, sid).await,
             Err(Error::NeedCert(r)) => {
                 // Ask the service for its certificate over this circuit.
-                if let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) {
+                if let (Some(node), Some(permit)) = (
+                    self.weak_self.get().and_then(|w| w.upgrade()),
+                    self.reserve_circuit_cert_verification(CircuitKey { circuit_id, from_peer: from }),
+                ) {
                     let payload = payload.to_vec();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let end = super::certs::CircuitEnd::Endpoint { from, circuit_id };
                         if node.fetch_cert_over_circuit(end, r).await {
                             match verify_intro_register(&node.certs, &payload, &me, &transcript) {
                                 Ok(sid) => {
-                                    let _ = node.complete_intro_register(from, circuit_id, sid).await;
+                                    let _ = node.complete_intro_register(from, circuit_id, transcript, sid).await;
                                 }
                                 Err(e) => log::warn!("IntroRegister refused on circuit_id={}: {}", circuit_id, e),
                             }
@@ -1924,11 +1924,15 @@ impl Node {
         &self,
         from: PeerId,
         circuit_id: u32,
+        transcript: [u8; 32],
         service_id: tarnet_api::types::ServiceId,
     ) -> Result<()> {
         // A registration that waited for a certificate may outlive its
         // circuit: never register a circuit that is gone.
-        if !self.circuits.hop_backward_keys.lock().await.contains_key(&(circuit_id, from)) {
+        let mut registrations = self.hidden.intro_registrations.lock().await;
+        if !self.circuits.hop_backward_keys.lock().await.get(&(circuit_id, from))
+            .is_some_and(|hop| hop.transcript == transcript)
+        {
             log::debug!("IntroRegister on circuit_id={} dropped: circuit closed", circuit_id);
             return Ok(());
         }
@@ -1937,13 +1941,8 @@ impl Node {
             service_id,
             circuit_id,
         );
-        self.hidden.intro_registrations.lock().await.insert(
-            CircuitKey {
-                circuit_id,
-                from_peer: from,
-            },
-            (service_id, from),
-        );
+        registrations.insert(CircuitKey { circuit_id, from_peer: from }, (service_id, from));
+        drop(registrations);
 
         // Send IntroRegistered back (empty payload)
         self.send_endpoint_relay_cell(from, circuit_id, RelayCellCommand::IntroRegistered, &[])
@@ -2680,10 +2679,6 @@ impl Node {
             };
             (identity.keypair.clone(), identity.outbound_hops as usize)
         };
-        // The service checks our client authentication: it must be able to
-        // find our certificate.
-        self.ensure_cert_published(&source).await;
-
         // 0. Loopback: if we own this ServiceId AND are listening on it, short-circuit.
         //    A wildcard listener (ServiceId::ALL) alone is NOT enough — we must
         //    actually own the target service_id, otherwise we'd loopback when we
@@ -2752,6 +2747,10 @@ impl Node {
             port,
             connected.len()
         );
+
+        // A remote service checking client authentication must be able to
+        // find our certificate.
+        self.ensure_cert_published(&source).await;
 
         // 1. Explicit peer hint — build circuit via DV routing.
         if let Some(dest_peer) = dest_peer {

@@ -78,7 +78,7 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn read_bytes(&mut self, n: usize) -> Result<Vec<u8>> {
-        if self.pos + n > self.data.len() {
+        if n > self.remaining() {
             return Err(Error::Protocol("unexpected end of data".into()));
         }
         let v = self.data[self.pos..self.pos + n].to_vec();

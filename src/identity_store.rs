@@ -240,6 +240,9 @@ impl IdentityStore {
         let identity = self.identities.remove(label).ok_or("identity not found")?;
         let sid = identity.service_id();
         self.by_service_id.remove(&sid);
+        if let Some(certs) = &self.certs {
+            certs.remove_pinned(&sid);
+        }
         Ok(sid)
     }
 

@@ -169,7 +169,9 @@ impl Cert {
             match ty {
                 field::SIGN_KEY => {
                     let (a, pk) = key_field(value)?;
-                    if sign_keys.iter().any(|(b, _)| *b == a) {
+                    // The field ordering sorts the big-endian algorithm prefix,
+                    // so keys for one algorithm are adjacent.
+                    if sign_keys.last().is_some_and(|(b, _)| *b == a) {
                         return Err("two signing keys for one algorithm");
                     }
                     sign_keys.push((a, pk));
@@ -184,9 +186,15 @@ impl Cert {
                     if !value.is_empty() {
                         return Err("retired field has a value");
                     }
+                    if flags != FLAG_CRITICAL {
+                        return Err("retired field is not critical");
+                    }
                     retired = true;
                 }
                 field::SUCCESSOR => {
+                    if successor.is_some() {
+                        return Err("two successor fields");
+                    }
                     successor = Some(ServiceId(value.try_into().map_err(|_| "successor is not a SID")?));
                 }
                 _ if flags & FLAG_CRITICAL != 0 => return Err("unknown critical field"),
@@ -196,7 +204,6 @@ impl Cert {
         if sign_keys.is_empty() {
             return Err("certificate names no signing key");
         }
-        sign_keys.sort_by_key(|(a, _)| *a);
         let body_len = r.consumed_from(bytes);
         // The signatures: a canonical container, checked later.
         bundle::parse_signature(r.0).ok_or("malformed certificate signatures")?;

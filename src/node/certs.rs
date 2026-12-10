@@ -23,6 +23,8 @@ use tarnet_api::bundle::RootedRef;
 /// Concurrent certificate fetches. Each costs a DHT walk or a neighbour
 /// round trip; past this, references needing a fetch are refused.
 const MAX_FETCHES: usize = 16;
+/// Retained messages waiting for a certificate, including deduplicated followers.
+const MAX_PENDING_VERIFICATIONS: usize = 64;
 /// How long a failed fetch is remembered, so a stream of references to an
 /// unknown certificate doesn't start a walk each.
 const FAILED_TTL: Duration = Duration::from_secs(30);
@@ -94,21 +96,34 @@ impl ServeBudget {
     }
 }
 
-type ChunkKey = (PeerId, [u8; 32], u32);
+type ChunkKey = (PeerId, RootedRef, u32);
 /// The neighbour a circuit runs through (none for a circuit we built: its
 /// ids are ours alone), the circuit id, the certificate id and the offset.
-type CircuitChunkKey = (Option<PeerId>, u32, [u8; 32], u32);
+type CircuitChunkKey = (Option<PeerId>, u32, RootedRef, u32);
 /// Fetches waiting for a chunk. Two fetches can wait for the same chunk; a
 /// reply goes to the first still waiting.
 type Waiters<K> = StdMutex<HashMap<K, Vec<oneshot::Sender<CertChunkMsg>>>>;
 /// Fetches in progress by certificate id; later fetches of the same
 /// certificate wait for the first one's outcome.
-type InFlight = StdMutex<HashMap<[u8; 32], watch::Receiver<Option<bool>>>>;
+type InFlight = StdMutex<HashMap<RootedRef, watch::Receiver<Option<bool>>>>;
 
-fn wait_chunk<K: Hash + Eq>(waiters: &Waiters<K>, key: K) -> oneshot::Receiver<CertChunkMsg> {
+struct ChunkWaiter<'a, K: Hash + Eq> {
+    waiters: &'a Waiters<K>,
+    key: K,
+    rx: oneshot::Receiver<CertChunkMsg>,
+}
+
+impl<K: Hash + Eq> Drop for ChunkWaiter<'_, K> {
+    fn drop(&mut self) {
+        self.rx.close();
+        forget_waiter(self.waiters, &self.key);
+    }
+}
+
+fn wait_chunk<K: Hash + Eq + Copy>(waiters: &Waiters<K>, key: K) -> ChunkWaiter<'_, K> {
     let (tx, rx) = oneshot::channel();
     waiters.lock().unwrap().entry(key).or_default().push(tx);
-    rx
+    ChunkWaiter { waiters, key, rx }
 }
 
 /// Remove the waiters whose receiver is gone (call after dropping yours).
@@ -146,7 +161,7 @@ enum Turn<'a> {
 /// releases those waiting for it.
 struct Lead<'a> {
     map: &'a InFlight,
-    id: [u8; 32],
+    id: RootedRef,
     tx: watch::Sender<Option<bool>>,
 }
 
@@ -163,7 +178,7 @@ impl Drop for Lead<'_> {
     }
 }
 
-fn take_turn(map: &InFlight, id: [u8; 32]) -> Turn<'_> {
+fn take_turn(map: &InFlight, id: RootedRef) -> Turn<'_> {
     let mut m = map.lock().unwrap();
     if let Some(rx) = m.get(&id) {
         return Turn::Follow(rx.clone());
@@ -174,24 +189,24 @@ fn take_turn(map: &InFlight, id: [u8; 32]) -> Turn<'_> {
 }
 
 /// A counted share of something per key, released on drop.
-struct Slot<'a, K: Hash + Eq + Copy> {
-    map: &'a StdMutex<HashMap<K, usize>>,
+pub(super) struct Slot<K: Hash + Eq + Copy> {
+    map: Arc<StdMutex<HashMap<K, usize>>>,
     key: K,
 }
 
-impl<'a, K: Hash + Eq + Copy> Slot<'a, K> {
-    fn take(map: &'a StdMutex<HashMap<K, usize>>, key: K, max: usize) -> Option<Self> {
+impl<K: Hash + Eq + Copy> Slot<K> {
+    fn take(map: &Arc<StdMutex<HashMap<K, usize>>>, key: K, max: usize) -> Option<Self> {
         let mut m = map.lock().unwrap();
         let n = m.entry(key).or_insert(0);
         if *n >= max {
             return None;
         }
         *n += 1;
-        Some(Self { map, key })
+        Some(Self { map: map.clone(), key })
     }
 }
 
-impl<K: Hash + Eq + Copy> Drop for Slot<'_, K> {
+impl<K: Hash + Eq + Copy> Drop for Slot<K> {
     fn drop(&mut self) {
         let mut m = self.map.lock().unwrap();
         if let Some(n) = m.get_mut(&self.key) {
@@ -263,15 +278,18 @@ pub(crate) struct CertFetchState {
     /// which one.
     published: tokio::sync::Mutex<HashMap<tarnet_api::types::ServiceId, ([u8; 32], Instant)>>,
     permits: Arc<Semaphore>,
-    failed: StdMutex<crate::bounded::BoundedMap<[u8; 32], ()>>,
+    failed: StdMutex<crate::bounded::BoundedMap<RootedRef, ()>>,
+    pending_verifications: Arc<Semaphore>,
+    pending_per_peer: Arc<StdMutex<HashMap<PeerId, usize>>>,
+    pending_per_circuit: Arc<StdMutex<HashMap<crate::circuit::CircuitKey, usize>>>,
     waiters: Waiters<ChunkKey>,
     circuit_waiters: Waiters<CircuitChunkKey>,
     in_flight: InFlight,
     circuit_in_flight: InFlight,
     /// Fetches running per neighbour that handed us the reference.
-    per_peer: StdMutex<HashMap<PeerId, usize>>,
+    per_peer: Arc<StdMutex<HashMap<PeerId, usize>>>,
     /// Circuits with a fetch running (one each).
-    per_circuit: StdMutex<HashMap<(Option<PeerId>, u32), usize>>,
+    per_circuit: Arc<StdMutex<HashMap<(Option<PeerId>, u32), usize>>>,
     serve_budget: StdMutex<ServeBudget>,
 }
 
@@ -280,13 +298,16 @@ impl Default for CertFetchState {
         Self {
             published: tokio::sync::Mutex::new(HashMap::new()),
             permits: Arc::new(Semaphore::new(MAX_FETCHES)),
+            pending_verifications: Arc::new(Semaphore::new(MAX_PENDING_VERIFICATIONS)),
             failed: StdMutex::new(crate::bounded::BoundedMap::new(4096, FAILED_TTL)),
             waiters: StdMutex::new(HashMap::new()),
             circuit_waiters: StdMutex::new(HashMap::new()),
             in_flight: StdMutex::new(HashMap::new()),
             circuit_in_flight: StdMutex::new(HashMap::new()),
-            per_peer: StdMutex::new(HashMap::new()),
-            per_circuit: StdMutex::new(HashMap::new()),
+            pending_per_peer: Arc::default(),
+            pending_per_circuit: Arc::default(),
+            per_peer: Arc::default(),
+            per_circuit: Arc::default(),
             serve_budget: StdMutex::new(ServeBudget::default()),
         }
     }
@@ -308,6 +329,25 @@ impl Node {
             .get(peer)
             .map(|l| l.message_airtime(SERVE_CHUNK + 128))
             .unwrap_or_default()
+    }
+
+    /// Reserve space before retaining a message in a background verification.
+    pub(super) fn reserve_cert_verification(
+        &self,
+        peer: PeerId,
+    ) -> Option<(tokio::sync::OwnedSemaphorePermit, Slot<PeerId>)> {
+        let permit = self.cert_fetch.pending_verifications.clone().try_acquire_owned().ok()?;
+        let slot = Slot::take(&self.cert_fetch.pending_per_peer, peer, MAX_FETCHES_PER_PEER * 2)?;
+        Some((permit, slot))
+    }
+
+    pub(super) fn reserve_circuit_cert_verification(
+        &self,
+        key: crate::circuit::CircuitKey,
+    ) -> Option<(Slot<crate::circuit::CircuitKey>, tokio::sync::OwnedSemaphorePermit, Slot<PeerId>)> {
+        let slot = Slot::take(&self.cert_fetch.pending_per_circuit, key, 1)?;
+        let (permit, peer) = self.reserve_cert_verification(key.from_peer)?;
+        Some((slot, permit, peer))
     }
 
     /// The node's certificate store.
@@ -365,16 +405,20 @@ impl Node {
         }
     }
 
+    pub(super) async fn forget_cert_publication(&self, sid: &tarnet_api::types::ServiceId) {
+        self.cert_fetch.published.lock().await.remove(sid);
+    }
+
     /// Make sure the certificate `r` names is in the store: ask `from`, then
     /// the DHT. Returns whether it is there now.
     pub async fn fetch_cert(&self, r: RootedRef, from: Option<PeerId>) -> bool {
         if matches!(self.certs.lookup(&r), Lookup::Found(_)) {
             return true;
         }
-        if self.certs.is_superseded(&r) || self.cert_fetch.failed.lock().unwrap().contains_key(&r.cert_id) {
+        if self.certs.is_superseded(&r) || self.cert_fetch.failed.lock().unwrap().contains_key(&r) {
             return false;
         }
-        let lead = match take_turn(&self.cert_fetch.in_flight, r.cert_id) {
+        let lead = match take_turn(&self.cert_fetch.in_flight, r) {
             Turn::Follow(mut rx) => {
                 let _ = rx.wait_for(|v| v.is_some()).await;
                 return matches!(self.certs.lookup(&r), Lookup::Found(_));
@@ -418,7 +462,7 @@ impl Node {
         }
         let found = matches!(self.certs.lookup(&r), Lookup::Found(_));
         if !found {
-            let _ = self.cert_fetch.failed.lock().unwrap().upsert(r.cert_id, ());
+            let _ = self.cert_fetch.failed.lock().unwrap().upsert(r, ());
         }
         lead.finish(found)
     }
@@ -429,21 +473,24 @@ impl Node {
         let mut misses = 0;
         let floor = self.chunk_airtime(&peer).await * 2;
         loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
             let offset = got.offset();
-            let key = (peer, r.cert_id, offset);
-            let rx = wait_chunk(&self.cert_fetch.waiters, key);
+            let key = (peer, *r, offset);
+            let mut waiter = wait_chunk(&self.cert_fetch.waiters, key);
             let req = CertRequestMsg {
                 sid: r.sid.0,
                 cert_id: r.cert_id,
                 offset,
             };
-            let sent = self.send_to_peer(&peer, &req.to_wire().encode()).await;
+            let sent = tokio::time::timeout_at(deadline, self.send_to_peer(&peer, &req.to_wire().encode())).await;
             let wait = deadline.min(tokio::time::Instant::now() + chunk_wait(misses, floor));
             let chunk = match sent {
-                Ok(()) => tokio::time::timeout_at(wait, rx).await.ok().and_then(|c| c.ok()),
-                Err(_) => None,
+                Ok(Ok(())) => tokio::time::timeout_at(wait, &mut waiter.rx).await.ok().and_then(|c| c.ok()),
+                _ => None,
             };
-            forget_waiter(&self.cert_fetch.waiters, &key);
+            drop(waiter);
             let Some(chunk) = chunk else {
                 misses += 1;
                 if misses >= CHUNK_TRIES || tokio::time::Instant::now() >= deadline {
@@ -453,12 +500,12 @@ impl Node {
             };
             match got.add(&chunk) {
                 Ok(true) => break,
-                Ok(false) => {}
+                Ok(false) => misses = 0,
                 Err(()) => return Ok(false),
             }
         }
         let bytes = got.bytes;
-        if tarnet_api::cert::cert_id(&bytes) != r.cert_id {
+        if bytes.get(1..33) != Some(r.sid.as_bytes()) || tarnet_api::cert::cert_id(&bytes) != r.cert_id {
             return Ok(false);
         }
         let certs = self.certs.clone();
@@ -514,7 +561,7 @@ impl Node {
     /// A chunk we asked for. Unsolicited chunks are dropped.
     pub(super) fn handle_cert_chunk(&self, from: PeerId, payload: &[u8]) -> Result<()> {
         let chunk = CertChunkMsg::from_bytes(payload)?;
-        let key = (from, chunk.cert_id, chunk.offset);
+        let key = (from, chunk.rooted_ref(), chunk.offset);
         deliver(&self.cert_fetch.waiters, &key, chunk);
         Ok(())
     }
@@ -531,7 +578,7 @@ impl Node {
         }
         // A retransmitted request, or a second circuit naming the same
         // certificate, waits for the fetch already running.
-        let lead = match take_turn(&self.cert_fetch.circuit_in_flight, r.cert_id) {
+        let lead = match take_turn(&self.cert_fetch.circuit_in_flight, r) {
             Turn::Follow(mut rx) => {
                 let _ = rx.wait_for(|v| v.is_some()).await;
                 return matches!(self.certs.lookup(&r), Lookup::Found(_));
@@ -543,8 +590,14 @@ impl Node {
         let Some(_slot) = Slot::take(&self.cert_fetch.per_circuit, (end.neighbour(), end.circuit_id()), 1) else {
             return lead.finish(false);
         };
-        let permit = tokio::time::timeout(CHUNK_TIMEOUT, self.cert_fetch.permits.clone().acquire_owned()).await;
-        if let Ok(Ok(_permit)) = permit {
+        let _peer_slot = match end.neighbour() {
+            Some(peer) => match Slot::take(&self.cert_fetch.per_peer, peer, MAX_FETCHES_PER_PEER) {
+                Some(slot) => Some(slot),
+                None => return lead.finish(false),
+            },
+            None => None,
+        };
+        if let Ok(_permit) = self.cert_fetch.permits.clone().try_acquire_owned() {
             if self.fetch_cert_from_circuit(end, &r).await {
                 return lead.finish(true);
             }
@@ -566,23 +619,28 @@ impl Node {
             None => Duration::ZERO,
         };
         loop {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
             let offset = got.offset();
-            let key = (end.neighbour(), end.circuit_id(), r.cert_id, offset);
-            let rx = wait_chunk(&self.cert_fetch.circuit_waiters, key);
+            let key = (end.neighbour(), end.circuit_id(), *r, offset);
+            let mut waiter = wait_chunk(&self.cert_fetch.circuit_waiters, key);
             let req = CertRequestMsg {
                 sid: r.sid.0,
                 cert_id: r.cert_id,
                 offset,
             };
-            let sent = self
-                .send_cert_cell(end, crate::circuit::RelayCellCommand::CertRequest, &req.to_bytes())
-                .await;
+            let sent = tokio::time::timeout_at(
+                deadline,
+                self.send_cert_cell(end, crate::circuit::RelayCellCommand::CertRequest, &req.to_bytes()),
+            )
+            .await;
             let wait = deadline.min(tokio::time::Instant::now() + chunk_wait(misses, floor));
             let chunk = match sent {
-                Ok(()) => tokio::time::timeout_at(wait, rx).await.ok().and_then(|c| c.ok()),
-                Err(_) => return false,
+                Ok(Ok(())) => tokio::time::timeout_at(wait, &mut waiter.rx).await.ok().and_then(|c| c.ok()),
+                _ => return false,
             };
-            forget_waiter(&self.cert_fetch.circuit_waiters, &key);
+            drop(waiter);
             let Some(chunk) = chunk else {
                 // A lost cell loses the slice; ask again.
                 misses += 1;
@@ -593,11 +651,11 @@ impl Node {
             };
             match got.add(&chunk) {
                 Ok(true) => break,
-                Ok(false) => {}
+                Ok(false) => misses = 0,
                 Err(()) => return false,
             }
         }
-        if tarnet_api::cert::cert_id(&got.bytes) != r.cert_id {
+        if got.bytes.get(1..33) != Some(r.sid.as_bytes()) || tarnet_api::cert::cert_id(&got.bytes) != r.cert_id {
             return false;
         }
         let (certs, bytes, sid) = (self.certs.clone(), got.bytes, r.sid);
@@ -610,7 +668,7 @@ impl Node {
         }
     }
 
-    async fn send_cert_cell(&self, end: CircuitEnd, cmd: crate::circuit::RelayCellCommand, data: &[u8]) -> Result<()> {
+    pub(super) async fn send_cert_cell(&self, end: CircuitEnd, cmd: crate::circuit::RelayCellCommand, data: &[u8]) -> Result<()> {
         match end {
             CircuitEnd::Endpoint { from, circuit_id } => self.send_endpoint_relay_cell(from, circuit_id, cmd, data).await,
             CircuitEnd::Initiator { circuit_id } => self.send_circuit_data_cmd(circuit_id, cmd, data).await,
@@ -639,7 +697,7 @@ impl Node {
     /// endpoint, none when we built it.
     pub(super) fn handle_circuit_cert_data(&self, from: Option<PeerId>, circuit_id: u32, payload: &[u8]) -> Result<()> {
         let chunk = CertChunkMsg::from_bytes(payload)?;
-        let key = (from, circuit_id, chunk.cert_id, chunk.offset);
+        let key = (from, circuit_id, chunk.rooted_ref(), chunk.offset);
         deliver(&self.cert_fetch.circuit_waiters, &key, chunk);
         Ok(())
     }
@@ -678,14 +736,12 @@ mod tests {
     #[test]
     fn two_fetches_waiting_for_one_chunk_dont_break_each_other() {
         let waiters: Waiters<u32> = StdMutex::new(HashMap::new());
-        let mut a = wait_chunk(&waiters, 1);
+        let a = wait_chunk(&waiters, 1);
         let mut b = wait_chunk(&waiters, 1);
         // A gives up; B's waiter must survive A's cleanup.
-        a.close();
         drop(a);
-        forget_waiter(&waiters, &1);
         deliver(&waiters, &1, chunk(1, 0, 1));
-        assert!(b.try_recv().is_ok());
+        assert!(b.rx.try_recv().is_ok());
         assert!(waiters.lock().unwrap().is_empty());
     }
 
@@ -716,11 +772,12 @@ mod tests {
     #[tokio::test]
     async fn a_second_fetch_waits_for_the_first() {
         let map: InFlight = StdMutex::new(HashMap::new());
-        let Turn::Lead(lead) = take_turn(&map, [1; 32]) else { panic!("first must lead") };
-        let Turn::Follow(mut rx) = take_turn(&map, [1; 32]) else { panic!("second must follow") };
+        let reference = RootedRef { sid: tarnet_api::types::ServiceId([2; 32]), cert_id: [1; 32] };
+        let Turn::Lead(lead) = take_turn(&map, reference) else { panic!("first must lead") };
+        let Turn::Follow(mut rx) = take_turn(&map, reference) else { panic!("second must follow") };
         lead.finish(true);
         assert_eq!(*rx.wait_for(|v| v.is_some()).await.unwrap(), Some(true));
         assert!(map.lock().unwrap().is_empty());
-        assert!(matches!(take_turn(&map, [1; 32]), Turn::Lead(_)));
+        assert!(matches!(take_turn(&map, reference), Turn::Lead(_)));
     }
 }
