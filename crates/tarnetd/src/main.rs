@@ -2,6 +2,7 @@ mod config;
 mod ipc_server;
 mod local_api;
 mod mdns;
+mod qos;
 mod stun;
 
 use std::path::PathBuf;
@@ -98,8 +99,19 @@ fn main() {
     run();
 }
 
-#[tokio::main]
-async fn run() {
+/// Build the runtime (as `#[tokio::main]` would) with every thread raised
+/// to a responsive scheduling class, and run the daemon on it.
+fn run() {
+    qos::prefer_responsiveness();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .on_thread_start(qos::prefer_responsiveness)
+        .build()
+        .expect("failed to start the async runtime")
+        .block_on(daemon());
+}
+
+async fn daemon() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let args: Vec<String> = std::env::args().collect();
