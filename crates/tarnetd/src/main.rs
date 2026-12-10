@@ -18,21 +18,60 @@ use tokio::sync::{mpsc, Notify};
 
 use config::{CliOverrides, ResolvedConfig};
 
-/// Removes a peer-id prefix from the mDNS in-flight-dial set when a dial
-/// task finishes (success, failure, or panic), so a later re-resolution can
-/// dial again if the link dropped in the meantime.
-struct DialGuard {
-    set: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    key: String,
+/// mDNS dials in progress, by peer-id prefix: the addresses still to try
+/// and those already tried. mDNS often reports a peer's addresses over
+/// several resolutions in quick succession; one that arrives while a dial
+/// is running joins its queue rather than being dropped or opening a
+/// second link.
+#[derive(Default)]
+struct MdnsDials(std::sync::Mutex<std::collections::HashMap<String, MdnsDial>>);
+
+#[derive(Default)]
+struct MdnsDial {
+    queue: std::collections::VecDeque<std::net::SocketAddr>,
+    tried: std::collections::HashSet<std::net::SocketAddr>,
 }
 
-impl Drop for DialGuard {
-    fn drop(&mut self) {
-        if !self.key.is_empty() {
-            self.set.lock().unwrap().remove(&self.key);
+impl MdnsDials {
+    /// Queue `addrs` for `key`. True if no dial was running: the caller
+    /// starts one.
+    fn offer(&self, key: &str, addrs: &[std::net::SocketAddr]) -> bool {
+        let mut map = self.0.lock().unwrap();
+        let fresh = !map.contains_key(key);
+        let dial = map.entry(key.to_string()).or_default();
+        for addr in addrs {
+            if !dial.tried.contains(addr) && !dial.queue.contains(addr) {
+                dial.queue.push_back(*addr);
+            }
+        }
+        fresh
+    }
+
+    /// The next address to try, or none (and the dial is over) when the
+    /// queue is empty. Ending under the lock means an address offered at
+    /// the same moment starts a new dial instead of being lost.
+    fn next(&self, key: &str) -> Option<std::net::SocketAddr> {
+        let mut map = self.0.lock().unwrap();
+        let dial = map.get_mut(key)?;
+        match dial.queue.pop_front() {
+            Some(addr) => {
+                dial.tried.insert(addr);
+                Some(addr)
+            }
+            None => {
+                map.remove(key);
+                None
+            }
         }
     }
+
+    fn finish(&self, key: &str) {
+        self.0.lock().unwrap().remove(key);
+    }
 }
+
+/// How long one mDNS address gets to accept a TCP connection.
+const MDNS_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[tokio::main]
 async fn main() {
@@ -314,65 +353,69 @@ async fn main() {
                 let event_tx = node.event_sender();
                 let identity_for_mdns = node.identity_clone();
                 let mdns_node = node.clone();
-                // Peers (by 16-hex id prefix) we already have a dial in flight to.
-                // mDNS re-resolves the same peer continuously; without this guard
-                // every re-resolution opens another link to a peer we already
-                // have, piling up dozens of redundant links to one host.
-                let in_flight: Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
-                    Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+                // mDNS re-resolves the same peer continuously; one dial per
+                // peer at a time keeps that from piling up redundant links.
+                let dials = Arc::new(MdnsDials::default());
                 tokio::spawn(async move {
-                    while let Some((peer_prefix, addr)) = rx.recv().await {
+                    while let Some((peer_prefix, addrs)) = rx.recv().await {
                         // Skip if we already hold a link to this peer.
-                        if !peer_prefix.is_empty() {
-                            let already_linked = mdns_node
+                        if !peer_prefix.is_empty()
+                            && mdns_node
                                 .connected_peers()
                                 .await
                                 .iter()
-                                .any(|p| format!("{}", p).starts_with(&peer_prefix));
-                            if already_linked {
-                                continue;
-                            }
-                            // Skip if a dial to this peer is already in flight.
-                            let mut guard = in_flight.lock().unwrap();
-                            if !guard.insert(peer_prefix.clone()) {
-                                continue;
-                            }
+                                .any(|p| format!("{}", p).starts_with(&peer_prefix))
+                        {
+                            continue;
                         }
-                        log::info!("mDNS: connecting to discovered peer at {}", addr);
+                        // A peer whose name didn't parse is keyed by its address.
+                        let key = if peer_prefix.is_empty() {
+                            addrs[0].to_string()
+                        } else {
+                            peer_prefix
+                        };
+                        if !dials.offer(&key, &addrs) {
+                            continue;
+                        }
                         let tx = event_tx.clone();
                         let id = identity_for_mdns.clone();
-                        let in_flight = in_flight.clone();
-                        let dial_prefix = peer_prefix.clone();
+                        let dials = dials.clone();
                         tokio::spawn(async move {
-                            let _release = DialGuard {
-                                set: in_flight,
-                                key: dial_prefix,
-                            };
-                            match tokio::net::TcpStream::connect(&addr).await {
-                                Ok(stream) => {
-                                    let _ = stream.set_nodelay(true);
-                                    let transport: Box<dyn tarnet::transport::Transport> =
-                                        Box::new(tarnet::transport::tcp::TcpTransport::new(stream));
-                                    match tarnet::link::PeerLink::initiator(transport, &id, None)
-                                        .await
-                                    {
-                                        Ok(link) => {
-                                            let link = Arc::new(link);
-                                            log::info!(
-                                                "mDNS: connected to {:?}",
-                                                link.remote_peer()
-                                            );
-                                            let _ = tx
-                                                .send(tarnet::node::NodeEvent::LinkUp(
-                                                    link.remote_peer(),
-                                                    link,
-                                                ))
-                                                .await;
-                                        }
-                                        Err(e) => log::warn!("mDNS peer handshake failed: {}", e),
+                            while let Some(addr) = dials.next(&key) {
+                                log::info!("mDNS: connecting to discovered peer at {}", addr);
+                                let stream = match tokio::time::timeout(
+                                    MDNS_CONNECT_TIMEOUT,
+                                    tokio::net::TcpStream::connect(addr),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(stream)) => stream,
+                                    Ok(Err(e)) => {
+                                        log::info!("mDNS: could not connect to {}: {}", addr, e);
+                                        continue;
                                     }
+                                    Err(_) => {
+                                        log::info!("mDNS: connecting to {} timed out", addr);
+                                        continue;
+                                    }
+                                };
+                                let _ = stream.set_nodelay(true);
+                                let transport: Box<dyn tarnet::transport::Transport> =
+                                    Box::new(tarnet::transport::tcp::TcpTransport::new(stream));
+                                match tarnet::link::PeerLink::initiator(transport, &id, None).await {
+                                    Ok(link) => {
+                                        let link = Arc::new(link);
+                                        log::info!("mDNS: connected to {:?} at {}", link.remote_peer(), addr);
+                                        let _ = tx
+                                            .send(tarnet::node::NodeEvent::LinkUp(link.remote_peer(), link))
+                                            .await;
+                                    }
+                                    // The peer answered: its other addresses
+                                    // reach the same node and would fail alike.
+                                    Err(e) => log::warn!("mDNS: handshake with {} failed: {}", addr, e),
                                 }
-                                Err(e) => log::debug!("mDNS: failed to connect to {}: {}", addr, e),
+                                dials.finish(&key);
+                                break;
                             }
                         });
                     }
@@ -814,3 +857,26 @@ fn tighten_permissions(path: &PathBuf) {
 
 #[cfg(not(unix))]
 fn tighten_permissions(_path: &PathBuf) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_found_during_a_dial_join_it_and_none_are_retried() {
+        let dials = MdnsDials::default();
+        let v6_only: std::net::SocketAddr = "[2407:4b00::1]:7946".parse().unwrap();
+        let v4: std::net::SocketAddr = "192.168.100.160:7946".parse().unwrap();
+        // First resolution starts a dial.
+        assert!(dials.offer("969f7e2e", &[v6_only]));
+        assert_eq!(dials.next("969f7e2e"), Some(v6_only));
+        // The next resolution arrives mid-dial: it joins, no second dial.
+        assert!(!dials.offer("969f7e2e", &[v4, v6_only]));
+        assert_eq!(dials.next("969f7e2e"), Some(v4), "the new address is tried");
+        assert_eq!(dials.next("969f7e2e"), None, "the failed one is not retried");
+        // The dial ended: a later resolution starts afresh.
+        assert!(dials.offer("969f7e2e", &[v4]));
+        dials.finish("969f7e2e");
+        assert!(dials.0.lock().unwrap().is_empty());
+    }
+}

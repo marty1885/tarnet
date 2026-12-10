@@ -1,4 +1,5 @@
 use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -10,8 +11,8 @@ const INSTANCE_PREFIX: &str = "tarnet-";
 const EXCLUDED_IFACE_PREFIXES: &[&str] = &["wg", "tun", "tap", "veth", "docker", "br-", "virbr"];
 
 /// Start mDNS service registration and discovery.
-/// Returns a channel that yields `(peer_id_prefix, host:port)` for discovered
-/// peers, where `peer_id_prefix` is the 16-hex-char prefix advertised in the
+/// Returns a channel that yields `(peer_id_prefix, addresses)` for discovered
+/// peers, the addresses best first (see [`candidate_addrs`]), where `peer_id_prefix` is the 16-hex-char prefix advertised in the
 /// mDNS instance name (empty if it couldn't be parsed). The prefix lets the
 /// dialer skip peers it's already connected to — mDNS re-resolves the same
 /// peer continuously, so dialing unconditionally piles up duplicate links.
@@ -19,7 +20,7 @@ const EXCLUDED_IFACE_PREFIXES: &[&str] = &["wg", "tun", "tap", "veth", "docker",
 pub fn start(
     peer_id_hex: &str,
     tcp_port: u16,
-) -> Result<(mpsc::UnboundedReceiver<(String, String)>, MdnsHandle), String> {
+) -> Result<(mpsc::UnboundedReceiver<(String, Vec<SocketAddr>)>, MdnsHandle), String> {
     let mdns = ServiceDaemon::new().map_err(|e| format!("mDNS daemon: {}", e))?;
 
     // Disable tunnel/VPN/virtual interfaces where multicast doesn't work
@@ -70,25 +71,21 @@ pub fn start(
                         .and_then(|s| s.get(..16))
                         .unwrap_or("")
                         .to_string();
-                    let port = info.get_port();
-                    // Pick one address per peer: prefer non-link-local, then IPv4 over IPv6.
-                    // Connecting to every address wastes links (they typically all
-                    // route over the same physical NIC on a LAN).
-                    let addrs: Vec<_> = info.get_addresses().iter().copied().collect();
-                    let best = addrs
-                        .iter()
-                        .copied()
-                        .filter(|a| !is_link_local(a))
-                        .min_by_key(|a| if a.is_ipv4() { 0 } else { 1 })
-                        .or_else(|| addrs.first().copied());
-                    if let Some(addr) = best {
-                        let peer_addr = format!("{}:{}", addr, port);
-                        log::info!(
-                            "mDNS: discovered peer at {} (from {} addrs)",
-                            peer_addr,
-                            addrs.len()
-                        );
-                        let _ = tx.send((peer_prefix, peer_addr));
+                    let addrs: Vec<IpAddr> = info.get_addresses().iter().copied().collect();
+                    let candidates = candidate_addrs(&addrs, info.get_port());
+                    match candidates.first() {
+                        Some(best) => {
+                            log::info!(
+                                "mDNS: discovered peer at {} ({} usable of {} addrs)",
+                                best,
+                                candidates.len(),
+                                addrs.len()
+                            );
+                            let _ = tx.send((peer_prefix, candidates));
+                        }
+                        // Only IPv6 link-local so far: a later resolution
+                        // usually adds a routable address.
+                        None => log::debug!("mDNS: {} has no usable address yet ({:?})", name, addrs),
                     }
                 }
                 _ => {}
@@ -109,12 +106,22 @@ pub struct MdnsHandle {
     _daemon: Arc<ServiceDaemon>,
 }
 
-/// Check if an IP address is link-local (169.254.x.x or fe80::).
-fn is_link_local(addr: &std::net::IpAddr) -> bool {
-    match addr {
-        std::net::IpAddr::V4(v4) => v4.is_link_local(),
-        std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
-    }
+/// The addresses worth dialing for a peer, best first: routable IPv4, then
+/// routable IPv6, then IPv4 link-local. One link per peer is enough (they
+/// all usually cross the same NIC), so the dialer stops at the first that
+/// connects. IPv6 link-local addresses are left out: they can't be dialed
+/// without the interface they were seen on, which mDNS doesn't report.
+pub(crate) fn candidate_addrs(addrs: &[IpAddr], port: u16) -> Vec<SocketAddr> {
+    let rank = |a: &IpAddr| match a {
+        IpAddr::V4(v4) if v4.is_link_local() => Some(2),
+        IpAddr::V4(_) => Some(0),
+        IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80 => None,
+        IpAddr::V6(_) => Some(1),
+    };
+    let mut ranked: Vec<(u8, IpAddr)> = addrs.iter().filter_map(|a| Some((rank(a)?, *a))).collect();
+    ranked.sort_by_key(|(r, _)| *r);
+    ranked.dedup_by_key(|(_, a)| *a);
+    ranked.into_iter().map(|(_, a)| SocketAddr::new(a, port)).collect()
 }
 
 /// Returns interface names that match our exclusion prefixes.
@@ -131,4 +138,33 @@ fn net_interfaces_to_exclude() -> Vec<String> {
         }
     }
     excluded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidates_skip_ipv6_link_local_and_format_as_socket_addresses() {
+        let addrs: Vec<IpAddr> = [
+            "fe80::12ff:e0ff:fe3d:ade1",
+            "2407:4b00:4c09:8138:12ff:e0ff:fe3d:ade1",
+            "169.254.3.4",
+            "192.168.100.160",
+        ]
+        .iter()
+        .map(|a| a.parse().unwrap())
+        .collect();
+        let got: Vec<String> = candidate_addrs(&addrs, 7946).iter().map(|a| a.to_string()).collect();
+        assert_eq!(
+            got,
+            [
+                "192.168.100.160:7946",
+                "[2407:4b00:4c09:8138:12ff:e0ff:fe3d:ade1]:7946",
+                "169.254.3.4:7946",
+            ]
+        );
+        // Only link-local IPv6: nothing dialable yet.
+        assert!(candidate_addrs(&addrs[..1], 7946).is_empty());
+    }
 }
