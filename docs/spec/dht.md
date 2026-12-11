@@ -15,7 +15,9 @@ a single DHT hop.
 * **Storing vs relay-only nodes.** A node either stores DHT records for others
   (default) or is relay-only (`store = false`, e.g. a Pi Zero). A relay-only
   node forwards DHT messages but never stores, verifies or caches records for
-  others. It still keeps its own published records.
+  others: it doesn't notify other nodes' watchers of PUTs passing through
+  (the storing end of the walk does). It still keeps its own published
+  records, and checks records for its own lookups and watches.
 * **Placement.** A record lives at the *ends of walks*: a storing node that is
   closer to the key than every one of its neighbours (a local minimum). Nodes on
   the way only forward. This bounds each node's share of the key space.
@@ -267,6 +269,9 @@ is a secret, so it is never logged.
 | Watches | the watcher relaunches its watch walks every 60 s until the requested expiry, each walk registering for 120 s; unwatch only drops local state, registrations along old walks expire. The app hears of each record version once, and never of one older than it was told |
 | Store caps | 4096 records / 16 MB (full encoded size), fair-share eviction by source, TTL caps |
 | DHT budget | per link: 256 queries (GET, WATCH) per window, plus the phase 1 ingest budget for records |
+| Record checks | run as jobs off the sending link's control lane, at most 64 waiting or running (8 per link); past that, or past the link's CPU share, the records are dropped. Each link's CPU budget refills at half the machine's cores and holds up to 4 CPU-seconds per core; each check is charged its measured time, so a slow node admits fewer checks per link without configuration |
+| Signature cache | checks that passed are remembered by digest (16,384, oldest forgotten first), so a copy already checked costs a hash. Failures are not remembered. Whether a certificate is still current is looked up on every check |
+| Expired-record memory | per (key, signer), for that record type's TTL cap after its latest expiry (10 min for TNS, 1 h for hellos, 24 h otherwise), in a table of twice the record cap |
 
 ρ follows R5N: with about N/(d+1) local minima per key, ρ PUT walks and ρ GET
 walks meet with probability ≈ 1 − e^(−ρ²(d+1)/N). The factor 3 targets ≈ 95%

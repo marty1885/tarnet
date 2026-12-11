@@ -380,20 +380,98 @@ impl Node {
         )
     }
 
-    /// Verify a PUT's record off the async workers (see [`crate::cpu`]).
-    async fn verify_put(&self, put: &DhtPutMsg) -> std::result::Result<VerifiedRecord, crate::dht::Rejected> {
+    /// Verify a PUT's record off the async workers (see [`crate::cpu`]),
+    /// charging the time it took to `charge`'s CPU budget.
+    async fn verify_put(
+        &self,
+        put: &DhtPutMsg,
+        charge: Option<PeerId>,
+    ) -> std::result::Result<VerifiedRecord, crate::dht::Rejected> {
         let (put, certs) = (put.clone(), self.certs.clone());
-        crate::cpu::offload(move || VerifiedRecord::from_put_msg(&put, &certs)).await
+        let (verdict, spent) = crate::cpu::offload(move || {
+            let started = Instant::now();
+            (VerifiedRecord::from_put_msg(&put, &certs), started.elapsed())
+        })
+        .await;
+        if let Some(peer) = charge {
+            self.dht_verify.charge(peer, spent);
+        }
+        verdict
     }
 
-    /// Verify a GET response record off the async workers.
+    /// Verify a GET response record off the async workers, charging `charge`.
     async fn verify_response(
         &self,
         key: DhtId,
         rec: &DhtResponseRecord,
+        charge: PeerId,
     ) -> std::result::Result<VerifiedRecord, crate::dht::Rejected> {
         let (rec, certs) = (rec.clone(), self.certs.clone());
-        crate::cpu::offload(move || VerifiedRecord::from_response_record(key, &rec, &certs)).await
+        let (verdict, spent) = crate::cpu::offload(move || {
+            let started = Instant::now();
+            (VerifiedRecord::from_response_record(key, &rec, &certs), started.elapsed())
+        })
+        .await;
+        self.dht_verify.charge(charge, spent);
+        verdict
+    }
+
+    /// Run `job`, which checks records `from` sent, off `from`'s control
+    /// lane, if `from` has CPU budget left and the check queues have room
+    /// (see [`super::dht_verify`]). Otherwise the records are dropped.
+    fn spawn_dht_verification<F, Fut>(&self, from: PeerId, job: F)
+    where
+        F: FnOnce(Arc<Node>) -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) else {
+            log::debug!("DHT records from {:?} not checked: node not running", from);
+            return;
+        };
+        let Some(ticket) = self.dht_verify.reserve(from) else {
+            log::debug!("DHT records from {:?} over its verification share, dropping", from);
+            return;
+        };
+        let work = job(node);
+        tokio::spawn(async move {
+            let _ticket = ticket;
+            work.await;
+        });
+    }
+
+    /// The end of a PUT walk: verify the record (fetching its signer's
+    /// certificate from `from` if needed), store it, and tell watchers.
+    async fn ingest_put(self: Arc<Self>, put: DhtPutMsg, from: PeerId) {
+        let record = match self.verify_put(&put, Some(from)).await {
+            Ok(verified) => verified,
+            Err(crate::dht::Rejected::NeedCert(r)) => {
+                // Fetch the certificate from the sender, holding a
+                // certificate slot rather than a check slot meanwhile.
+                if let Some(permit) = self.reserve_cert_verification(from) {
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if !self.fetch_cert(r, Some(from)).await {
+                            log::debug!("DHT PUT from {:?}: signer's certificate not found, dropping", from);
+                            return;
+                        }
+                        if let Ok(record) = self.verify_put(&put, Some(from)).await {
+                            self.dht_store.lock().await.put_record(record.clone(), RecordSource::Peer(from));
+                            self.dht_put_seen(&put, Some(record), Some(&from)).await;
+                        }
+                    });
+                }
+                return;
+            }
+            Err(reason) => {
+                log::warn!("DHT PUT from {:?}: {}, dropping", from, reason);
+                return;
+            }
+        };
+        self.dht_store
+            .lock()
+            .await
+            .put_record(record.clone(), RecordSource::Peer(from));
+        self.dht_put_seen(&put, Some(record), Some(&from)).await;
     }
 
     // ── Walk handlers ──
@@ -408,47 +486,21 @@ impl Node {
         match self.dht_walk_step(&key, &put.walk, &from).await {
             WalkStep::Forward(next, walk) => {
                 // Nodes on the way neither verify nor store: only the end of
-                // the walk does. Watchers here still hear of it.
+                // the walk does. Watchers here still hear of it, which
+                // takes a check: a relay-only node makes it only for its
+                // own watches, never for others'.
                 put.walk = walk;
                 if let Err(e) = self.send_to_peer_deferred(&next, &put.to_wire().encode()).await {
                     log::debug!("DHT PUT forward to {:?} failed: {}", next, e);
                 }
-                self.dht_put_seen(&put, None, Some(&from)).await;
+                if self.dht_put_watched(&put.key, self.dht_stores).await {
+                    self.spawn_dht_verification(from, move |node| async move {
+                        node.dht_put_seen(&put, None, Some(&from)).await;
+                    });
+                }
             }
             WalkStep::End => {
-                let record = match self.verify_put(&put).await {
-                    Ok(verified) => verified,
-                    Err(crate::dht::Rejected::NeedCert(r)) => {
-                        // Fetch the certificate from the sender, off this
-                        // handler, then store the record if it now verifies.
-                        if let (Some(node), Some(permit)) = (
-                            self.weak_self.get().and_then(|w| w.upgrade()),
-                            self.reserve_cert_verification(from),
-                        ) {
-                            tokio::spawn(async move {
-                                let _permit = permit;
-                                if !node.fetch_cert(r, Some(from)).await {
-                                    log::debug!("DHT PUT from {:?}: signer's certificate not found, dropping", from);
-                                    return;
-                                }
-                                if let Ok(record) = node.verify_put(&put).await {
-                                    node.dht_store.lock().await.put_record(record.clone(), RecordSource::Peer(from));
-                                    node.dht_put_seen(&put, Some(record), Some(&from)).await;
-                                }
-                            });
-                        }
-                        return Ok(());
-                    }
-                    Err(reason) => {
-                        log::warn!("DHT PUT from {:?}: {}, dropping", from, reason);
-                        return Ok(());
-                    }
-                };
-                self.dht_store
-                    .lock()
-                    .await
-                    .put_record(record.clone(), RecordSource::Peer(from));
-                self.dht_put_seen(&put, Some(record), Some(&from)).await;
+                self.spawn_dht_verification(from, move |node| node.ingest_put(put, from));
             }
             WalkStep::Drop => {
                 log::debug!("DHT PUT walk from {:?} has nowhere to go", from);
@@ -607,32 +659,32 @@ impl Node {
             return Ok(());
         };
         let resp_key = DhtId(resp.key);
-        for rec in &resp.records {
-            match self.verify_response(resp_key, rec).await {
-                Ok(verified) => {
-                    let _ = tx.try_send(verified);
-                }
-                Err(crate::dht::Rejected::NeedCert(r)) => {
-                    let (rec, tx) = (rec.clone(), tx.clone());
-                    if let (Some(node), Some(permit)) = (
-                        self.weak_self.get().and_then(|w| w.upgrade()),
-                        self.reserve_cert_verification(from),
-                    ) {
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            if node.fetch_cert(r, Some(from)).await {
-                                if let Ok(verified) = node.verify_response(resp_key, &rec).await {
-                                    let _ = tx.try_send(verified);
+        self.spawn_dht_verification(from, move |node| async move {
+            for rec in &resp.records {
+                match node.verify_response(resp_key, rec, from).await {
+                    Ok(verified) => {
+                        let _ = tx.try_send(verified);
+                    }
+                    Err(crate::dht::Rejected::NeedCert(r)) => {
+                        let (rec, tx) = (rec.clone(), tx.clone());
+                        if let Some(permit) = node.reserve_cert_verification(from) {
+                            let node = node.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                if node.fetch_cert(r, Some(from)).await {
+                                    if let Ok(verified) = node.verify_response(resp_key, &rec, from).await {
+                                        let _ = tx.try_send(verified);
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        }
+                    }
+                    Err(reason) => {
+                        log::warn!("DhtGetResponse from {:?}: {}, dropping record", from, reason);
                     }
                 }
-                Err(reason) => {
-                    log::warn!("DhtGetResponse from {:?}: {}, dropping record", from, reason);
-                }
             }
-        }
+        });
         Ok(())
     }
 
@@ -700,26 +752,26 @@ impl Node {
             .get(&notify.put.key)
             .is_some_and(|w| w.live() && w.owns(&notify.query_token, &from));
         if ours {
-            match self.verify_put(&notify.put).await {
-                Ok(record) => self.tell_app(record).await,
-                Err(crate::dht::Rejected::NeedCert(r)) => {
-                    if let (Some(node), Some(permit)) = (
-                        self.weak_self.get().and_then(|w| w.upgrade()),
-                        self.reserve_cert_verification(from),
-                    ) {
-                        let put = notify.put.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            if node.fetch_cert(r, Some(from)).await {
-                                if let Ok(record) = node.verify_put(&put).await {
-                                    node.tell_app(record).await;
+            let put = notify.put;
+            self.spawn_dht_verification(from, move |node| async move {
+                match node.verify_put(&put, Some(from)).await {
+                    Ok(record) => node.tell_app(record).await,
+                    Err(crate::dht::Rejected::NeedCert(r)) => {
+                        if let Some(permit) = node.reserve_cert_verification(from) {
+                            let node = node.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                if node.fetch_cert(r, Some(from)).await {
+                                    if let Ok(record) = node.verify_put(&put, Some(from)).await {
+                                        node.tell_app(record).await;
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        }
                     }
+                    Err(reason) => log::warn!("DhtWatchNotify from {:?}: {}, dropping", from, reason),
                 }
-                Err(reason) => log::warn!("DhtWatchNotify from {:?}: {}, dropping", from, reason),
-            }
+            });
             return Ok(());
         }
         // Relay back along the watch walk without verifying; the watcher
@@ -744,7 +796,10 @@ impl Node {
     /// hasn't been told, so the ρ walks of one PUT and an owner's republishes
     /// tell nobody twice.
     pub(super) async fn dht_put_seen(&self, put: &DhtPutMsg, verified: Option<VerifiedRecord>, from: Option<&PeerId>) {
-        let remote = self.dht_watches.lock().await.is_watched(&put.key);
+        // A relay-only node never checks records for others: it doesn't
+        // originate notifications for PUTs passing through (the storing
+        // end of the walk does), only for what it publishes itself.
+        let remote = (self.dht_stores || from.is_none()) && self.dht_watches.lock().await.is_watched(&put.key);
         let local = self
             .local_watches
             .lock()
@@ -759,7 +814,7 @@ impl Node {
         // sequence would otherwise suppress the victim's real news.
         let record = match verified {
             Some(r) => r,
-            None => match self.verify_put(put).await {
+            None => match self.verify_put(put, from.copied()).await {
                 Ok(r) => r,
                 Err(_) => return,
             },
@@ -799,6 +854,13 @@ impl Node {
         if local {
             self.tell_app(record).await;
         }
+    }
+
+    /// Whether a PUT for `key` would notify anyone here: our own live
+    /// watch, or (with `remote`) a watcher registered here.
+    async fn dht_put_watched(&self, key: &[u8; 64], remote: bool) -> bool {
+        (remote && self.dht_watches.lock().await.is_watched(key))
+            || self.local_watches.lock().await.get(key).is_some_and(|w| w.live())
     }
 
     /// Hand a record for a key we watch to the app, if it is news to it.

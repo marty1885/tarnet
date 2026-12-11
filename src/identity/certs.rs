@@ -189,11 +189,81 @@ pub enum Lookup {
 #[derive(Clone, Default)]
 pub struct CertStore {
     inner: Arc<Mutex<Inner>>,
+    /// Signature checks that passed (see [`CertStore::check_signature`]).
+    passed: Arc<Mutex<PassedChecks>>,
+}
+
+/// Checks remembered as passed. Each is a 32-byte digest, so the memory is
+/// small; the cap bounds it anyway.
+const MAX_PASSED_CHECKS: usize = 16_384;
+
+/// Digests of pure checks that passed, oldest forgotten first. Only passes
+/// are kept: a failure costs its sender the full check every time.
+#[derive(Default)]
+struct PassedChecks {
+    set: std::collections::HashSet<[u8; 32]>,
+    order: std::collections::VecDeque<[u8; 32]>,
+}
+
+impl PassedChecks {
+    fn insert(&mut self, id: [u8; 32]) {
+        if !self.set.insert(id) {
+            return;
+        }
+        self.order.push_back(id);
+        while self.order.len() > MAX_PASSED_CHECKS {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+    }
+}
+
+/// Digest naming one check: a domain, then each part length-prefixed so
+/// distinct inputs can't run together.
+pub fn check_id(domain: &str, parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key(domain);
+    for part in parts {
+        h.update(&(part.len() as u64).to_be_bytes());
+        h.update(part);
+    }
+    *h.finalize().as_bytes()
 }
 
 impl CertStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// [`policy::check`], remembering signatures that passed. The result
+    /// is a pure function of the inputs, so a copy of a record already
+    /// checked (the walks of one PUT ending at one node, a watched PUT
+    /// passing through, a republish) costs a hash instead of a
+    /// post-quantum verification. Which keys may sign (a certificate being
+    /// current, not retired) is decided by the caller on every call.
+    pub fn check_signature(&self, keys: &[(u32, &[u8])], trusted: &[u32], msg: &[u8], sig: &[u8]) -> bool {
+        let trusted_bytes: Vec<u8> = trusted.iter().flat_map(|a| a.to_be_bytes()).collect();
+        let mut key_bytes = Vec::new();
+        for (a, pk) in keys {
+            key_bytes.extend_from_slice(&a.to_be_bytes());
+            key_bytes.extend_from_slice(&(pk.len() as u64).to_be_bytes());
+            key_bytes.extend_from_slice(pk);
+        }
+        let id = check_id("tarnet signature check v1", &[&trusted_bytes, &key_bytes, msg, sig]);
+        self.remembered(id, || policy::check(keys, trusted, msg, sig))
+    }
+
+    /// Run the pure check `check` named by `id` (see [`check_id`]), unless
+    /// it passed before.
+    pub fn remembered(&self, id: [u8; 32], check: impl FnOnce() -> bool) -> bool {
+        if self.passed.lock().unwrap().set.contains(&id) {
+            return true;
+        }
+        let ok = check();
+        if ok {
+            self.passed.lock().unwrap().insert(id);
+        }
+        ok
     }
 
     /// Accept a certificate: parse it, check it against the sequence floor,
@@ -320,6 +390,41 @@ mod tests {
 
     fn light() -> Keypair {
         Keypair::generate_light_identity()
+    }
+
+    #[test]
+    fn signature_checks_that_passed_are_remembered_and_failures_are_not() {
+        let kp = Keypair::generate();
+        let store = CertStore::new();
+        let msg = b"record";
+        let sig = kp.sign(msg);
+        let pk = kp.identity.signing.signing_pubkey_bytes();
+        let tarnet_api::bundle::Signer::Bundle(b) = tarnet_api::bundle::Signer::parse(&pk).unwrap() else {
+            panic!("machine keys are a bundle");
+        };
+        let keys = b.revealed();
+        let trusted = policy::trusted(b.kind);
+        assert!(store.check_signature(&keys, trusted, msg, &sig));
+        assert!(store.check_signature(&keys, trusted, msg, &sig));
+        assert_eq!(store.passed.lock().unwrap().set.len(), 1);
+        // Another message under the same signature is its own check, and
+        // fails every time.
+        assert!(!store.check_signature(&keys, trusted, b"other", &sig));
+        assert!(!store.check_signature(&keys, trusted, b"other", &sig));
+        assert_eq!(store.passed.lock().unwrap().set.len(), 1);
+        // A key set the policy doesn't trust is a different check.
+        assert!(!store.check_signature(&keys, &[], msg, &sig));
+    }
+
+    #[test]
+    fn the_passed_checks_memo_is_bounded() {
+        let mut passed = PassedChecks::default();
+        for i in 0..(MAX_PASSED_CHECKS as u32 + 10) {
+            passed.insert(check_id("test", &[&i.to_be_bytes()]));
+        }
+        assert_eq!(passed.set.len(), MAX_PASSED_CHECKS);
+        assert_eq!(passed.order.len(), MAX_PASSED_CHECKS);
+        assert!(!passed.set.contains(&check_id("test", &[&0u32.to_be_bytes()])));
     }
 
     #[test]

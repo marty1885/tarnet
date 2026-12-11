@@ -19,6 +19,12 @@ fn permits() -> &'static Arc<Semaphore> {
     })
 }
 
+/// Cores this machine has (at least 1): the CPU-seconds per second that
+/// public-key work can use.
+pub(crate) fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
 /// Run `f` on the blocking pool, bounded to one job per core. Outside a
 /// runtime it runs inline. A panic in `f` resumes in the caller.
 pub(crate) async fn offload<T, F>(f: F) -> T

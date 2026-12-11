@@ -195,7 +195,7 @@ pub(super) struct Slot<K: Hash + Eq + Copy> {
 }
 
 impl<K: Hash + Eq + Copy> Slot<K> {
-    fn take(map: &Arc<StdMutex<HashMap<K, usize>>>, key: K, max: usize) -> Option<Self> {
+    pub(super) fn take(map: &Arc<StdMutex<HashMap<K, usize>>>, key: K, max: usize) -> Option<Self> {
         let mut m = map.lock().unwrap();
         let n = m.entry(key).or_insert(0);
         if *n >= max {

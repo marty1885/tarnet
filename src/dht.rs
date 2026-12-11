@@ -372,7 +372,7 @@ fn check_zone_key(
                     .map_err(|_| Rejected::Invalid("invalid zone descriptor certificate"))?),
             };
             if cert.sid != r.sid
-                || !crate::identity::policy::check(
+                || !certs.check_signature(
                     &cert.sign_key_refs(),
                     crate::identity::policy::SIGNING,
                     signable,
@@ -442,7 +442,31 @@ pub fn verify_incoming_record(
             expires: Instant::now(),
             stored_at: Instant::now(),
         };
-        return Ok(crate::tns::publication::verify_envelope(&record)?);
+        // A pure check of the record's bytes (a work puzzle and a P-521
+        // signature), so a copy already checked here passes on its digest.
+        let id = crate::identity::check_id(
+            "tarnet tns envelope check v1",
+            &[
+                key,
+                &[record_type.as_u8(), signer_algo],
+                &sequence.to_be_bytes(),
+                signer.as_bytes(),
+                signer_pubkey,
+                value,
+                signature,
+            ],
+        );
+        let mut why = "invalid TNS candidate";
+        if certs.remembered(id, || match crate::tns::publication::verify_envelope(&record) {
+            Ok(()) => true,
+            Err(e) => {
+                why = e;
+                false
+            }
+        }) {
+            return Ok(());
+        }
+        return Err(why.into());
     }
     if record_type == RecordType::Content {
         // These fields participate in storage identity and watch deduplication.
@@ -784,13 +808,14 @@ pub struct DhtStore {
     limits: StorageLimits,
     db: Option<std::sync::Arc<crate::state::StateDb>>,
     /// Records that expired here, by (key, signer): the highest dead
-    /// sequence, and when to forget it.
+    /// version, and when to forget it (the type's TTL cap after the latest
+    /// death).
     /// TTLs are unsigned and nodes share no clock, so a copy arriving later
     /// (a replay, or a slow relay) can't be told apart from a fresh one by its
     /// TTL; instead, a record that died here is never stored here again,
     /// unless its owner signs a higher sequence. Remembered for the type's
     /// TTL cap, the longest any copy could claim to live.
-    dead: crate::bounded::BoundedMap<([u8; 64], [u8; 32]), (u64, u64)>,
+    dead: crate::bounded::BoundedMap<([u8; 64], [u8; 32]), ((u64, u64), Instant)>,
     /// Records (key, signer) that must never reach the database: a
     /// throwaway identity's. They live in memory only.
     memory_only: std::collections::HashSet<([u8; 64], [u8; 32])>,
@@ -1267,12 +1292,23 @@ impl DhtStore {
                 continue;
             }
             // The lifetime restarts with each death: a later sequence that
-            // died is remembered for the full cap after it died. Full: a
+            // died is remembered for its type's cap after it died, the
+            // longest any copy could claim to live. Full even then: a
             // replay of this one may be stored again.
             let k = (*r.key.as_bytes(), dead_id(r));
             let version = record_version(r);
-            let seq = self.dead.get(&k).map_or(version, |s| (*s).max(version));
-            let _ = self.dead.upsert(k, seq);
+            let seq = self
+                .dead
+                .get(&k)
+                .filter(|(_, forget)| *forget > now)
+                .map_or(version, |(s, _)| (*s).max(version));
+            let entry = (seq, now + max_ttl(r.record_type));
+            if self.dead.upsert(k, entry).is_err() {
+                // Full: make room from entries already past their own
+                // type's cap (the map only ages them out at the longest).
+                self.dead.retain(|_, (_, forget)| *forget > now);
+                let _ = self.dead.upsert(k, entry);
+            }
         }
         self.dead.expire(now);
     }
@@ -1281,7 +1317,7 @@ impl DhtStore {
     fn died_here(&self, record: &DhtRecord) -> bool {
         self.dead
             .get(&(*record.key.as_bytes(), dead_id(record)))
-            .is_some_and(|version| record_version(record) <= *version)
+            .is_some_and(|(version, forget)| *forget > Instant::now() && record_version(record) <= *version)
     }
 
     /// Our DHT ID.
@@ -2483,6 +2519,42 @@ mod tests {
         );
         let put = rec.to_put_msg();
         assert!((38..=40).contains(&put.ttl), "carried {}s", put.ttl);
+    }
+
+    #[test]
+    fn dead_records_are_forgotten_after_their_types_cap() {
+        // A record is remembered as dead for its own type's TTL cap, not
+        // the longest any type has: a full table makes room from entries
+        // past that, so short-lived churn (TNS candidates) can't fill it
+        // and switch replay protection off for everything else.
+        let kp = Keypair::generate();
+        let mut limits = StorageLimits::default();
+        limits.max_records = 2; // dead table holds 4
+        let mut store = DhtStore::with_limits(&PeerId([0u8; 32]), limits);
+        let now = Instant::now();
+        for i in 0..4u8 {
+            let _ = store.dead.upsert(([i; 64], [i; 32]), ((0, 9), now));
+        }
+        let key = DhtId([0x0E; 64]);
+        let short = signed_record_expiring(
+            &kp,
+            key,
+            RecordType::SignedContent,
+            3,
+            b"v".to_vec(),
+            expires_in(Duration::from_millis(20)),
+        );
+        assert!(store.put(VerifiedRecord::locally_trusted(short)));
+        std::thread::sleep(Duration::from_millis(30));
+        store.expire();
+        // The stale entries made room; this death is remembered.
+        let replay = signed_record(&kp, key, RecordType::SignedContent, 3, b"v".to_vec());
+        assert!(store.died_here(&replay));
+        assert!(!store.put(VerifiedRecord::verify_incoming(replay, &crate::identity::CertStore::new()).unwrap()));
+        // An entry past its own deadline no longer refuses anything.
+        let stale = DhtRecord { key: DhtId([0; 64]), signer: PeerId([0; 32]), ..signed_record(&kp, key, RecordType::SignedContent, 1, b"x".to_vec()) };
+        let _ = store.dead.upsert(([0; 64], [0; 32]), ((0, 9), Instant::now()));
+        assert!(!store.died_here(&stale));
     }
 
     #[test]

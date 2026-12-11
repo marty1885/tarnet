@@ -33,7 +33,7 @@ use tarnet_api::types::ServiceId;
 use tarnet_api::types::{IdentityScheme, KemAlgo, SigningAlgo};
 use tarnet_pq::{MlDsa, MlDsaSk, P521Sk, SlhDsa, SlhDsaSk};
 
-pub use certs::{CertError, CertStore, Lookup};
+pub use certs::{check_id, CertError, CertStore, Lookup};
 
 const MACHINE_LABEL: &str = "tarnet machine v3";
 const ROOT_LABEL: &str = "tarnet root v3";
@@ -984,10 +984,10 @@ pub fn check_signed(
         }
     }
     let ok = match &s {
-        Signer::Bundle(b) => policy::check(&b.revealed(), policy::trusted(b.kind), msg, sig),
+        Signer::Bundle(b) => certs.check_signature(&b.revealed(), policy::trusted(b.kind), msg, sig),
         Signer::Rooted(r) => match certs.lookup(r) {
             Lookup::Found(c) if c.retired => false,
-            Lookup::Found(c) => policy::check(&c.sign_key_refs(), policy::SIGNING, msg, sig),
+            Lookup::Found(c) => certs.check_signature(&c.sign_key_refs(), policy::SIGNING, msg, sig),
             Lookup::Missing if certs.is_superseded(r) => false,
             Lookup::Missing => return Verdict::NeedCert(*r),
         },
@@ -1164,6 +1164,26 @@ mod tests {
         assert!(IdentityKeypair::from_bytes(&bytes).is_ok());
         *bytes.last_mut().unwrap() ^= 1;
         assert!(IdentityKeypair::from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn a_remembered_signature_does_not_outlive_its_certificate() {
+        // The signature cache answers only "does this signature verify under
+        // these keys"; whether the certificate naming the keys is still
+        // current is looked up on every check.
+        let kp = Keypair::generate_light_identity();
+        let certs = CertStore::new();
+        certs.insert(&kp.identity.signing.cert().unwrap().bytes).unwrap();
+        let signer = kp.identity.signing.signing_pubkey_bytes();
+        let msg = b"record";
+        let sig = kp.identity.sign(msg);
+        let check = || check_signed(&certs, SignedBy::AnyIdentity, None, &signer, msg, &sig);
+        assert!(matches!(check(), Verdict::Valid));
+        assert!(matches!(check(), Verdict::Valid));
+        // A newer certificate supersedes the one that named the signing key.
+        let newer = kp.identity.recertify(policy::DEFAULT_SIGNING, 1).unwrap();
+        certs.insert(&newer.signing.cert().unwrap().bytes).unwrap();
+        assert!(matches!(check(), Verdict::Invalid));
     }
 
     #[tokio::test]

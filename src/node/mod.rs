@@ -45,6 +45,7 @@ mod certs;
 mod circuit;
 mod circuit_rekey;
 mod dht;
+mod dht_verify;
 mod directory;
 mod hidden_service;
 mod identity_mgmt;
@@ -725,6 +726,8 @@ pub struct Node {
     certs: crate::identity::CertStore,
     /// Certificate fetches in progress and recently failed.
     cert_fetch: certs::CertFetchState,
+    /// The CPU link peers may spend on DHT record checks.
+    dht_verify: dht_verify::VerifyGate,
     /// When we last sent each neighbour a full route dump on request.
     route_dumps_sent: Arc<Mutex<HashMap<PeerId, Instant>>>,
     /// Discovery handle for reconnection. Set by `run()`.
@@ -1072,6 +1075,7 @@ impl Node {
             ephemeral_key_pool: Arc::new(std::sync::Mutex::new(Vec::new())),
             certs,
             cert_fetch: certs::CertFetchState::default(),
+            dht_verify: dht_verify::VerifyGate::default(),
             ephemeral_sequences: Arc::new(std::sync::Mutex::new(HashMap::new())),
             route_dumps_sent: Arc::new(Mutex::new(HashMap::new())),
             discovery: Arc::new(Mutex::new(None)),
@@ -2351,6 +2355,7 @@ impl Node {
         self.routing_link_down(&peer_id).await;
         self.dht_watches.lock().await.remove_peer(&peer_id);
         self.dht_walker.neighbor_stores.lock().await.remove(&peer_id);
+        self.dht_verify.peer_gone(&peer_id);
         self.cleanup_peer_circuits(peer_id).await;
         let _ = self
             .channel_event_tx
@@ -3561,10 +3566,69 @@ mod tests {
         assert!(slots.try_acquire_at(a, later).is_none());
     }
 
+    fn running(node: Node) -> Arc<Node> {
+        let node = Arc::new(node);
+        let _ = node.weak_self.set(Arc::downgrade(&node));
+        node
+    }
+
+    fn end_of_walk_put(record: &crate::dht::VerifiedRecord) -> WireMessage {
+        // A node without links is the end of any walk.
+        record.record().to_put_msg().to_wire()
+    }
+
+    /// The end of a PUT walk checks and stores the record off the
+    /// sender's control lane: the handler returns before the check.
+    #[tokio::test]
+    async fn put_walks_are_checked_off_the_control_lane() {
+        let node = running(Node::new(Keypair::generate()));
+        let from = PeerId([7; 32]);
+        node.governor.lock().await.peer_connected(from);
+        let key = DhtId([0x41; 64]);
+        let record = signed(&Keypair::generate(), key, 1, b"value".to_vec());
+        node.handle_message(from, 0, end_of_walk_put(&record)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while node.dht_store.lock().await.get(&key).is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("record stored");
+    }
+
+    /// A peer that has spent its share of verification CPU has its
+    /// records dropped, not queued; other peers are unaffected.
+    #[tokio::test]
+    async fn a_peer_over_its_verification_share_is_shed() {
+        let mut node = Node::new(Keypair::generate());
+        node.dht_verify = dht_verify::VerifyGate::with_budget(0.0, 1.0);
+        let node = running(node);
+        let (greedy, other) = (PeerId([7; 32]), PeerId([8; 32]));
+        for p in [greedy, other] {
+            node.governor.lock().await.peer_connected(p);
+        }
+        node.dht_verify.charge(greedy, Duration::from_secs(5));
+        let signer = Keypair::generate();
+        let (shed, kept) = (DhtId([0x42; 64]), DhtId([0x43; 64]));
+        node.handle_message(greedy, 0, end_of_walk_put(&signed(&signer, shed, 1, b"a".to_vec()))).await.unwrap();
+        node.handle_message(other, 0, end_of_walk_put(&signed(&signer, kept, 1, b"b".to_vec()))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while node.dht_store.lock().await.get(&kept).is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the other peer's record stored");
+        assert!(node.dht_store.lock().await.get(&shed).is_empty());
+    }
+
     /// A GET response is accepted only for the key its token asked for.
     #[tokio::test]
     async fn get_response_for_another_key_is_dropped() {
-        let node = Node::new(Keypair::generate());
+        // Records are checked off the control lane, which needs the node
+        // shared as it is when running.
+        let node = Arc::new(Node::new(Keypair::generate()));
+        let _ = node.weak_self.set(Arc::downgrade(&node));
         let from = PeerId([7; 32]);
         node.governor.lock().await.peer_connected(from);
         let asked = DhtId([0x10; 64]);
@@ -3604,7 +3668,8 @@ mod tests {
         assert!(rx.try_recv().is_err());
 
         node.handle_message(from, 0, respond(asked)).await.unwrap();
-        assert_eq!(rx.try_recv().unwrap().record().key, asked);
+        let got = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(got.record().key, asked);
         // Delivered to the search, not stored.
         assert!(node.dht_store.lock().await.get(&asked).is_empty());
     }
