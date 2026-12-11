@@ -97,7 +97,8 @@ private final class ChannelBridge: NSObject, StreamDelegate {
 
     private func readLocal() {
         DispatchQueue.global(qos: .utility).async {
-            var buffer = [UInt8](repeating: 0, count: 4096)
+            // Keep only one slow-link frame outside the bounded local socket.
+            var buffer = [UInt8](repeating: 0, count: 260)
             var count: Int
             repeat {
                 count = Darwin.read(self.source.fileDescriptor, &buffer, buffer.count)
@@ -276,6 +277,7 @@ private final class Listener: NSObject, CBPeripheralManagerDelegate {
     init(path: String) {
         self.path = path
         super.init()
+        report("starting peripheral manager (authorization state \(CBManager.authorization.rawValue))")
         manager = CBPeripheralManager(delegate: self, queue: nil)
         DispatchQueue.global(qos: .utility).async {
             // Tarnet holds this pipe open for the lifetime of the listener.
@@ -285,6 +287,7 @@ private final class Listener: NSObject, CBPeripheralManagerDelegate {
     }
 
     func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+        report("peripheral manager state \(peripheral.state.rawValue)")
         switch peripheral.state {
         case .poweredOn:
             peripheral.publishL2CAPChannel(withEncryption: false)

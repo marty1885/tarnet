@@ -1,8 +1,8 @@
-use std::{path::PathBuf, process::Stdio};
+use std::{os::fd::OwnedFd, path::PathBuf, process::Stdio};
 
 use tokio::{
     io::AsyncReadExt,
-    net::UnixListener,
+    net::{UnixListener, UnixStream},
     process::{Child, ChildStdin, Command},
     sync::Mutex,
 };
@@ -14,6 +14,10 @@ use crate::{
 };
 
 pub const CHILD_MODE: &str = "--internal-core-bluetooth";
+
+// Don't let the helper's local IPC queue hide an entire radio transfer from
+// the link scheduler. Keep only a few link frames ahead of the radio.
+const HELPER_SEND_BUFFER: usize = 1024;
 
 pub struct BluetoothDiscovery {
     helper: PathBuf,
@@ -78,6 +82,7 @@ impl Discovery for BluetoothDiscovery {
                 return Err(bluetooth_error(format!("Core Bluetooth listener exited ({})", result?)));
             }
         };
+        socket2::SockRef::from(&stream).set_send_buffer_size(HELPER_SEND_BUFFER)?;
         let (mut reader, writer) = stream.into_split();
         ready(&mut reader).await?;
         Ok(Box::new(BluetoothTransport::new(reader, writer, ())))
@@ -87,16 +92,19 @@ impl Discovery for BluetoothDiscovery {
         let peer = address
             .strip_prefix("bt://")
             .ok_or_else(|| bluetooth_error("expected bt://auto or bt://PERIPHERAL-UUID"))?;
-        let mut child = Command::new(&self.helper)
+        let (local, helper) = std::os::unix::net::UnixStream::pair()?;
+        socket2::SockRef::from(&local).set_send_buffer_size(HELPER_SEND_BUFFER)?;
+        local.set_nonblocking(true)?;
+        let local = UnixStream::from_std(local)?;
+        let child = Command::new(&self.helper)
             .arg(CHILD_MODE)
             .arg("connect")
             .arg(peer)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdin(Stdio::from(OwnedFd::from(helper.try_clone()?)))
+            .stdout(Stdio::from(OwnedFd::from(helper)))
             .kill_on_drop(true)
             .spawn()?;
-        let mut reader = child.stdout.take().expect("piped Bluetooth stdout");
-        let writer = child.stdin.take().expect("piped Bluetooth stdin");
+        let (mut reader, writer) = local.into_split();
         ready(&mut reader).await?;
 
         Ok(Box::new(BluetoothTransport::new(reader, writer, child)))

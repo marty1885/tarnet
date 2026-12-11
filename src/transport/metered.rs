@@ -126,6 +126,10 @@ impl Transport for MeteredTransport {
     fn name(&self) -> &'static str {
         self.inner.name()
     }
+    fn tcp_peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.inner.tcp_peer_addr()
+    }
+
     fn remote_ip(&self) -> Option<std::net::IpAddr> {
         self.inner.remote_ip()
     }

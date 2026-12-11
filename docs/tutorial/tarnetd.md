@@ -35,6 +35,31 @@ enabled = false  # WebSocket (useful behind reverse proxies)
 enabled = true   # Bluetooth LE alongside other transports (macOS and Linux)
 ```
 
+On Linux, set `TARNET_BLE_RECEIVE_MTU` in the daemon's environment to test a
+different L2CAP receive MTU. It applies to incoming and outgoing BLE channels.
+The default is 128 bytes. The range is 23 through 65,535 bytes. Set 64 bytes for
+peers that need the previous default. The controller and kernel determine
+the maximum size of each segment sent over the link.
+
+**Identity creation defaults**
+
+Omit `[identity]` settings to use the defaults from the running release.
+Operators can pin a suite during a staged rollout by setting
+`identity.default_roots` and `identity.default_signing` to lists of algorithm
+names. For example, this pins the current suite.
+
+```toml
+[identity]
+default_roots = ["ml-dsa-87", "slh-dsa-shake-256s"]
+default_signing = ["ml-dsa-65"]
+```
+
+These settings apply to new rooted identities, including the default zone on a
+fresh daemon. Identity creation commands can still choose algorithms explicitly.
+For a suite migration, deploy verification support to peers before changing
+creation defaults. Existing zone IDs commit to their root keys and require a
+new zone ID and a signed successor certificate to migrate.
+
 **Bootstrap:**
 
 ```toml
@@ -51,6 +76,13 @@ Bootstrap peers can also be passed on the command line. A single known address i
 ```plaintext
 tarnetd --bootstrap tcp://192.168.1.50:7946
 tarnetd --bootstrap tcp://[fe80::1%eth0]:7946
+```
+
+On a direct Ethernet cable, mDNS can discover a peer over IPv6 link-local without a bootstrap entry. Both interfaces need IPv6 link-local addresses, and at least one daemon needs a TCP listener on its link-local address. To add a listener while retaining the IPv4 listener, set `transport.tcp.listen` as follows, substituting the local address and interface:
+
+```toml
+[transport.tcp]
+listen = ["0.0.0.0:7946", "[fe80::1%eth0]:7946"]
 ```
 
 Tarnet does not require the internet. The distance-vector routing handles arbitrary topologies. If two separate networks gain a node in common, routes and the DHT merge automatically. Private and link-local addresses are never advertised beyond the local network.

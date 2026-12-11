@@ -70,6 +70,12 @@ client_only = false
 # "never", or "always".
 landmark = "auto"
 
+[identity]
+# Optional creation overrides for new rooted identities.
+# Omit these to follow the defaults of the running release.
+# default_roots = ["ml-dsa-87", "slh-dsa-shake-256s"]
+# default_signing = ["ml-dsa-65"]
+
 [bootstrap]
 # Bootstrap peer transport URIs (repeatable)
 # Supports: tcp://host:port, ws://host/path, wss://host/path

@@ -1,6 +1,26 @@
 use super::*;
 
 impl Node {
+    /// Resolve an authenticated retirement handoff without changing any saved reference.
+    pub async fn identity_successor(
+        &self,
+        sid: &tarnet_api::types::ServiceId,
+        deadline: Instant,
+    ) -> Option<tarnet_api::types::ServiceId> {
+        if let Some(cert) = self.certs().current(sid).filter(|cert| cert.retired) {
+            return cert.successor.filter(|successor| successor != sid);
+        }
+        let mut search = self.dht_search(crate::dht::zone_key(sid), deadline).await;
+        while search.next().await.is_some() {
+            // ZoneKey verification inserts the root-authenticated certificate
+            // into the store and enforces the old identity's sequence floor.
+            if let Some(cert) = self.certs().current(sid).filter(|cert| cert.retired) {
+                return cert.successor.filter(|successor| successor != sid);
+            }
+        }
+        None
+    }
+
     pub async fn create_identity(
         &self,
         label: &str,
@@ -25,8 +45,8 @@ impl Node {
         roots: &[u32],
         signing: &[u32],
     ) -> Result<tarnet_api::types::ServiceId> {
-        let roots = if roots.is_empty() { crate::identity::policy::DEFAULT_ROOTS.to_vec() } else { roots.to_vec() };
-        let signing = if signing.is_empty() { crate::identity::policy::DEFAULT_SIGNING.to_vec() } else { signing.to_vec() };
+        let roots = if roots.is_empty() { self.identity_defaults.roots() } else { roots }.to_vec();
+        let signing = if signing.is_empty() { self.identity_defaults.signing() } else { signing }.to_vec();
         if self.identity_store.lock().await.get(label).is_some() {
             return Err(Error::Protocol("label already exists".into()));
         }
@@ -718,6 +738,34 @@ mod lifecycle_tests {
         // The signed content, and the ZoneKey carrying the certificate that
         // verifies it.
         assert_eq!(restarted.dht_store.lock().await.local_records_by(&default_signer).len(), 2);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn changing_identity_defaults_only_affects_new_identities() {
+        use crate::identity::policy::RootedDefaults;
+        use tarnet_api::bundle::algo;
+
+        let (db, path) = temp_db("identity-defaults");
+        let machine = Keypair::generate();
+        let limits = crate::state::StorageLimits::default();
+        let defaults = RootedDefaults::from_names(Some(&["ml-dsa-87".into()]), None).unwrap();
+        let node = Node::with_db_and_identity_defaults(machine.clone(), db.clone(), limits, defaults);
+        let default_sid = node.identity_store.lock().await.default_service_id();
+        let initial = node.keypair_for_service(&default_sid).await.unwrap();
+        assert_eq!(initial.identity.signing.cert().unwrap().roots.len(), 1);
+        drop(node);
+
+        let defaults = RootedDefaults::from_names(None, Some(&["ml-dsa-87".into()])).unwrap();
+        let restarted = Node::with_db_and_identity_defaults(
+            machine, db, crate::state::StorageLimits::default(), defaults,
+        );
+        assert_eq!(restarted.identity_store.lock().await.default_service_id(), default_sid);
+        let sid = restarted.create_identity("new", PrivacyLevel::Public, 1, IdentityScheme::DEFAULT).await.unwrap();
+        let created = restarted.keypair_for_service(&sid).await.unwrap();
+        let cert = created.identity.signing.cert().unwrap();
+        assert_eq!(cert.sign_keys[0].0, algo::MLDSA87);
+        assert_eq!(cert.roots.len(), 2);
         let _ = std::fs::remove_file(path);
     }
 

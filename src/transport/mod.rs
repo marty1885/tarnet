@@ -6,7 +6,7 @@ pub mod tcp;
 pub mod webrtc;
 pub mod ws;
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use tokio::sync::{mpsc, Mutex};
@@ -59,6 +59,10 @@ pub trait Transport: Send + Sync {
     fn remote_ip(&self) -> Option<std::net::IpAddr> {
         None
     }
+    /// Remote TCP endpoint, including the receiving interface for IPv6 link-local.
+    fn tcp_peer_addr(&self) -> Option<std::net::SocketAddr> {
+        None
+    }
     /// Approximate bandwidth in bytes/s, if known. Links use it to size frames
     /// and to scale timers, so a slow radio link isn't timed out while a
     /// message is still on the air. `None` means fast or unknown.
@@ -87,46 +91,79 @@ pub trait Discovery: Send + Sync {
 /// from the transport that actually understands the address.
 pub struct MultiDiscovery {
     accept_rx: Mutex<mpsc::Receiver<Box<dyn Transport>>>,
-    discoveries: Vec<Arc<dyn Discovery>>,
+    accept_tx: mpsc::Sender<Box<dyn Transport>>,
+    discoveries: Arc<RwLock<Vec<Arc<dyn Discovery>>>>,
 }
 
 impl MultiDiscovery {
     pub fn new(discoveries: Vec<Box<dyn Discovery>>) -> Self {
         let (tx, rx) = mpsc::channel(128);
-        let mut arcs: Vec<Arc<dyn Discovery>> = Vec::new();
-
+        let combined = Self {
+            accept_rx: Mutex::new(rx),
+            accept_tx: tx,
+            discoveries: Arc::default(),
+        };
         for disc in discoveries {
-            let disc: Arc<dyn Discovery> = Arc::from(disc);
-            arcs.push(disc.clone());
-            let tx = tx.clone();
-            tokio::spawn(async move {
-                loop {
-                    match disc.accept().await {
-                        Ok(transport) => {
-                            if tx.send(transport).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            log::error!("MultiDiscovery accept error: {}", e);
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            Self::register(&combined.discoveries, combined.accept_tx.clone(), disc);
+        }
+        combined
+    }
+
+    /// Initialize an optional transport alongside the already registered ones.
+    pub fn add_when_ready(
+        &self,
+        open: impl std::future::Future<Output = Option<Box<dyn Discovery>>> + Send + 'static,
+    ) {
+        let discoveries = Arc::downgrade(&self.discoveries);
+        let tx = self.accept_tx.clone();
+        tokio::spawn(async move {
+            let disc = tokio::select! {
+                _ = tx.closed() => return,
+                disc = open => disc,
+            };
+            if let (Some(disc), Some(discoveries)) = (disc, discoveries.upgrade()) {
+                Self::register(&discoveries, tx, disc);
+            }
+        });
+    }
+
+    fn register(
+        discoveries: &RwLock<Vec<Arc<dyn Discovery>>>,
+        tx: mpsc::Sender<Box<dyn Transport>>,
+        disc: Box<dyn Discovery>,
+    ) {
+        let disc: Arc<dyn Discovery> = Arc::from(disc);
+        discoveries.write().unwrap().push(disc.clone());
+        tokio::spawn(async move {
+            loop {
+                let result = tokio::select! {
+                    _ = tx.closed() => break,
+                    result = disc.accept() => result,
+                };
+                match result {
+                    Ok(transport) => {
+                        if tx.send(transport).await.is_err() {
+                            break;
                         }
                     }
+                    Err(e) => {
+                        log::error!("MultiDiscovery accept error: {}", e);
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
                 }
-            });
-        }
-
-        Self {
-            accept_rx: Mutex::new(rx),
-            discoveries: arcs,
-        }
+            }
+        });
     }
 }
 
 #[async_trait]
 impl Discovery for MultiDiscovery {
     fn supports_address(&self, addr: &str) -> bool {
-        self.discoveries.iter().any(|disc| disc.supports_address(addr))
+        self.discoveries
+            .read()
+            .unwrap()
+            .iter()
+            .any(|disc| disc.supports_address(addr))
     }
 
     async fn accept(&self) -> Result<Box<dyn Transport>> {
@@ -138,7 +175,8 @@ impl Discovery for MultiDiscovery {
 
     async fn connect(&self, addr: &str) -> Result<Box<dyn Transport>> {
         let mut last_err = None;
-        for disc in &self.discoveries {
+        let discoveries = self.discoveries.read().unwrap().clone();
+        for disc in &discoveries {
             if !disc.supports_address(addr) {
                 continue;
             }
@@ -156,6 +194,35 @@ impl Discovery for MultiDiscovery {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn deferred_listener_does_not_delay_existing_transports() {
+        let timeout = std::time::Duration::from_secs(2);
+        let addr = "127.0.0.1:0";
+        let immediate = tcp::TcpDiscovery::bind(&[addr.into()]).await.unwrap();
+        let immediate_addr = immediate.local_addrs()[0].to_string();
+        let deferred = tcp::TcpDiscovery::bind(&[addr.into()]).await.unwrap();
+        let deferred_addr = deferred.local_addrs()[0];
+        let discovery = MultiDiscovery::new(vec![Box::new(immediate)]);
+        let (ready, wait) = tokio::sync::oneshot::channel();
+        discovery.add_when_ready(async move {
+            wait.await.ok()?;
+            Some(Box::new(deferred) as Box<dyn Discovery>)
+        });
+
+        let _client = discovery.connect(&immediate_addr).await.unwrap();
+        let _server = tokio::time::timeout(timeout, discovery.accept())
+            .await
+            .unwrap()
+            .unwrap();
+
+        ready.send(()).unwrap();
+        let _client = tokio::net::TcpStream::connect(deferred_addr).await.unwrap();
+        tokio::time::timeout(timeout, discovery.accept())
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     async fn discovery() -> MultiDiscovery {
         MultiDiscovery::new(vec![

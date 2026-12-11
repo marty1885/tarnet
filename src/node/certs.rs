@@ -671,7 +671,16 @@ impl Node {
     pub(super) async fn send_cert_cell(&self, end: CircuitEnd, cmd: crate::circuit::RelayCellCommand, data: &[u8]) -> Result<()> {
         match end {
             CircuitEnd::Endpoint { from, circuit_id } => self.send_endpoint_relay_cell(from, circuit_id, cmd, data).await,
-            CircuitEnd::Initiator { circuit_id } => self.send_circuit_data_cmd(circuit_id, cmd, data).await,
+            CircuitEnd::Initiator { circuit_id } => {
+                // Both directions carry authentication control. Keep the
+                // initiator's fragments out of the droppable bulk data queue.
+                let cell = crate::circuit::RelayCell {
+                    command: cmd,
+                    stream_id: 0,
+                    data: data.to_vec(),
+                };
+                self.send_to_last_hop(circuit_id, &cell).await.map(|_| ())
+            }
         }
     }
 

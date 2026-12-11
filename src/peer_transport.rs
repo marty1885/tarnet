@@ -61,6 +61,12 @@ struct ScoredLink {
     next_heartbeat_at: Instant,
 }
 
+impl ScoredLink {
+    fn priority(&self) -> (bool, bool) {
+        (self.link.awaiting_peer(), self.link.is_slow())
+    }
+}
+
 /// Heartbeat scheduling parameters. Mean interval ~60s, clamped to
 /// [HEARTBEAT_MIN, HEARTBEAT_MAX] so a draw is always in a sane range.
 ///
@@ -106,8 +112,8 @@ fn next_heartbeat_delay() -> Duration {
 /// Manages multiple links to a single peer with scored failover.
 ///
 /// Tracks all links, picks the best one as active, and promotes the next-best
-/// when the active link dies. Hysteresis prevents flapping: a standby link
-/// must beat the active link's score by >20% to trigger promotion.
+/// when the active link dies. Among links with the same confirmation state
+/// and bandwidth class, a standby must beat the active score by more than 20%.
 struct PeerTransport {
     links: BTreeMap<LinkId, ScoredLink>,
     active: Option<LinkId>,
@@ -187,12 +193,15 @@ impl PeerTransport {
 
     /// Mark a specific link as having received a message.
     fn touch_recv(&mut self, id: LinkId) {
-        if let Some(sl) = self.links.get_mut(&id) {
-            sl.last_recv = Instant::now();
-        }
-        // This link may just have been confirmed by the peer; if the active
-        // one still isn't, switch.
-        if self.active != Some(id) && self.active_link().is_some_and(|l| l.awaiting_peer()) {
+        let Some(link) = self.links.get_mut(&id) else {
+            return;
+        };
+        link.last_recv = Instant::now();
+        // A newly confirmed standby can now outrank the active link.
+        let priority = link.priority();
+        if self.active.and_then(|active| self.links.get(&active))
+            .is_some_and(|active| priority < active.priority())
+        {
             self.recompute_active();
         }
     }
@@ -256,49 +265,23 @@ impl PeerTransport {
             return changed;
         }
 
-        // Find the best (lowest score) link. A link the peer hasn't confirmed
-        // yet (see `PeerLink::awaiting_peer`) ranks behind every confirmed one.
-        let best_id = *self
-            .links
-            .iter()
-            .min_by_key(|(_, sl)| (sl.link.awaiting_peer(), sl.score.score()))
-            .unwrap()
-            .0;
-
+        // Prefer confirmed links, then prefer the bandwidth class used by routing.
+        // Scores and hysteresis only compare links within the same class.
+        let (&best_id, best) = self.links.iter()
+            .min_by_key(|(_, link)| (link.priority(), link.score.score()))
+            .unwrap();
         let old_active = self.active;
-
-        match old_active {
-            None => {
-                // No current active — just pick the best
-                self.active = Some(best_id);
-            }
-            Some(current_id) if current_id == best_id => {
-                // Already the best, no change needed
+        if old_active == Some(best_id) {
+            return false;
+        }
+        if let Some(current) = old_active.and_then(|id| self.links.get(&id)) {
+            if best.priority() == current.priority()
+                && u128::from(best.score.score()) * 5 >= u128::from(current.score.score()) * 4
+            {
                 return false;
             }
-            Some(current_id) => {
-                // Hysteresis: standby must beat active by >20% to trigger promotion
-                // An unconfirmed active link yields to any confirmed one.
-                let current_score = self
-                    .links
-                    .get(&current_id)
-                    .filter(|sl| {
-                        !sl.link.awaiting_peer()
-                            || self.links[&best_id].link.awaiting_peer()
-                    })
-                    .map(|sl| sl.score.score())
-                    .unwrap_or(u64::MAX);
-                let best_score = self.links.get(&best_id).unwrap().score.score();
-
-                // If current link is gone (score=MAX), always switch.
-                // Otherwise require 20% improvement.
-                if current_score == u64::MAX || best_score * 5 < current_score * 4 {
-                    self.active = Some(best_id);
-                } else {
-                    return false;
-                }
-            }
         }
+        self.active = Some(best_id);
 
         // Update states
         for (&id, sl) in self.links.iter_mut() {
@@ -686,6 +669,7 @@ mod tests {
 
     /// In-memory bidirectional transport for testing PeerLink handshakes.
     struct MemTransport {
+        bandwidth: Option<u64>,
         tx: tokio::sync::mpsc::Sender<Vec<u8>>,
         rx: TokioMutex<tokio::sync::mpsc::Receiver<Vec<u8>>>,
     }
@@ -695,10 +679,12 @@ mod tests {
         let (tx_b, rx_b) = tokio::sync::mpsc::channel(64);
         (
             MemTransport {
+                bandwidth: None,
                 tx: tx_a,
                 rx: TokioMutex::new(rx_b),
             },
             MemTransport {
+                bandwidth: None,
                 tx: tx_b,
                 rx: TokioMutex::new(rx_a),
             },
@@ -734,14 +720,23 @@ mod tests {
         fn name(&self) -> &'static str {
             "mem"
         }
+        fn bandwidth_hint(&self) -> Option<u64> {
+            self.bandwidth
+        }
     }
 
     /// Create a pair of linked PeerLinks via in-memory transport for testing.
     async fn make_test_link_pair() -> (Arc<PeerLink>, Arc<PeerLink>) {
+        make_test_link_pair_with_bandwidth(None).await
+    }
+
+    async fn make_test_link_pair_with_bandwidth(bandwidth: Option<u64>) -> (Arc<PeerLink>, Arc<PeerLink>) {
         let id_a = Keypair::generate();
         let id_b = Keypair::generate();
 
-        let (a_transport, b_transport) = mem_transport_pair();
+        let (mut a_transport, mut b_transport) = mem_transport_pair();
+        a_transport.bandwidth = bandwidth;
+        b_transport.bandwidth = bandwidth;
 
         let (link_a, link_b) = tokio::join!(
             PeerLink::initiator(Box::new(a_transport), &id_a, None),
@@ -1006,6 +1001,25 @@ mod tests {
 
         // Active should still be the first link
         assert!(Arc::ptr_eq(pt.active_link().unwrap(), &link_a));
+    }
+
+    #[tokio::test]
+    async fn confirmed_fast_link_promotes_and_keeps_slow_fallback() {
+        let (slow, _) = make_test_link_pair_with_bandwidth(Some(512)).await;
+        let (_, fast) = make_test_link_pair().await;
+        fast.set_awaiting_peer(true);
+
+        let mut peer = PeerTransport::new();
+        peer.add_link(0, slow.clone());
+        assert!(!peer.add_link(1, fast.clone()));
+        assert_eq!(peer.active, Some(0));
+
+        fast.set_awaiting_peer(false);
+        peer.touch_recv(1);
+        assert_eq!(peer.active, Some(1));
+
+        peer.remove_link(1);
+        assert!(Arc::ptr_eq(peer.active_link().unwrap(), &slow));
     }
 
     #[tokio::test]

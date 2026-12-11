@@ -1259,6 +1259,7 @@ impl PeerLink {
         let task = tokio::spawn(async move {
             use crate::link_sched::Scheduler;
             use futures_util::FutureExt;
+            let byte_cap = sched_cfg.byte_cap;
             let mut sched = Scheduler::new(sched_cfg);
             // Records past the scheduler, packed into frames in order: at most
             // one frame's worth plus the rest of a fragmented message.
@@ -1300,7 +1301,8 @@ impl PeerLink {
                     .filter(|ka| ka.ping_id.is_some())
                     .and_then(|ka| ka.probe_nonce);
                 let last = records.len().saturating_sub(1);
-                let defer = class == crate::link_sched::Class::Background;
+                let defer = class == crate::link_sched::Class::Background
+                    || crate::link_sched::oversized_dht_record(&data, byte_cap);
                 for (i, bytes) in records.into_iter().enumerate() {
                     let rec = ReadyRecord {
                         bytes,
@@ -1789,6 +1791,10 @@ impl PeerLink {
     /// Transport name (e.g. "tcp", "ws", "webrtc").
     pub fn transport_name(&self) -> &'static str {
         self.transport_name
+    }
+
+    pub(crate) fn tcp_peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.transport.tcp_peer_addr()
     }
 
     /// Largest encoded wire message the link carries. Senders that build

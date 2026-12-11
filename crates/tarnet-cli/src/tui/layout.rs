@@ -535,7 +535,8 @@ fn privacy_badge(privacy: PrivacyLevel) -> (&'static str, Color) {
 
 fn peer_items(app: &App, inner: usize) -> Vec<ListItem<'static>> {
     let id_w = if inner >= 40 { 12 } else { 8 };
-    let show_transport = inner >= 34;
+    let show_rtt = inner >= id_w + 13 + 9;
+    let transport_w = inner.saturating_sub(id_w + if show_rtt { 13 } else { 5 });
     app.sorted_peers()
         .into_iter()
         .map(|peer| {
@@ -544,12 +545,17 @@ fn peer_items(app: &App, inner: usize) -> Vec<ListItem<'static>> {
             let mut spans = vec![
                 Span::styled(if active { "● " } else { "○ " }, fg(if active { OK } else { FAINT })),
                 Span::raw(format!("{} ", short_id(&peer.peer_id, id_w))),
-                Span::styled(format!("{:>8}", link.map_or("-".into(), |l| format_rtt(l.rtt_us))), muted()),
             ];
-            if show_transport {
+            if show_rtt {
+                spans.push(Span::styled(
+                    format!("{:>8}", link.map_or("-".into(), |l| format_rtt(l.rtt_us))),
+                    muted(),
+                ));
+            }
+            if transport_w > 0 {
                 if let Some(l) = link.filter(|l| l.state == "active") {
                     spans.push(Span::styled(
-                        format!("  {}", truncate(&l.transport, inner.saturating_sub(id_w + 13))),
+                        format!("  {}", truncate(&l.transport, transport_w)),
                         fg(ACCENT),
                     ));
                 }

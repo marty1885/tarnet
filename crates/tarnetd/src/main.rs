@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, Notify};
 
 use config::{CliOverrides, ResolvedConfig};
 
-/// mDNS dials in progress, by peer-id prefix: the addresses still to try
+/// mDNS dials in progress, by peer and interface: the addresses still to try
 /// and those already tried. mDNS often reports a peer's addresses over
 /// several resolutions in quick succession; one that arrives while a dial
 /// is running joins its queue rather than being dropped or opening a
@@ -150,27 +150,14 @@ async fn daemon() {
         }
     };
 
+    let identity_defaults = tarnet::identity::policy::RootedDefaults::from_names(
+        cfg.identity.default_roots.as_deref(),
+        cfg.identity.default_signing.as_deref(),
+    ).unwrap_or_else(|error| {
+        eprintln!("Invalid identity defaults: {error}");
+        std::process::exit(1);
+    });
     let opts = config::resolve(&data_dir, &config_dir, cfg, cli);
-
-    let bluetooth: Option<Box<dyn tarnet::transport::Discovery>> = if opts.bluetooth {
-        #[cfg(all(feature = "bluetooth", any(target_os = "linux", target_os = "macos")))]
-        {
-            match tarnet::transport::bluetooth::BluetoothDiscovery::open().await {
-                Ok(discovery) => Some(Box::new(discovery)),
-                Err(error) => {
-                    log::warn!("Bluetooth unavailable: {error}");
-                    None
-                }
-            }
-        }
-        #[cfg(not(all(feature = "bluetooth", any(target_os = "linux", target_os = "macos"))))]
-        {
-            log::warn!("Bluetooth requires a macOS or Linux build with the bluetooth feature");
-            None
-        }
-    } else {
-        None
-    };
 
     let identity = load_or_generate_identity(&opts.identity_path);
     let db = Arc::new(StateDb::open(&opts.state_path).unwrap_or_else(|e| {
@@ -184,7 +171,9 @@ async fn daemon() {
     let peer_id = identity.peer_id();
 
     #[allow(unused_mut)]
-    let mut node = Node::with_db(identity, db.clone(), StorageLimits::default());
+    let mut node = Node::with_db_and_identity_defaults(
+        identity, db.clone(), StorageLimits::default(), identity_defaults,
+    );
     node.set_link_limits(opts.max_inbound, opts.max_outbound);
     node.set_bandwidth_limits(opts.upload_limit, opts.download_limit);
     node.set_dht_store(opts.dht_store);
@@ -414,77 +403,93 @@ async fn daemon() {
     // Start mDNS discovery
     let _mdns_handle = if opts.mdns {
         let peer_hex = format!("{}", peer_id);
-        let tcp_port = local_addrs.first().map(|a| a.port()).unwrap_or(7946);
-        match mdns::start(&peer_hex, tcp_port) {
+        match mdns::start(&peer_hex, &local_addrs) {
             Ok((mut rx, handle)) => {
                 let event_tx = node.event_sender();
                 let identity_for_mdns = node.identity_clone();
                 let mdns_node = node.clone();
-                // mDNS re-resolves the same peer continuously; one dial per
-                // peer at a time keeps that from piling up redundant links.
+                // Coalesce repeated resolutions for a peer on the same interface.
                 let dials = Arc::new(MdnsDials::default());
                 tokio::spawn(async move {
                     while let Some((peer_prefix, addrs)) = rx.recv().await {
-                        // Skip if we already hold a link to this peer.
-                        if !peer_prefix.is_empty()
-                            && mdns_node
-                                .connected_peers()
-                                .await
-                                .iter()
-                                .any(|p| format!("{}", p).starts_with(&peer_prefix))
-                        {
-                            continue;
-                        }
-                        // A peer whose name didn't parse is keyed by its address.
-                        let key = if peer_prefix.is_empty() {
-                            addrs[0].to_string()
-                        } else {
-                            peer_prefix
-                        };
-                        if !dials.offer(&key, &addrs) {
-                            continue;
-                        }
-                        let tx = event_tx.clone();
-                        let id = identity_for_mdns.clone();
-                        let dials = dials.clone();
-                        tokio::spawn(async move {
-                            while let Some(addr) = dials.next(&key) {
-                                log::info!("mDNS: connecting to discovered peer at {}", addr);
-                                let stream = match tokio::time::timeout(
-                                    MDNS_CONNECT_TIMEOUT,
-                                    tokio::net::TcpStream::connect(addr),
-                                )
-                                .await
-                                {
-                                    Ok(Ok(stream)) => stream,
-                                    Ok(Err(e)) => {
-                                        log::info!("mDNS: could not connect to {}: {}", addr, e);
+                        let mut by_scope = std::collections::BTreeMap::<u32, Vec<_>>::new();
+                        for addr in addrs {
+                            let scope = match addr {
+                                std::net::SocketAddr::V6(v6) if v6.ip().is_unicast_link_local() => {
+                                    if mdns_node.has_link_local_tcp(&peer_prefix, v6).await {
                                         continue;
                                     }
-                                    Err(_) => {
-                                        log::info!("mDNS: connecting to {} timed out", addr);
-                                        continue;
-                                    }
-                                };
-                                let _ = stream.set_nodelay(true);
-                                let transport: Box<dyn tarnet::transport::Transport> =
-                                    Box::new(tarnet::transport::tcp::TcpTransport::new(stream));
-                                match tarnet::link::PeerLink::initiator(transport, &id, None).await {
-                                    Ok(link) => {
-                                        let link = Arc::new(link);
-                                        log::info!("mDNS: connected to {:?} at {}", link.remote_peer(), addr);
-                                        let _ = tx
-                                            .send(tarnet::node::NodeEvent::LinkUp(link.remote_peer(), link))
-                                            .await;
-                                    }
-                                    // The peer answered: its other addresses
-                                    // reach the same node and would fail alike.
-                                    Err(e) => log::warn!("mDNS: handshake with {} failed: {}", addr, e),
+                                    v6.scope_id()
                                 }
-                                dials.finish(&key);
-                                break;
+                                _ => 0,
+                            };
+                            by_scope.entry(scope).or_default().push(addr);
+                        }
+                        for (scope, addrs) in by_scope {
+                            if scope == 0 && !peer_prefix.is_empty()
+                                && mdns_node.connected_peers().await.iter()
+                                    .any(|p| p.to_string().starts_with(&peer_prefix))
+                            {
+                                continue;
                             }
-                        });
+                            // A separate queue per IPv6 interface lets a wired link
+                            // be discovered alongside existing links to the peer.
+                            let key = if peer_prefix.is_empty() {
+                                addrs[0].to_string()
+                            } else {
+                                format!("{peer_prefix}%{scope}")
+                            };
+                            if !dials.offer(&key, &addrs) {
+                                continue;
+                            }
+                            let peer_prefix = peer_prefix.clone();
+                            let tx = event_tx.clone();
+                            let id = identity_for_mdns.clone();
+                            let dials = dials.clone();
+                            tokio::spawn(async move {
+                                while let Some(addr) = dials.next(&key) {
+                                    log::info!("mDNS: connecting to discovered peer at {}", addr);
+                                    let stream = match tokio::time::timeout(
+                                        MDNS_CONNECT_TIMEOUT,
+                                        tokio::net::TcpStream::connect(addr),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(stream)) => stream,
+                                        Ok(Err(e)) => {
+                                            log::info!("mDNS: could not connect to {}: {}", addr, e);
+                                            continue;
+                                        }
+                                        Err(_) => {
+                                            log::info!("mDNS: connecting to {} timed out", addr);
+                                            continue;
+                                        }
+                                    };
+                                    let _ = stream.set_nodelay(true);
+                                    let transport: Box<dyn tarnet::transport::Transport> =
+                                        Box::new(tarnet::transport::tcp::TcpTransport::new(stream));
+                                    match tarnet::link::PeerLink::initiator(transport, &id, None).await {
+                                        Ok(link) if peer_prefix.is_empty()
+                                            || link.remote_peer().to_string().starts_with(&peer_prefix) => {
+                                            let link = Arc::new(link);
+                                            log::info!("mDNS: connected to {:?} at {}", link.remote_peer(), addr);
+                                            let _ = tx
+                                                .send(tarnet::node::NodeEvent::LinkUp(link.remote_peer(), link))
+                                                .await;
+                                        }
+                                        Ok(_) => {
+                                            log::warn!("mDNS: peer at {} did not match {}", addr, peer_prefix);
+                                            continue;
+                                        }
+                                        // The peer answered: its other addresses
+                                        // reach the same node and would fail alike.
+                                        Err(e) => log::warn!("mDNS: handshake with {} failed: {}", addr, e),
+                                    }
+                                    dials.finish(&key);
+                                    break;
+                                }
+                            });
+                        }
                     }
                 });
                 Some(handle)
@@ -515,8 +520,7 @@ async fn daemon() {
         }
     });
 
-    let mut discoveries: Vec<Box<dyn tarnet::transport::Discovery>> =
-        bluetooth.into_iter().collect();
+    let mut discoveries: Vec<Box<dyn tarnet::transport::Discovery>> = Vec::new();
     if opts.ws_enabled {
         let ws_discovery =
             tarnet::transport::ws::WsDiscovery::bind(&opts.ws_listen, opts.ws_path.clone())
@@ -534,10 +538,27 @@ async fn daemon() {
     if let Some(tcp_discovery) = tcp_discovery {
         discoveries.push(Box::new(tcp_discovery));
     }
-    let discovery = Box::new(MultiDiscovery::new(discoveries));
+    let discovery = MultiDiscovery::new(discoveries);
+    if opts.bluetooth {
+        #[cfg(all(feature = "bluetooth", any(target_os = "linux", target_os = "macos")))]
+        discovery.add_when_ready(async {
+            match tarnet::transport::bluetooth::BluetoothDiscovery::open().await {
+                Ok(bluetooth) => {
+                    log::info!("Bluetooth listener ready");
+                    Some(Box::new(bluetooth) as Box<dyn tarnet::transport::Discovery>)
+                }
+                Err(error) => {
+                    log::warn!("Bluetooth unavailable: {error}");
+                    None
+                }
+            }
+        });
+        #[cfg(not(all(feature = "bluetooth", any(target_os = "linux", target_os = "macos"))))]
+        log::warn!("Bluetooth requires a macOS or Linux build with the bluetooth feature");
+    }
 
     // Run the overlay node (blocking)
-    if let Err(e) = node.run(discovery, opts.bootstrap, opts.discovery).await {
+    if let Err(e) = node.run(Box::new(discovery), opts.bootstrap, opts.discovery).await {
         log::error!("Node error: {}", e);
         std::process::exit(1);
     }

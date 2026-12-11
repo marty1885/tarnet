@@ -572,6 +572,8 @@ struct PartialRelayMessage {
     last: Option<u8>,
     /// When a piece last arrived.
     last_piece: Instant,
+    /// Longest observed gap between pieces of this message.
+    piece_gap: Duration,
     /// When a repair was last asked for.
     asked: Option<Instant>,
     /// Repairs asked for so far.
@@ -585,6 +587,7 @@ impl PartialRelayMessage {
             rest: Default::default(),
             last: None,
             last_piece: now,
+            piece_gap: Duration::ZERO,
             asked: None,
             repairs: 0,
         }
@@ -659,7 +662,8 @@ struct DoneRelayMessage {
     /// Kept for redelivery while young and within [`DONE_RELAY_BYTES`].
     message: Option<RelayCell>,
     completed: Instant,
-    delivered: Instant,
+    last_piece: Instant,
+    redelivery_gap: Duration,
 }
 
 /// Messages in reassembly at once, per circuit direction. The oldest goes
@@ -673,6 +677,7 @@ const DONE_RELAY_BYTES: usize = 32 * 1024;
 const DONE_RELAY_TTL: Duration = Duration::from_secs(30);
 /// A retransmission's pieces arrive together: one redelivery per burst.
 const REDELIVER_GAP: Duration = Duration::from_millis(500);
+const MAX_REDELIVER_GAP: Duration = Duration::from_secs(4);
 /// Repairs asked for one message before leaving it to the sender's retry.
 pub const MAX_RELAY_REPAIRS: u8 = 6;
 
@@ -803,9 +808,6 @@ impl RelayAssembler {
             if let Some(d) = self.done.iter_mut().find(|d| d.slot == slot) {
                 if let Some(message) = &d.message {
                     if now.saturating_duration_since(d.completed) < DONE_RELAY_TTL {
-                        if now.saturating_duration_since(d.delivered) < REDELIVER_GAP {
-                            return None;
-                        }
                         let start = if index == 0 {
                             if head != Some((message.command, message.data.len())) {
                                 return None;
@@ -820,8 +822,11 @@ impl RelayAssembler {
                         {
                             return None;
                         }
-                        d.delivered = now;
-                        return Some(message.clone());
+                        let quiet = now.saturating_duration_since(d.last_piece);
+                        d.last_piece = now;
+                        // Measure from the previous piece, including pieces
+                        // suppressed within the same retransmission burst.
+                        return (quiet >= d.redelivery_gap).then(|| message.clone());
                     }
                     d.message = None;
                 }
@@ -846,6 +851,7 @@ impl RelayAssembler {
         if partial.bytes_held() + bytes.len() > RELAY_MESSAGE_MAX {
             return None;
         }
+        partial.piece_gap = partial.piece_gap.max(now.saturating_duration_since(partial.last_piece));
         partial.last_piece = now;
         match head {
             Some((command, total)) => partial.head = Some((command, total, bytes.to_vec())),
@@ -857,6 +863,8 @@ impl RelayAssembler {
             }
         }
         let (command, buf) = partial.complete()?;
+        let redelivery_gap = partial.piece_gap.saturating_mul(2)
+            .clamp(REDELIVER_GAP, MAX_REDELIVER_GAP);
         self.partials.remove(&slot);
         self.order.retain(|s| *s != slot);
         if message_id(command, stream_id, &buf) != id {
@@ -875,7 +883,8 @@ impl RelayAssembler {
             slot,
             message: Some(message.clone()),
             completed: now,
-            delivered: now,
+            last_piece: now,
+            redelivery_gap,
         });
         // Keep the newest contents within the byte budget.
         let mut kept = 0;
@@ -2456,6 +2465,27 @@ mod tests {
             assert!(a.push_at(p.clone(), later).is_none());
         }
         assert!(a.is_empty(), "redelivery holds no partial");
+    }
+
+    #[test]
+    fn slow_retransmission_redelivers_once_per_burst() {
+        let (cell, pieces) = pieces_of(2500, 0);
+        let t0 = Instant::now();
+        let spacing = Duration::from_millis(800);
+        let mut assembler = RelayAssembler::default();
+        let mut now = t0;
+        for piece in &pieces {
+            assembler.push_at(piece.clone(), now);
+            now += spacing;
+        }
+        now += spacing * 3;
+        assert_eq!(assembler.push_at(pieces[1].clone(), now).unwrap().data, cell.data);
+        for piece in &pieces[2..] {
+            now += spacing;
+            assert!(assembler.push_at(piece.clone(), now).is_none());
+        }
+        now += spacing * 3;
+        assert_eq!(assembler.push_at(pieces[0].clone(), now).unwrap().data, cell.data);
     }
 
     #[test]

@@ -1,5 +1,5 @@
-use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
-use std::net::{IpAddr, SocketAddr};
+use mdns_sd::{IfKind, ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
+use std::net::{SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -19,8 +19,18 @@ const EXCLUDED_IFACE_PREFIXES: &[&str] = &["wg", "tun", "tap", "veth", "docker",
 /// The returned handle keeps the daemon alive; drop it to stop.
 pub fn start(
     peer_id_hex: &str,
-    tcp_port: u16,
-) -> Result<(mpsc::UnboundedReceiver<(String, Vec<SocketAddr>)>, MdnsHandle), String> {
+    listeners: &[SocketAddr],
+) -> Result<
+    (
+        mpsc::UnboundedReceiver<(String, Vec<SocketAddr>)>,
+        MdnsHandle,
+    ),
+    String,
+> {
+    let tcp_port = listeners
+        .first()
+        .ok_or("mDNS requires a TCP listener")?
+        .port();
     let mdns = ServiceDaemon::new().map_err(|e| format!("mDNS daemon: {}", e))?;
 
     // Disable tunnel/VPN/virtual interfaces where multicast doesn't work
@@ -31,7 +41,7 @@ pub fn start(
     // Register our service
     let instance_name = format!("{}{}", INSTANCE_PREFIX, &peer_id_hex[..16]);
     let host = format!("{}.local.", instance_name);
-    let info = ServiceInfo::new(
+    let mut info = ServiceInfo::new(
         SERVICE_TYPE,
         &instance_name,
         &host,
@@ -41,6 +51,19 @@ pub fn start(
     )
     .map_err(|e| format!("mDNS service info: {}", e))?
     .enable_addr_auto();
+
+    // Advertise only addresses served by the listener at the advertised port.
+    info.set_interfaces(
+        listeners
+            .iter()
+            .filter(|addr| addr.port() == tcp_port)
+            .map(|addr| match addr {
+                SocketAddr::V4(v4) if v4.ip().is_unspecified() => IfKind::IPv4,
+                SocketAddr::V6(v6) if v6.ip().is_unspecified() => IfKind::All,
+                _ => IfKind::Addr(addr.ip()),
+            })
+            .collect(),
+    );
 
     mdns.register(info)
         .map_err(|e| format!("mDNS register: {}", e))?;
@@ -58,9 +81,9 @@ pub fn start(
         while let Ok(event) = receiver.recv() {
             match event {
                 ServiceEvent::ServiceResolved(info) => {
-                    let name = info.get_fullname().to_string();
+                    let name = info.get_fullname();
                     // Skip our own registration
-                    if name.contains(&our_instance) {
+                    if name.split('.').next() == Some(our_instance.as_str()) {
                         continue;
                     }
                     // The instance name is `tarnet-<16hex>._tarnet._tcp.local.`;
@@ -68,11 +91,23 @@ pub fn start(
                     // against links it already holds.
                     let peer_prefix = name
                         .strip_prefix(INSTANCE_PREFIX)
-                        .and_then(|s| s.get(..16))
+                        .and_then(|s| s.split('.').next())
+                        .filter(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
                         .unwrap_or("")
                         .to_string();
-                    let addrs: Vec<IpAddr> = info.get_addresses().iter().copied().collect();
-                    let candidates = candidate_addrs(&addrs, info.get_port());
+                    let addrs = info.get_addresses();
+                    let candidates = candidate_addrs(addrs.iter().filter_map(|ip| match ip {
+                        ScopedIp::V4(v4) => {
+                            Some(SocketAddr::new((*v4.addr()).into(), info.get_port()))
+                        }
+                        ScopedIp::V6(v6) => Some(SocketAddr::V6(SocketAddrV6::new(
+                            *v6.addr(),
+                            info.get_port(),
+                            0,
+                            v6.scope_id().index,
+                        ))),
+                        _ => None,
+                    }));
                     match candidates.first() {
                         Some(best) => {
                             log::info!(
@@ -83,9 +118,9 @@ pub fn start(
                             );
                             let _ = tx.send((peer_prefix, candidates));
                         }
-                        // Only IPv6 link-local so far: a later resolution
-                        // usually adds a routable address.
-                        None => log::debug!("mDNS: {} has no usable address yet ({:?})", name, addrs),
+                        None => {
+                            log::debug!("mDNS: {} has no usable address yet ({:?})", name, addrs)
+                        }
                     }
                 }
                 _ => {}
@@ -106,22 +141,23 @@ pub struct MdnsHandle {
     _daemon: Arc<ServiceDaemon>,
 }
 
-/// The addresses worth dialing for a peer, best first: routable IPv4, then
-/// routable IPv6, then IPv4 link-local. One link per peer is enough (they
-/// all usually cross the same NIC), so the dialer stops at the first that
-/// connects. IPv6 link-local addresses are left out: they can't be dialed
-/// without the interface they were seen on, which mDNS doesn't report.
-pub(crate) fn candidate_addrs(addrs: &[IpAddr], port: u16) -> Vec<SocketAddr> {
-    let rank = |a: &IpAddr| match a {
-        IpAddr::V4(v4) if v4.is_link_local() => Some(2),
-        IpAddr::V4(_) => Some(0),
-        IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80 => None,
-        IpAddr::V6(_) => Some(1),
-    };
-    let mut ranked: Vec<(u8, IpAddr)> = addrs.iter().filter_map(|a| Some((rank(a)?, *a))).collect();
-    ranked.sort_by_key(|(r, _)| *r);
-    ranked.dedup_by_key(|(_, a)| *a);
-    ranked.into_iter().map(|(_, a)| SocketAddr::new(a, port)).collect()
+/// Keep the receiving interface on IPv6 link-local addresses. Scope IDs are
+/// local to the receiver and are unnecessary on routable addresses.
+fn candidate_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut ranked: Vec<_> = addrs
+        .into_iter()
+        .filter_map(|addr| match addr {
+            SocketAddr::V6(v6) if v6.ip().is_unicast_link_local() => {
+                (v6.scope_id() != 0).then_some((0, addr))
+            }
+            SocketAddr::V4(v4) if v4.ip().is_link_local() => Some((3, addr)),
+            SocketAddr::V4(_) => Some((1, addr)),
+            SocketAddr::V6(v6) => Some((2, SocketAddr::new((*v6.ip()).into(), v6.port()))),
+        })
+        .collect();
+    ranked.sort_unstable();
+    ranked.dedup();
+    ranked.into_iter().map(|(_, addr)| addr).collect()
 }
 
 /// Returns interface names that match our exclusion prefixes.
@@ -145,26 +181,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn candidates_skip_ipv6_link_local_and_format_as_socket_addresses() {
-        let addrs: Vec<IpAddr> = [
-            "fe80::12ff:e0ff:fe3d:ade1",
-            "2407:4b00:4c09:8138:12ff:e0ff:fe3d:ade1",
-            "169.254.3.4",
-            "192.168.100.160",
+    fn candidates_preserve_link_local_scopes() {
+        let addrs = [
+            "[fe80::1%2]:7946",
+            "[fe80::1%3]:7946",
+            "[fe80::1%3]:7946",
+            "[fe80::1]:7946",
+            "[2001:db8::1%2]:7946",
+            "169.254.3.4:7946",
+            "192.168.100.160:7946",
         ]
-        .iter()
-        .map(|a| a.parse().unwrap())
-        .collect();
-        let got: Vec<String> = candidate_addrs(&addrs, 7946).iter().map(|a| a.to_string()).collect();
+        .map(|addr| addr.parse().unwrap());
+        let got: Vec<_> = candidate_addrs(addrs)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
         assert_eq!(
             got,
             [
+                "[fe80::1%2]:7946",
+                "[fe80::1%3]:7946",
                 "192.168.100.160:7946",
-                "[2407:4b00:4c09:8138:12ff:e0ff:fe3d:ade1]:7946",
+                "[2001:db8::1]:7946",
                 "169.254.3.4:7946",
             ]
         );
-        // Only link-local IPv6: nothing dialable yet.
-        assert!(candidate_addrs(&addrs[..1], 7946).is_empty());
     }
 }

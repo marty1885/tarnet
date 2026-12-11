@@ -18,7 +18,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use crate::wire::{MessageType, HEADER_SIZE};
+use crate::wire::{MessageType, WireMessage, HEADER_SIZE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Class {
@@ -30,7 +30,7 @@ pub(crate) enum Class {
     /// Circuit cells, channel and overlay data. Fair-queued per flow, sparse
     /// flows first.
     Data = 2,
-    /// DHT maintenance and lookups.
+    /// Background directory publication and maintenance.
     Background = 3,
 }
 
@@ -70,11 +70,23 @@ pub(crate) fn classify(msg: &[u8]) -> (Class, Option<u64>) {
         ChannelData | ChannelAck => (Class::Data, flow_of(4)),
         // Keyed by the origin's first bytes.
         Data | EncryptedData => (Class::Data, flow_of(6)),
-        DhtPut | DhtGet | DhtGetResponse | DhtWatch | DhtWatchNotify | DhtNeighbor | DhtGetCancel
-        | CertRequest | CertChunk | SampleWalk | SampleResult | DirPublish | PathTrace | PathTraceResult => {
+        // Interactive lookups share the bounded, fair data queue. Keep one
+        // flow per message type so many walks can't crowd out application data.
+        DhtGet | DhtGetResponse | CertRequest | CertChunk => (Class::Data, flow_of(0)),
+        DhtPut | DhtWatch | DhtWatchNotify | DhtNeighbor | DhtGetCancel
+        | SampleWalk | SampleResult | DirPublish | PathTrace | PathTraceResult => {
             (Class::Background, None)
         }
     }
+}
+
+/// A DHT record can exceed the whole slow-link backlog budget. These records
+/// use one separate slot and yield between fragments once they start sending.
+pub(crate) fn oversized_dht_record(data: &[u8], byte_cap: usize) -> bool {
+    data.len() > byte_cap && matches!(
+        WireMessage::peek_type(data),
+        Some(MessageType::DhtPut | MessageType::DhtGetResponse)
+    )
 }
 
 /// Scheduler tuning for one link.
@@ -183,6 +195,7 @@ pub(crate) struct Scheduler {
     fifo: [VecDeque<Queued>; 4],
     fifo_bytes: [usize; 4],
     fifo_codel: CoDel,
+    oversized_dht_record: Option<Vec<u8>>,
     /// Data flows, fair-queued.
     flows: HashMap<u64, (Flow, FlowList)>,
     new_flows: VecDeque<u64>,
@@ -218,6 +231,7 @@ impl Scheduler {
             fifo: Default::default(),
             fifo_bytes: [0; 4],
             fifo_codel: CoDel::default(),
+            oversized_dht_record: None,
             flows: HashMap::new(),
             new_flows: VecDeque::new(),
             old_flows: VecDeque::new(),
@@ -254,7 +268,7 @@ impl Scheduler {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.total_msgs == 0
+        self.total_msgs == 0 && self.oversized_dht_record.is_none()
     }
 
     /// Messages dropped so far (cap or queueing delay).
@@ -265,6 +279,20 @@ impl Scheduler {
     /// Queue a message. `critical` sends (circuit control the caller cannot
     /// afford to lose) are never below `CircuitControl`.
     pub(crate) fn push(&mut self, data: Vec<u8>, critical: bool, now: Instant) {
+        if oversized_dht_record(&data, self.cfg.byte_cap) {
+            if let Some(queued) = &self.oversized_dht_record {
+                self.dropped += 1;
+                // Keep the first reply, whose query is still waiting. A reply
+                // may displace a pending publication, since someone awaits it.
+                if WireMessage::peek_type(queued) == Some(MessageType::DhtGetResponse)
+                    || WireMessage::peek_type(&data) != Some(MessageType::DhtGetResponse)
+                {
+                    return;
+                }
+            }
+            self.oversized_dht_record = Some(data);
+            return;
+        }
         let (mut class, flow) = classify(&data);
         if critical && class > Class::CircuitControl {
             class = Class::CircuitControl;
@@ -345,11 +373,20 @@ impl Scheduler {
         }
     }
 
+    fn background_head(&self) -> Option<usize> {
+        self.oversized_dht_record.as_ref().map(Vec::len)
+            .or_else(|| self.fifo[Class::Background as usize].front().map(|q| q.data.len()))
+    }
+
+    fn pop_background(&mut self, now: Instant) -> Option<Vec<u8>> {
+        self.oversized_dht_record.take().or_else(|| self.pop_fifo(Class::Background, now))
+    }
+
     /// Next message to send, or `None` if nothing is queued.
     pub(crate) fn pop(&mut self, now: Instant) -> Option<Vec<u8>> {
-        let low_head = self.fifo[Class::Background as usize].front().map(|q| q.data.len());
-        if low_head.is_some_and(|len| self.low_credit >= len as f64) {
-            if let Some(data) = self.pop_fifo(Class::Background, now) {
+        let low_head = self.background_head();
+        if low_head.is_some_and(|len| self.low_credit >= (len as f64).min(MAX_LOW_CREDIT)) {
+            if let Some(data) = self.pop_background(now) {
                 self.low_credit = (self.low_credit - data.len() as f64).max(0.0);
                 return Some(data);
             }
@@ -366,7 +403,7 @@ impl Scheduler {
             }
             return Some(data);
         }
-        let data = self.pop_fifo(Class::Background, now)?;
+        let data = self.pop_background(now)?;
         self.low_credit = (self.low_credit - data.len() as f64).max(0.0);
         Some(data)
     }
@@ -381,7 +418,7 @@ impl Scheduler {
             .pop_fifo(Class::Control, now)
             .or_else(|| self.pop_fifo(Class::CircuitControl, now))
             .or_else(|| self.pop_data(now))?;
-        if !self.fifo[Class::Background as usize].is_empty() {
+        if self.background_head().is_some() {
             self.low_credit = (self.low_credit
                 + data.len() as f64 * LOW_CLASS_SHARE / (1.0 - LOW_CLASS_SHARE))
                 .min(MAX_LOW_CREDIT);
@@ -489,7 +526,7 @@ mod tests {
     }
 
     fn dht() -> Vec<u8> {
-        WireMessage::new(MessageType::DhtGet, vec![0; 50]).encode()
+        WireMessage::new(MessageType::DhtPut, vec![0; 50]).encode()
     }
 
     fn create() -> Vec<u8> {
@@ -509,6 +546,41 @@ mod tests {
             assert!(s.pop(at + ms(200)).is_some(), "message {k} dropped");
         }
         assert_eq!(s.dropped(), 0);
+    }
+
+    #[test]
+    fn oversized_directory_reply_does_not_consume_the_regular_queue() {
+        let now = Instant::now();
+        let mut config = cfg();
+        config.byte_cap = 1024;
+        let mut scheduler = Scheduler::new(config);
+        let publication = WireMessage::new(MessageType::DhtPut, vec![0; 42_000]).encode();
+        let reply = WireMessage::new(MessageType::DhtGetResponse, vec![1; 42_000]).encode();
+        let later = WireMessage::new(MessageType::DhtGetResponse, vec![2; 42_000]).encode();
+        scheduler.push(publication, false, now);
+        scheduler.push(reply.clone(), false, now);
+        scheduler.push(later, false, now);
+        scheduler.push(keepalive(), false, now);
+        scheduler.push(cell(1, 0), false, now);
+        assert_eq!(scheduler.pop_foreground(now), Some(keepalive()));
+        assert_eq!(scheduler.pop_foreground(now), Some(cell(1, 0)));
+        assert_eq!(scheduler.pop_foreground(now), None);
+        assert!(!scheduler.is_empty());
+        assert_eq!(scheduler.pop(now), Some(reply));
+        assert!(scheduler.is_empty());
+    }
+
+    #[test]
+    fn lookup_replies_go_ahead_of_publication() {
+        let now = Instant::now();
+        let mut scheduler = Scheduler::new(cfg());
+        let reply = WireMessage::new(MessageType::DhtGetResponse, vec![0; 50]).encode();
+        for _ in 0..8 {
+            scheduler.push(dht(), false, now);
+        }
+        scheduler.push(reply.clone(), false, now);
+        assert_eq!(scheduler.pop(now), Some(reply));
+        assert_eq!(scheduler.pop(now), Some(dht()));
     }
 
     #[test]

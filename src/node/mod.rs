@@ -664,6 +664,7 @@ pub struct Node {
     weak_self: std::sync::OnceLock<std::sync::Weak<Node>>,
     /// Identity store: named keypairs with privacy levels.
     identity_store: Arc<Mutex<IdentityStore>>,
+    identity_defaults: crate::identity::policy::RootedDefaults,
     /// Pool store: local name → joined virtual-cluster membership.
     pool_store: Arc<Mutex<PoolStore>>,
     /// Active pool claims this node advertises, keyed by (pool, service); refreshed by the lease timer.
@@ -832,12 +833,23 @@ impl Node {
             0,
             StorageLimits::default(),
             None,
+            Default::default(),
         )
     }
 
     /// Create a node backed by a persistent `StateDb`.
     /// Loads identities, DHT records, and metadata from the database.
     pub fn with_db(identity: Keypair, db: Arc<StateDb>, storage_limits: StorageLimits) -> Self {
+        Self::with_db_and_identity_defaults(identity, db, storage_limits, Default::default())
+    }
+
+    /// Apply creation defaults to new identities, including a fresh default zone.
+    pub fn with_db_and_identity_defaults(
+        identity: Keypair,
+        db: Arc<StateDb>,
+        storage_limits: StorageLimits,
+        identity_defaults: crate::identity::policy::RootedDefaults,
+    ) -> Self {
         let identities = db.load_identities().unwrap_or_default();
         let hello_seq = db
             .get_metadata("hello_sequence")
@@ -855,6 +867,7 @@ impl Node {
             sc_seq,
             storage_limits,
             Some(db),
+            identity_defaults,
         )
     }
 
@@ -865,6 +878,7 @@ impl Node {
         sc_seq: u64,
         storage_limits: StorageLimits,
         db: Option<Arc<StateDb>>,
+        identity_defaults: crate::identity::policy::RootedDefaults,
     ) -> Self {
         let peer_id = identity.peer_id();
         let identity_store = if identities.is_empty() {
@@ -872,7 +886,11 @@ impl Node {
             // in-memory one's default identity dies with it, so a single
             // ML-DSA-87 root is enough.
             let default_kp = if db.is_some() {
-                Keypair::generate_identity()
+                Keypair {
+                    identity: crate::identity::IdentityKeypair::generate_rooted(
+                        identity_defaults.roots(), identity_defaults.signing(),
+                    ).expect("validated identity creation defaults"),
+                }
             } else {
                 Keypair::generate_light_identity()
             };
@@ -1033,6 +1051,7 @@ impl Node {
             search: search::SearchState::new(),
             weak_self: std::sync::OnceLock::new(),
             identity_store: Arc::new(Mutex::new(identity_store)),
+            identity_defaults,
             pool_store: Arc::new(Mutex::new(pool_store)),
             pool_claims: Arc::new(Mutex::new(HashMap::new())),
             webrtc_connector: None,
@@ -2765,6 +2784,16 @@ impl Node {
     /// Get the list of connected peers.
     pub async fn connected_peers(&self) -> Vec<PeerId> {
         self.links.lock().await.keys().copied().collect()
+    }
+
+    /// Whether an authenticated link already uses this IPv6 link-local endpoint.
+    /// Incoming TCP links use an ephemeral source port, so compare IP and scope.
+    pub async fn has_link_local_tcp(&self, peer_prefix: &str, endpoint: std::net::SocketAddrV6) -> bool {
+        self.links.lock().await.all_links().iter().any(|link| {
+            link.remote_peer().to_string().starts_with(peer_prefix)
+                && matches!(link.tcp_peer_addr(), Some(std::net::SocketAddr::V6(addr))
+                    if addr.ip() == endpoint.ip() && addr.scope_id() == endpoint.scope_id())
+        })
     }
 
     /// Cost of the best route to `dest`, if any.

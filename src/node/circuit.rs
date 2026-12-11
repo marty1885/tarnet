@@ -1080,6 +1080,7 @@ impl Node {
             if !allow_cert_fetch {
                 return Ok(());
             }
+            log::debug!("STREAM_BEGIN on circuit {} is waiting for a client certificate", circuit_id);
             // Ask the client for its certificate over this circuit, off this
             // handler, then handle this STREAM_BEGIN again. Waiting for a
             // retransmission instead would need every cell of it to arrive
@@ -2180,7 +2181,7 @@ impl Node {
     }
 
     /// Send a relay message to the circuit's current last hop.
-    async fn send_to_last_hop(&self, circuit_id: u32, message: &RelayCell) -> Result<usize> {
+    pub(super) async fn send_to_last_hop(&self, circuit_id: u32, message: &RelayCell) -> Result<usize> {
         let mut circuits = self.circuits.outbound.lock().await;
         let circuit = circuits
             .get_mut(&circuit_id)

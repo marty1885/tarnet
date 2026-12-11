@@ -553,6 +553,70 @@ impl IdentityKeypair {
     /// [`recertify`](Self::recertify) with an explicit sequence.
     pub fn recertify_at(&self, seq: u64, signing: &[u32], generation: u32) -> Result<Self, &'static str> {
         let c = self.signing.cert().ok_or("not a rooted identity")?;
+        if c.retired {
+            return Err("identity is retired");
+        }
+        let roots = self.certificate_roots(c)?;
+        let falcon = if generation == self.generation() { self.signing.falcon().cloned() } else { None };
+        let signing = SigningKeypair::certify(&self.seed, &roots, signing, seq, generation, falcon)?;
+        Ok(Self {
+            seed: self.seed.clone(),
+            kem_generation: self.kem_generation,
+            signing,
+            kem: self.kem.clone(),
+        })
+    }
+
+    /// Sign a retirement certificate pointing to a replacement rooted identity.
+    /// The caller publishes this descriptor only after the successor is ready.
+    pub fn certify_successor(&self, successor: &Self) -> Result<Self, &'static str> {
+        let old = self.signing.cert().ok_or("not a rooted identity")?;
+        let new = successor.signing.cert().ok_or("successor is not a rooted identity")?;
+        if old.sid == new.sid || new.retired {
+            return Err("successor must be a different, active rooted identity");
+        }
+        if old.retired {
+            return if old.successor == Some(new.sid) {
+                Ok(self.clone())
+            } else {
+                Err("identity is already retired")
+            };
+        }
+        let seq = old.seq.checked_add(1).ok_or("certificate sequence exhausted")?;
+        let roots = self.certificate_roots(old)?;
+        let mut fields: Vec<_> = old
+            .sign_keys
+            .iter()
+            .map(|(algo, key)| Field::key(cert::field::SIGN_KEY, *algo, key))
+            .collect();
+        if let Some((algo, key)) = &old.blind_key {
+            fields.push(Field::key(cert::field::BLIND_KEY, *algo, key));
+        }
+        fields.push(Field {
+            ty: cert::field::RETIRED,
+            flags: cert::FLAG_CRITICAL,
+            value: Vec::new(),
+        });
+        fields.push(Field {
+            ty: cert::field::SUCCESSOR,
+            flags: 0,
+            value: new.sid.0.to_vec(),
+        });
+        let mut bytes = cert::encode_body(seq, &old.root_refs(), fields);
+        bytes.extend(roots.sign(&cert::signed_message(&bytes)));
+        let certificate = Arc::new(Cert::parse(&bytes).map_err(|_| "built an invalid certificate")?);
+        let blind = self.signing.blind_key().ok_or("missing zone blinding key")?;
+        let mut retired = self.clone();
+        retired.signing = SigningKeypair::rooted_from(
+            certificate,
+            self.signing.keys.clone(),
+            Arc::new(blind.clone()),
+            self.generation(),
+        );
+        Ok(retired)
+    }
+
+    fn certificate_roots(&self, c: &Cert) -> Result<KeySet, &'static str> {
         let mut root_keys = Vec::new();
         for (a, pk) in &c.roots {
             let k = derive_or_err(ROOT_LABEL, &self.seed, *a, &[])?;
@@ -561,14 +625,7 @@ impl IdentityKeypair {
             }
             root_keys.push((*a, Arc::new(k)));
         }
-        let falcon = if generation == self.generation() { self.signing.falcon().cloned() } else { None };
-        let signing = SigningKeypair::certify(&self.seed, &KeySet(root_keys), signing, seq, generation, falcon)?;
-        Ok(Self {
-            seed: self.seed.clone(),
-            kem_generation: self.kem_generation,
-            signing,
-            kem: self.kem.clone(),
-        })
+        Ok(KeySet(root_keys))
     }
 
     /// The everyday keys' generation (rooted identities; 0 otherwise).
@@ -1109,41 +1166,42 @@ mod tests {
         assert!(IdentityKeypair::from_bytes(&bytes).is_err());
     }
 
-    #[test]
-    fn zone_descriptor_delivers_root_signed_retirement() {
+    #[tokio::test]
+    async fn zone_descriptor_delivers_root_signed_successor() {
         use crate::dht::{DhtStore, RecordSource, VerifiedRecord};
 
         let owner = Keypair::generate_light_identity();
-        let signing = &owner.identity.signing;
-        let cert = signing.cert().unwrap();
-        let root = derive_or_err(ROOT_LABEL, &owner.identity.seed, algo::MLDSA87, &[]).unwrap();
-        let mut fields = cert.sign_keys.iter()
-            .map(|(algo, key)| Field::key(cert::field::SIGN_KEY, *algo, key))
-            .collect::<Vec<_>>();
-        fields.push(Field { ty: cert::field::RETIRED, flags: cert::FLAG_CRITICAL, value: vec![] });
-        let mut bytes = cert::encode_body(cert.seq + 1, &cert.root_refs(), fields);
-        bytes.extend(KeySet(vec![(algo::MLDSA87, Arc::new(root))]).sign(&cert::signed_message(&bytes)));
-        let retired_cert = Arc::new(Cert::parse(&bytes).unwrap());
-        let mut retired = owner.clone();
-        retired.identity.signing = SigningKeypair::rooted_from(
-            retired_cert, signing.keys.clone(), Arc::new(signing.blind_key().unwrap().clone()), 0,
-        );
+        let successor = Keypair::generate_light_identity();
+        assert!(owner.identity.certify_successor(&owner.identity).is_err());
+        let retired = Keypair { identity: owner.identity.certify_successor(&successor.identity).unwrap() };
+        assert_eq!(retired.identity.service_id(), owner.identity.service_id());
+        assert!(retired.identity.recertify(policy::DEFAULT_SIGNING, 1).is_err());
+        let repeated = retired.identity.certify_successor(&successor.identity).unwrap();
+        assert_eq!(repeated.signing.cert().unwrap().id(), retired.identity.signing.cert().unwrap().id());
 
         let ttl = std::time::Duration::from_secs(60);
         let before = VerifiedRecord::new_zone_key(&owner, 100, ttl);
         let after = VerifiedRecord::new_zone_key(&retired, 1, ttl);
         let key = before.record().key;
-        let verifier = CertStore::new();
+        let node = crate::node::Node::new(Keypair::generate());
+        let verifier = node.certs();
         let mut store = DhtStore::new(&owner.peer_id());
-        let before = VerifiedRecord::verify_incoming(before.into_inner(), &verifier).unwrap();
+        let before = VerifiedRecord::verify_incoming(before.into_inner(), verifier).unwrap();
         assert!(store.put_from(before, RecordSource::Local));
-        let after = VerifiedRecord::verify_incoming(after.into_inner(), &verifier).unwrap();
+        let after = VerifiedRecord::verify_incoming(after.into_inner(), verifier).unwrap();
         assert!(store.put_from(after, RecordSource::Local));
         assert_eq!(store.get(&key)[0].sequence, 1);
         let sid = owner.identity.service_id();
+        let current = verifier.current(&sid).unwrap();
+        assert!(current.retired);
+        assert_eq!(current.successor, Some(successor.identity.service_id()));
+        assert_eq!(
+            node.identity_successor(&sid, std::time::Instant::now()).await,
+            Some(successor.identity.service_id()),
+        );
         let signer = retired.identity.signing.signing_pubkey_bytes();
         assert!(!verify_signed(
-            &verifier, SignedBy::Service(&sid), None, &signer, b"record", &retired.identity.sign(b"record"),
+            verifier, SignedBy::Service(&sid), None, &signer, b"record", &retired.identity.sign(b"record"),
         ));
     }
 

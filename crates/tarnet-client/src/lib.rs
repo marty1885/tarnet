@@ -34,6 +34,9 @@ use tarnet_api::types::{
     ContentHandle, DhtId, IdentityScheme, KemAlgo, PeerId, PrivacyLevel, ServiceId, SigningAlgo,
 };
 
+/// A connect can spend minutes resolving and authenticating on a slow link.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// Per-connection data channel: conn_id -> sender.
 type ConnDataMap = Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>;
 
@@ -343,7 +346,7 @@ impl ServiceApi for IpcServiceApi {
         port: &str,
     ) -> ApiResult<Connection> {
         let payload = encode_payload(&(service_id, mode, port.to_string()));
-        let (status, resp) = self.request(METHOD_CONNECT, &payload).await?;
+        let (status, resp) = self.request_with_timeout(METHOD_CONNECT, &payload, CONNECT_TIMEOUT).await?;
         Self::check_status(status, &resp)?;
         let r: ConnectResp = decode_payload(&resp)?;
         self.make_ipc_connection(r.conn_id, r.remote_service_id, r.mode, r.port)
@@ -476,7 +479,7 @@ impl ServiceApi for IpcServiceApi {
             source,
         };
         let (status, resp) = self
-            .request_with_timeout(METHOD_CONNECT_AS, &encode_payload(&req), std::time::Duration::from_secs(120))
+            .request_with_timeout(METHOD_CONNECT_AS, &encode_payload(&req), CONNECT_TIMEOUT)
             .await?;
         Self::check_status(status, &resp)?;
         let r: ConnectResp = decode_payload(&resp)?;
@@ -843,7 +846,7 @@ impl ServiceApi for IpcServiceApi {
             source,
         };
         let (status, resp) = self
-            .request_with_timeout(METHOD_CONNECT_TO_AS, &encode_payload(&req), std::time::Duration::from_secs(120))
+            .request_with_timeout(METHOD_CONNECT_TO_AS, &encode_payload(&req), CONNECT_TIMEOUT)
             .await?;
         Self::check_status(status, &resp)?;
         let r: ConnectResp = decode_payload(&resp)?;
@@ -853,7 +856,7 @@ impl ServiceApi for IpcServiceApi {
 
     async fn connect_to(&self, target: &str, mode: PortMode, port: &str) -> ApiResult<Connection> {
         let payload = encode_payload(&(target.to_string(), mode, port.to_string()));
-        let (status, resp) = self.request(METHOD_CONNECT_TO, &payload).await?;
+        let (status, resp) = self.request_with_timeout(METHOD_CONNECT_TO, &payload, CONNECT_TIMEOUT).await?;
         Self::check_status(status, &resp)?;
         let r: ConnectResp = decode_payload(&resp)?;
         self.make_ipc_connection(r.conn_id, r.remote_service_id, r.mode, r.port)

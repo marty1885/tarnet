@@ -33,9 +33,9 @@ pub use tarnet_api::service::TnsResolution;
 pub const MAX_DELEGATION_DEPTH: usize = 16;
 /// How long to wait for a single DHT lookup step.
 const PER_STEP_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long to wait for the entire resolution chain. A step past
-/// `PER_STEP_TIMEOUT` is one still receiving a reply over a slow link.
+/// How long to wait for the entire resolution chain, including slow-link steps.
 const TOTAL_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(60);
+const SLOW_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(240);
 /// How long a label lookup asks one lane before asking the other three.
 const LANE_HEDGE_DELAY: Duration = Duration::from_secs(1);
 /// Least time a lane asked late gets to answer.
@@ -686,7 +686,13 @@ pub(crate) fn open_bundle(
 /// Returns the terminal record set or a resolution error. Never hangs —
 /// bounded by per-step and total timeouts plus a delegation depth limit.
 pub async fn resolve(node: &Node, zone: ServiceId, name: &str) -> TnsResolution {
-    match tokio::time::timeout(TOTAL_RESOLUTION_TIMEOUT, resolve_inner(node, zone, name, 0)).await
+    let step_budget = node.tns_lookup_budget(PER_STEP_TIMEOUT).await;
+    let timeout = if step_budget > PER_STEP_TIMEOUT {
+        SLOW_RESOLUTION_TIMEOUT
+    } else {
+        TOTAL_RESOLUTION_TIMEOUT
+    };
+    match tokio::time::timeout(timeout, resolve_inner(node, zone, name, 0)).await
     {
         Ok(result) => result,
         Err(_) => TnsResolution::Error("total resolution timeout exceeded".into()),
@@ -846,15 +852,15 @@ async fn fetch_records(node: &Node, zone: &ServiceId, label: &str) -> Vec<TnsRec
         }
     }
 
-    let deadline = Instant::now() + PER_STEP_TIMEOUT;
+    let step_budget = node.tns_lookup_budget(PER_STEP_TIMEOUT).await;
+    let deadline = Instant::now() + step_budget;
     let Some(pk) = fetch_zone_keys(node, zone, deadline).await else {
+        log::debug!("TNS {:?}/{}: zone descriptor unavailable", zone, label);
+        // A missing descriptor tells us nothing about whether the label exists.
         let mut cache = node.tns_cache().lock().await;
-        if let Some(records) = cache.get(zone, label) {
-            return records.clone();
-        }
-        cache.insert_negative(*zone, label.to_string());
-        return Vec::new();
+        return cache.get(zone, label).cloned().unwrap_or_default();
     };
+    log::trace!("TNS {:?}/{}: looking up authenticated label", zone, label);
     let floor = node
         .tns_cache()
         .lock()
@@ -869,7 +875,7 @@ async fn fetch_records(node: &Node, zone: &ServiceId, label: &str) -> Vec<TnsRec
     // The neighbours the first lane's walks went through: only a slow
     // reply from them postpones the other lanes.
     let first_hops = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let step_deadline = Instant::now() + PER_STEP_TIMEOUT;
+    let step_deadline = Instant::now() + step_budget;
     let lane_search = |lane: u8, hops_out: Option<std::sync::Arc<std::sync::Mutex<Vec<PeerId>>>>| {
         use futures_util::stream;
         let pk = &pk;

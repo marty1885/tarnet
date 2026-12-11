@@ -42,7 +42,8 @@ pub(super) const MAX_QUERY_TOKENS: usize = 65_536;
 pub(super) const SLOW_REPLY_MIN_AGE: Duration = Duration::from_secs(1);
 pub(super) const SLOW_REPLY_WINDOW: Duration = Duration::from_secs(2);
 /// How long a query token lives.
-pub(super) const QUERY_TOKEN_TTL: Duration = Duration::from_secs(30);
+pub(super) const QUERY_TOKEN_TTL: Duration = Duration::from_secs(120);
+const FAST_QUERY_EXTENSION: Duration = Duration::from_secs(30);
 /// Visits of one GET walk a node forwards. Walks revisit a node only in
 /// their random phase or right after it, so a few is plenty.
 const MAX_GET_VISITS: usize = 4;
@@ -80,6 +81,11 @@ impl DhtWalker {
         let count = crate::dht::walk_count(n, peers.len());
         peers.shuffle(&mut rand::thread_rng());
         (0..count).map(|i| peers[i % peers.len()]).collect()
+    }
+
+    async fn has_only_slow_links(&self) -> bool {
+        let links = self.links.lock().await;
+        !links.is_empty() && links.iter().all(|(_, link)| link.is_slow())
     }
 
     /// Whether a large message is still arriving slowly from any of `hops`.
@@ -120,7 +126,17 @@ impl DhtWalker {
         let send_deadline = deadline.min(Instant::now() + QUERY_TOKEN_TTL);
         let mut hops = self.first_hops().await;
         hops.truncate(hops.len().div_ceil(walk_divisor));
+        // Multiple walks via the same slow neighbour can queue several copies
+        // of a large answer. A later round can retry that neighbour if needed.
+        {
+            let links = self.links.lock().await;
+            let mut slow_hops = HashSet::new();
+            hops.retain(|peer| {
+                !links.get(peer).is_some_and(|link| link.is_slow()) || slow_hops.insert(*peer)
+            });
+        }
         let count = hops.len();
+        log::trace!("DHT GET {:?}: launching on {} hop(s)", DhtId(*key), count);
         // Each token remembers the first hop it leaves through: responses
         // under it are taken only from there.
         let walks: Vec<([u8; 32], PeerId)> = {
@@ -537,6 +553,8 @@ impl Node {
             }
             out
         };
+        log::trace!("DHT GET {:?} from {:?}: {} local record(s)",
+            DhtId(get.key), to, records.len());
         if records.is_empty() {
             return;
         }
@@ -556,6 +574,8 @@ impl Node {
 
     pub(super) async fn handle_dht_get_response(&self, from: PeerId, payload: &[u8]) -> Result<()> {
         let mut resp = DhtGetResponseMsg::from_bytes(payload)?;
+        log::trace!("DHT GET reply {:?} from {:?}: {} bytes, {} record(s)",
+            DhtId(resp.key), from, payload.len(), resp.records.len());
         for rec in &mut resp.records {
             rec.ttl = crate::dht::clamp_ttl_secs(rec.record_type, rec.ttl);
         }
@@ -1378,6 +1398,16 @@ impl Node {
         self.dht_search_with_divisor(key, deadline, 1).await
     }
 
+    /// A signed descriptor can take most of the reverse path's lifetime to
+    /// arrive when every available first hop is slow.
+    pub(crate) async fn tns_lookup_budget(&self, fast_budget: Duration) -> Duration {
+        if self.dht_walker.has_only_slow_links().await {
+            fast_budget.max(QUERY_TOKEN_TTL)
+        } else {
+            fast_budget
+        }
+    }
+
     pub(crate) async fn dht_search_tns(&self, key: DhtId, deadline: Instant) -> DhtSearch {
         self.dht_search_with_divisor(key, deadline, 2).await
     }
@@ -1417,6 +1447,12 @@ impl Node {
         } else {
             SEARCH_ROUNDS - 1
         };
+        let slow_only = self.dht_walker.has_only_slow_links().await;
+        let (relaunch_interval, extension) = if slow_only {
+            (SLOW_SEARCH_RELAUNCH_INTERVAL, QUERY_TOKEN_TTL)
+        } else {
+            (SEARCH_RELAUNCH_INTERVAL, FAST_QUERY_EXTENSION)
+        };
         DhtSearch {
             held,
             rx,
@@ -1428,12 +1464,13 @@ impl Node {
                 .collect(),
             deadline,
             latest: if deadline > Instant::now() {
-                deadline.max(Instant::now() + QUERY_TOKEN_TTL)
+                deadline.max(Instant::now() + extension)
             } else {
                 deadline
             },
             rounds_left,
-            next_round: Instant::now() + SEARCH_RELAUNCH_INTERVAL,
+            next_round: Instant::now() + relaunch_interval,
+            relaunch_interval,
             walk_divisor,
             seen: HashSet::new(),
             walker: self.dht_walker.clone(),
@@ -1499,6 +1536,7 @@ impl Node {
 const SEARCH_ROUNDS: u32 = 3;
 /// Time between search rounds.
 const SEARCH_RELAUNCH_INTERVAL: Duration = Duration::from_millis(1500);
+const SLOW_SEARCH_RELAUNCH_INTERVAL: Duration = Duration::from_secs(30);
 /// Records a search buffers before its reader takes them.
 const SEARCH_BUFFER: usize = 256;
 
@@ -1516,6 +1554,7 @@ pub struct DhtSearch {
     deadline: Instant,
     rounds_left: u32,
     next_round: Instant,
+    relaunch_interval: Duration,
     /// How far the deadline may move while replies are still arriving.
     latest: Instant,
     walk_divisor: usize,
@@ -1586,7 +1625,10 @@ impl DhtSearch {
                                 continue;
                             }
                             if relaunch && Instant::now() >= self.next_round {
-                                self.next_round = Instant::now() + SEARCH_RELAUNCH_INTERVAL;
+                                self.next_round = Instant::now() + self.relaunch_interval;
+                                if self.walker.receiving_slowly(self.rounds.iter().flat_map(|round| round.hops())).await {
+                                    continue;
+                                }
                                 let tokens = self
                                     .walker
                                     .launch_get(self.key.as_bytes(), (&self.registry, &self.tx), self.deadline, self.walk_divisor)

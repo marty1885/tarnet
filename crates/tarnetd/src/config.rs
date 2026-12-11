@@ -13,6 +13,7 @@ pub struct Config {
     pub bootstrap: BootstrapConfig,
     pub socks: SocksConfig,
     pub core: CoreConfig,
+    pub identity: IdentityConfig,
 }
 
 impl Default for Config {
@@ -22,8 +23,16 @@ impl Default for Config {
             bootstrap: BootstrapConfig::default(),
             socks: SocksConfig::default(),
             core: CoreConfig::default(),
+            identity: IdentityConfig::default(),
         }
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IdentityConfig {
+    pub default_roots: Option<Vec<String>>,
+    pub default_signing: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -410,6 +419,25 @@ pub fn write_defaults_file(config_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_defaults_are_optional_and_reject_untrusted_algorithms() {
+        use tarnet::identity::policy::{RootedDefaults, DEFAULT_ROOTS, DEFAULT_SIGNING};
+
+        let config: Config = toml::from_str(include_str!("tarnetd.defaults.toml")).unwrap();
+        let defaults = RootedDefaults::from_names(
+            config.identity.default_roots.as_deref(),
+            config.identity.default_signing.as_deref(),
+        ).unwrap();
+        assert_eq!(defaults.roots(), DEFAULT_ROOTS);
+        assert_eq!(defaults.signing(), DEFAULT_SIGNING);
+
+        for value in [r#"["falcon-512"]"#, "[]", r#"["ml-dsa-87", "ml-dsa-87"]"#] {
+            let config: Config =
+                toml::from_str(&format!("[identity]\ndefault_roots = {value}")).unwrap();
+            assert!(RootedDefaults::from_names(config.identity.default_roots.as_deref(), None).is_err());
+        }
+    }
 
     #[test]
     fn bluetooth_can_be_disabled_in_config_and_overridden_on_the_command_line() {

@@ -696,12 +696,8 @@ impl Node {
             return;
         }
 
-        let connected = self.connected_peers().await;
-        if connected.is_empty() {
-            log::debug!("maintain_peer_records: no peers, skipping");
-            return;
-        }
-
+        // Publish to the local store even while isolated, so the first
+        // neighbour can resolve our services as soon as its link comes up.
         for sid in public_identities {
             match self.publish_peer_record(sid).await {
                 Ok(()) => {}
@@ -1145,6 +1141,20 @@ mod tests {
                 "80",
                 false,
             )
+        ));
+    }
+
+    #[tokio::test]
+    async fn public_service_records_are_available_before_the_first_link() {
+        let node = Node::new(Keypair::generate());
+        let sid = node.default_service_id().await;
+
+        node.maintain_peer_records().await;
+
+        assert_eq!(node.dht_held(&crate::dht::zone_key(&sid)).await.len(), 1);
+        assert!(matches!(
+            crate::tns::lookup_label(&node, &sid, "peer").await.as_slice(),
+            [crate::tns::TnsRecord::Peer { peer_id, .. }] if *peer_id == node.peer_id()
         ));
     }
 

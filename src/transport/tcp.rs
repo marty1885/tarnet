@@ -25,12 +25,12 @@ pub(crate) fn apply_keepalive(stream: &TcpStream) -> std::io::Result<()> {
 pub struct TcpTransport {
     reader: Mutex<tokio::net::tcp::OwnedReadHalf>,
     writer: Mutex<tokio::net::tcp::OwnedWriteHalf>,
-    remote: Option<std::net::IpAddr>,
+    remote: Option<SocketAddr>,
 }
 
 impl TcpTransport {
     pub fn new(stream: TcpStream) -> Self {
-        let remote = stream.peer_addr().ok().map(|a| a.ip());
+        let remote = stream.peer_addr().ok();
         let (reader, writer) = stream.into_split();
         Self {
             reader: Mutex::new(reader),
@@ -43,6 +43,10 @@ impl TcpTransport {
 #[async_trait]
 impl Transport for TcpTransport {
     fn remote_ip(&self) -> Option<std::net::IpAddr> {
+        self.remote.map(|addr| addr.ip())
+    }
+
+    fn tcp_peer_addr(&self) -> Option<SocketAddr> {
         self.remote
     }
 

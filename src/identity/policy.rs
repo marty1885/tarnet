@@ -24,6 +24,66 @@ pub const DEFAULT_ROOTS: &[u32] = &[MLDSA87, SLHDSA_SHAKE_256S];
 /// The everyday key a new identity signs with unless it picks its own.
 pub const DEFAULT_SIGNING: &[u32] = &[MLDSA65];
 
+/// Algorithms used when minting rooted identities. Verification uses the
+/// independent trust lists above, so a rollout can accept both suites.
+#[derive(Debug)]
+pub struct RootedDefaults {
+    roots: Vec<u32>,
+    signing: Vec<u32>,
+}
+
+impl Default for RootedDefaults {
+    fn default() -> Self {
+        Self {
+            roots: DEFAULT_ROOTS.to_vec(),
+            signing: DEFAULT_SIGNING.to_vec(),
+        }
+    }
+}
+
+impl RootedDefaults {
+    pub fn from_names(roots: Option<&[String]>, signing: Option<&[String]>) -> Result<Self, String> {
+        fn parse(
+            names: Option<&[String]>,
+            field: &str,
+            trusted: &[u32],
+            defaults: &[u32],
+        ) -> Result<Vec<u32>, String> {
+            let Some(names) = names else {
+                return Ok(defaults.to_vec());
+            };
+            if names.is_empty() {
+                return Err(format!("{field} cannot be empty"));
+            }
+            let mut algorithms = Vec::new();
+            for name in names {
+                let algo = trusted
+                    .iter()
+                    .copied()
+                    .find(|a| tarnet_api::bundle::name(*a) == name)
+                    .ok_or_else(|| format!("{field}: unsupported algorithm {name:?}"))?;
+                if algorithms.contains(&algo) {
+                    return Err(format!("{field}: duplicate algorithm {name:?}"));
+                }
+                algorithms.push(algo);
+            }
+            Ok(algorithms)
+        }
+        Ok(Self {
+            roots: parse(roots, "identity.default_roots", ROOTS, DEFAULT_ROOTS)?,
+            signing: parse(signing, "identity.default_signing", SIGNING, DEFAULT_SIGNING)?,
+        })
+    }
+
+    pub fn roots(&self) -> &[u32] {
+        &self.roots
+    }
+
+    pub fn signing(&self) -> &[u32] {
+        &self.signing
+    }
+}
+
 /// The trusted set for a signer of `kind`.
 pub fn trusted(kind: Kind) -> &'static [u32] {
     match kind {

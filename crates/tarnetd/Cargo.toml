@@ -20,7 +20,7 @@ serde = "1"
 rmp-serde = "1"
 serde_bytes = "0.11"
 toml = "0.8"
-mdns-sd = "0.11"
+mdns-sd = "0.21"
 rand = "0.8"
 
 [features]

@@ -8,7 +8,7 @@ use tarnet_api::service::{
 };
 use tarnet_api::types::{PeerId, ServiceId};
 use tarnet_client::IpcServiceApi;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 mod tui;
 
@@ -1207,22 +1207,20 @@ async fn stdio_bridge(
     stream: &dyn DataStream,
     disconnect_rx: &mut tokio::sync::broadcast::Receiver<()>,
 ) {
-    let stdin = tokio::io::stdin();
+    let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
-    let mut reader = BufReader::new(stdin);
-    let mut line = String::new();
+    let mut buffer = [0; 8192];
 
     loop {
         tokio::select! {
-            result = reader.read_line(&mut line) => {
+            result = stdin.read(&mut buffer) => {
                 match result {
                     Ok(0) => break,
-                    Ok(_) => {
-                        if let Err(e) = stream.send(line.as_bytes()).await {
+                    Ok(n) => {
+                        if let Err(e) = stream.send(&buffer[..n]).await {
                             eprintln!("Send error: {}", e);
                             break;
                         }
-                        line.clear();
                     }
                     Err(e) => {
                         eprintln!("stdin error: {}", e);
