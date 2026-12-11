@@ -26,6 +26,13 @@ macro_rules! enum_with_u16 {
                 }
             }
 
+            pub(crate) fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $(stringify!($variant) => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
+
             pub fn as_u16(&self) -> u16 {
                 match self {
                     $(Self::$variant => $val,)*

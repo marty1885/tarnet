@@ -552,6 +552,8 @@ pub enum Error {
     Wire(String),
     #[error("protocol error: {0}")]
     Protocol(String),
+    #[error("connection refused by firewall")]
+    FirewallRefused,
     #[error("not found")]
     NotFound,
     #[error("replay detected: {0}")]

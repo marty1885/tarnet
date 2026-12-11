@@ -172,8 +172,16 @@ async fn daemon() {
 
     #[allow(unused_mut)]
     let mut node = Node::with_db_and_identity_defaults(
-        identity, db.clone(), StorageLimits::default(), identity_defaults,
+        identity,
+        db.clone(),
+        StorageLimits::default(),
+        identity_defaults,
     );
+    let firewall_path = config_dir.join("firewall.conf");
+    if let Err(e) = config::load_firewall(&node, &firewall_path).await {
+        eprintln!("Failed to load firewall: {e}");
+        std::process::exit(1);
+    }
     node.set_link_limits(opts.max_inbound, opts.max_outbound);
     node.set_bandwidth_limits(opts.upload_limit, opts.download_limit);
     node.set_dht_store(opts.dht_store);
@@ -371,7 +379,7 @@ async fn daemon() {
         });
     }
 
-    // Bandwidth limit reload on SIGHUP / IPC reload
+    // Reload the firewall and bandwidth limits on SIGHUP / IPC reload.
     {
         let reload = reload_notify.clone();
         let config_path = opts.config_dir.join("tarnetd.toml");
@@ -379,6 +387,9 @@ async fn daemon() {
         tokio::spawn(async move {
             loop {
                 reload.notified().await;
+                if let Err(e) = config::load_firewall(&node_ref, &firewall_path).await {
+                    log::warn!("Failed to reload firewall, keeping active rules: {e}");
+                }
                 match config::load_config(&config_path) {
                     Ok(cfg) => {
                         let ul =

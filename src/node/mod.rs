@@ -7,6 +7,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 
 use std::collections::HashSet;
 
+use crate::firewall::config::{Ruleset, ServiceAction};
 use crate::firewall::{self as firewall, Firewall};
 use crate::governor::{Governor, GovernorConfig, Verdict};
 
@@ -352,8 +353,8 @@ pub struct EndpointState {
     /// Active connection state: circuit_id → (tx for sending data to the circuit).
     pub data_txs: Arc<Mutex<HashMap<CircuitKey, mpsc::Sender<Vec<u8>>>>>,
     streams: Arc<Mutex<HashMap<CircuitKey, Arc<stream::StreamState>>>>,
-    /// Pending stream connect responses: circuit_id → oneshot (true=connected, false=refused).
-    pub pending_connects: Arc<Mutex<HashMap<u32, oneshot::Sender<bool>>>>,
+    /// Pending stream connect responses keyed by circuit ID.
+    pending_connects: Arc<Mutex<HashMap<u32, oneshot::Sender<StreamConnectReply>>>>,
     /// Track which link-peer owns each stream: circuit_id → peer_id.
     /// Used for per-peer stream limiting to prevent SYN flood from one peer
     /// blocking connections from others.
@@ -366,6 +367,8 @@ pub const MAX_STREAMS_PER_PEER: usize = 128;
 
 /// Global stream limit. Safety net for total endpoint resource consumption.
 pub const MAX_STREAMS_GLOBAL: usize = 1024;
+
+const MAX_LOCAL_REDIRECTS: u8 = 8;
 
 impl EndpointState {
     fn new() -> Self {
@@ -457,6 +460,12 @@ struct ListenerState {
     listener: Listener,
     tx: Mutex<Option<mpsc::Sender<Connection>>>,
     rx: Mutex<mpsc::Receiver<Connection>>,
+}
+
+enum StreamConnectReply {
+    Connected,
+    Refused,
+    FirewallRefused,
 }
 
 enum ListenerDispatch {
@@ -683,6 +692,9 @@ pub struct Node {
     mainline_enabled: bool,
     /// Optional stateful firewall for inbound message filtering.
     firewall: Mutex<Option<Firewall>>,
+    firewall_ruleset: std::sync::Mutex<Ruleset>,
+    wire_rules_enabled: std::sync::atomic::AtomicBool,
+    redirect_dials: tokio::sync::Semaphore,
     /// Fast check: true when a firewall is configured.  Avoids locking the
     /// firewall mutex on every inbound message when no firewall is set.
     firewall_enabled: std::sync::atomic::AtomicBool,
@@ -1063,6 +1075,9 @@ impl Node {
             #[cfg(feature = "mainline-bootstrap")]
             mainline_enabled: false,
             firewall: Mutex::new(None),
+            firewall_ruleset: std::sync::Mutex::new(Ruleset::default()),
+            wire_rules_enabled: std::sync::atomic::AtomicBool::new(false),
+            redirect_dials: tokio::sync::Semaphore::new(64),
             firewall_enabled: std::sync::atomic::AtomicBool::new(false),
             governor: Mutex::new(Governor::new(GovernorConfig::default())),
             stats,
@@ -1106,6 +1121,22 @@ impl Node {
     /// Access the TNS resolution cache.
     pub fn tns_cache(&self) -> &Arc<Mutex<crate::tns::TnsCache>> {
         &self.tns_cache
+    }
+
+    /// Parse and replace the configured firewall atomically. An empty config
+    /// removes its rules. Programmatic wire rules are managed separately.
+    pub async fn configure_firewall(&self, input: &str) -> std::result::Result<(), String> {
+        let identities = self.identity_store.lock().await;
+        let ruleset = Ruleset::parse(input, |name| {
+            identities
+                .resolve_label_or_sid(name)
+                .map(|id| id.service_id())
+        })?;
+        let mut current = self.firewall_ruleset.lock().unwrap();
+        self.wire_rules_enabled
+            .store(ruleset.wire.is_some(), Ordering::Relaxed);
+        *current = ruleset;
+        Ok(())
     }
 
     /// Install a firewall.  Replaces any previously installed firewall.
@@ -2600,18 +2631,35 @@ impl Node {
     /// cost (see `governor::message_cost`).
     async fn admit_message(&self, from: &PeerId, link_id: LinkId, msg: &WireMessage) -> Verdict {
         // Skip the firewall lock entirely when none is configured.
-        if self.firewall_enabled.load(Ordering::Relaxed) {
+        let installed = self.firewall_enabled.load(Ordering::Relaxed);
+        let configured = self.wire_rules_enabled.load(Ordering::Relaxed);
+        if installed || configured {
             let replied = self
                 .links
                 .lock()
                 .await
                 .get_link(from, link_id)
                 .is_some_and(|l| l.has_sent_category_of(msg.msg_type));
-            let mut fw_guard = self.firewall.lock().await;
-            if let Some(fw) = fw_guard.as_mut() {
-                if matches!(fw.evaluate(from, msg, replied), firewall::Action::Drop) {
-                    return Verdict::Shed;
-                }
+            if configured
+                && self
+                    .firewall_ruleset
+                    .lock()
+                    .unwrap()
+                    .wire
+                    .as_mut()
+                    .is_some_and(|fw| fw.evaluate(from, msg, replied) == firewall::Action::Drop)
+            {
+                return Verdict::Shed;
+            }
+            if installed
+                && self
+                    .firewall
+                    .lock()
+                    .await
+                    .as_mut()
+                    .is_some_and(|fw| fw.evaluate(from, msg, replied) == firewall::Action::Drop)
+            {
+                return Verdict::Shed;
             }
         }
         self.governor

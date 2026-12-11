@@ -106,6 +106,22 @@ allow_clearnet = false
 
 The SOCKS proxy resolves names through TNS first. If TNS finds an identity record, the connection is routed over tarnet. If TNS resolution fails, `allow_clearnet` controls what happens next: when `false` (the default), the connection is refused. When `true`, unresolved names fall through to regular DNS and are connected over the internet. See [Tarify and SOCKS](tarify.md) for details.
 
+## Firewall
+
+At startup, tarnetd writes `firewall.example.conf` in its config directory.
+Copy it to `firewall.conf`, fill in the ServiceIds, and uncomment the rules
+you need. The example includes a default-reject identity with a caller
+allowlist and a separate node-wide wire filter.
+
+An identity input chain checks the authenticated caller, destination port
+name, and channel mode. The first match wins. A redirect connects to
+another Tarnet ServiceId using the receiving identity as the caller. It
+preserves the channel mode and uses the same port unless the rule specifies
+a replacement. Regular identity publication and discovery apply.
+
+The daemon loads `firewall.conf` at startup and on reload. A bad reload keeps
+the previous rules. An empty or absent file disables configured filtering.
+
 ## Reloading
 
 To apply config changes without restarting:

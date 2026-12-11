@@ -405,15 +405,36 @@ pub fn resolve(
 
 /// Write the embedded defaults reference file to the config directory.
 pub fn write_defaults_file(config_dir: &Path) {
-    const DEFAULTS: &str = include_str!("tarnetd.defaults.toml");
-    let path = tarnet_api::ipc::defaults_path_for(config_dir);
-    if let Err(e) = std::fs::write(&path, DEFAULTS) {
-        log::warn!(
-            "Failed to write defaults reference to {}: {}",
-            path.display(),
-            e
-        );
+    let references = [
+        (
+            tarnet_api::ipc::defaults_path_for(config_dir),
+            include_str!("tarnetd.defaults.toml"),
+        ),
+        (
+            config_dir.join("firewall.example.conf"),
+            include_str!("firewall.example.conf"),
+        ),
+    ];
+    for (path, contents) in references {
+        if let Err(e) = std::fs::write(&path, contents) {
+            log::warn!(
+                "Failed to write config reference to {}: {}",
+                path.display(),
+                e
+            );
+        }
     }
+}
+
+pub async fn load_firewall(node: &tarnet::node::Node, path: &Path) -> Result<(), String> {
+    let input = match std::fs::read_to_string(path) {
+        Ok(input) => input,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    node.configure_firewall(&input)
+        .await
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[cfg(test)]

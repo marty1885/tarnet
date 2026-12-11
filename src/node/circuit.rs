@@ -43,6 +43,15 @@ const CONNECT_PERSIST: Duration = Duration::from_secs(60);
 const CONNECT_ROUND_GAP: Duration = Duration::from_secs(1);
 const CONNECT_ROUND_GAP_MAX: Duration = Duration::from_secs(8);
 
+/// Empty StreamRefused replies retain their legacy fallback behavior.
+pub(super) const FIREWALL_REFUSAL: &[u8] = &[1];
+
+enum ConnectFailure {
+    NoCircuit,
+    StreamFailed,
+    FirewallRefused,
+}
+
 /// Failed or cancelled handshakes must not leave circuits and waiters behind.
 pub(super) struct CircuitAttemptGuard {
     circuit_id: u32,
@@ -677,14 +686,19 @@ impl Node {
                             if relay_cell.command == RelayCellCommand::StreamConnected {
                                 let mut pending = self.endpoints.pending_connects.lock().await;
                                 if let Some(tx) = pending.remove(&circuit_id) {
-                                    let _ = tx.send(true);
+                                    let _ = tx.send(StreamConnectReply::Connected);
                                 }
                                 return Ok(());
                             }
                             if relay_cell.command == RelayCellCommand::StreamRefused {
                                 let mut pending = self.endpoints.pending_connects.lock().await;
                                 if let Some(tx) = pending.remove(&circuit_id) {
-                                    let _ = tx.send(false);
+                                    let reply = if relay_cell.data == FIREWALL_REFUSAL {
+                                        StreamConnectReply::FirewallRefused
+                                    } else {
+                                        StreamConnectReply::Refused
+                                    };
+                                    let _ = tx.send(reply);
                                 }
                                 return Ok(());
                             }
@@ -1116,7 +1130,29 @@ impl Node {
                 return Ok(());
             }
         };
-        if hidden || !self.has_matching_listener(service_id, mode, &port).await {
+        let action = if hidden {
+            ServiceAction::Accept
+        } else {
+            self.service_firewall(service_id, client, &port, mode)
+        };
+        match action {
+            ServiceAction::Drop => return Ok(()),
+            ServiceAction::Reject => {
+                return self
+                    .send_endpoint_relay_cell(
+                        from,
+                        circuit_id,
+                        RelayCellCommand::StreamRefused,
+                        FIREWALL_REFUSAL,
+                    )
+                    .await;
+            }
+            _ => {}
+        }
+        if hidden
+            || (action == ServiceAction::Accept
+                && !self.has_matching_listener(service_id, mode, &port).await)
+        {
             log::debug!(
                 "STREAM_BEGIN rejected: not listening on {:?} mode {:?} port {}",
                 service_id,
@@ -1167,10 +1203,68 @@ impl Node {
             circuit_id
         );
 
-        let mut conn = self
+        let (mut conn, stream) = self
             .stream_connection(service_id, mode, &port, key, false)
             .await;
         conn.remote_service_id = client;
+
+        if let ServiceAction::Redirect {
+            to,
+            port: target_port,
+        } = action
+        {
+            let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) else {
+                self.endpoints.close_stream(key).await;
+                return Err(Error::Protocol("node stopped during redirect".into()));
+            };
+            tokio::spawn(async move {
+                // Cancel a pending backend dial when its caller goes away.
+                let Some(sender) = stream.app_tx.upgrade() else {
+                    return;
+                };
+                let result = tokio::select! {
+                    _ = sender.closed() => return,
+                    result = node.dial_redirect(
+                        service_id,
+                        to,
+                        mode,
+                        target_port.as_deref().unwrap_or(&port),
+                        MAX_LOCAL_REDIRECTS,
+                    ) => result,
+                };
+                drop(sender);
+                match result {
+                    Ok(backend) => {
+                        if node.confirm_endpoint_stream(key, &stream).await.is_ok() {
+                            Self::relay_redirect(conn, backend);
+                        }
+                    }
+                    Err(e) => {
+                        log::debug!("Firewall redirect failed: {e}");
+                        if !node
+                            .endpoints
+                            .streams
+                            .lock()
+                            .await
+                            .get(&key)
+                            .is_some_and(|active| Arc::ptr_eq(active, &stream))
+                        {
+                            return;
+                        }
+                        node.endpoints.close_stream(key).await;
+                        let _ = node
+                            .send_endpoint_relay_cell(
+                                from,
+                                circuit_id,
+                                RelayCellCommand::StreamRefused,
+                                FIREWALL_REFUSAL,
+                            )
+                            .await;
+                    }
+                }
+            });
+            return Ok(());
+        }
 
         let port_name = conn.port.clone();
         let dispatch = self
@@ -1193,16 +1287,29 @@ impl Node {
             return Ok(());
         }
 
+        self.confirm_endpoint_stream(key, &stream).await
+    }
+
+    async fn confirm_endpoint_stream(
+        &self,
+        key: CircuitKey,
+        expected: &Arc<super::stream::StreamState>,
+    ) -> Result<()> {
         {
             let streams = self.endpoints.streams.lock().await;
-            let Some(stream) = streams.get(&key) else { return Ok(()) };
+            let stream = streams
+                .get(&key)
+                .filter(|stream| Arc::ptr_eq(stream, expected))
+                .ok_or_else(|| Error::Protocol("stream closed during setup".into()))?;
             stream.accepted.store(true, Ordering::Release);
         }
-        // Send StreamConnected back to the initiator.
-        self.send_endpoint_relay_cell(from, circuit_id, RelayCellCommand::StreamConnected, &[])
-            .await?;
-
-        Ok(())
+        self.send_endpoint_relay_cell(
+            key.from_peer,
+            key.circuit_id,
+            RelayCellCommand::StreamConnected,
+            &[],
+        )
+        .await
     }
 
     /// The neighbour to pass a routed CREATE to on its way to `dest`: `dest`
@@ -2670,6 +2777,26 @@ impl Node {
         dest_peer: Option<PeerId>,
         source_identity: Option<tarnet_api::types::ServiceId>,
     ) -> Result<tarnet_api::service::Connection> {
+        self.circuit_connect_inner(
+            service_id,
+            mode,
+            port,
+            dest_peer,
+            source_identity,
+            MAX_LOCAL_REDIRECTS,
+        )
+        .await
+    }
+
+    pub(super) async fn circuit_connect_inner(
+        &self,
+        service_id: tarnet_api::types::ServiceId,
+        mode: tarnet_api::service::PortMode,
+        port: &str,
+        dest_peer: Option<PeerId>,
+        source_identity: Option<tarnet_api::types::ServiceId>,
+        redirects_remaining: u8,
+    ) -> Result<Connection> {
         let (source, min_hops) = {
             let identities = self.identity_store.lock().await;
             let identity = match source_identity {
@@ -2680,17 +2807,45 @@ impl Node {
             };
             (identity.keypair.clone(), identity.outbound_hops as usize)
         };
-        // 0. Loopback: if we own this ServiceId AND are listening on it, short-circuit.
-        //    A wildcard listener (ServiceId::ALL) alone is NOT enough — we must
-        //    actually own the target service_id, otherwise we'd loopback when we
-        //    should be connecting to a remote node.
+        // 0. Apply the local identity's input policy and use loopback when a
+        //    rule redirects or a listener handles an accepted connection.
+        //    A wildcard listener still requires us to own the destination.
         {
             let is_local_service = self.keypair_for_service(&service_id).await.is_some();
-            let local =
-                is_local_service && self.has_matching_listener(service_id, mode, port).await;
-            if local {
+            let source_sid = source.identity.service_id();
+            let mut backend = None;
+            if is_local_service {
+                match self.service_firewall(service_id, source_sid, port, mode) {
+                    ServiceAction::Accept => {}
+                    ServiceAction::Reject => {
+                        return Err(Error::FirewallRefused);
+                    }
+                    ServiceAction::Drop => {
+                        tokio::time::sleep(Duration::from_secs(35)).await;
+                        return Err(Error::Protocol("local stream connect timed out".into()));
+                    }
+                    ServiceAction::Redirect {
+                        to,
+                        port: target_port,
+                    } => {
+                        backend = Some(
+                            self.dial_redirect(
+                                service_id,
+                                to,
+                                mode,
+                                target_port.as_deref().unwrap_or(port),
+                                redirects_remaining,
+                            )
+                            .await?,
+                        );
+                    }
+                }
+            }
+            if backend.is_some()
+                || (is_local_service && self.has_matching_listener(service_id, mode, port).await)
+            {
                 log::info!(
-                    "circuit_connect: loopback to local listener {:?} mode {:?} port {}",
+                    "circuit_connect: loopback to local identity {:?} mode {:?} port {}",
                     service_id,
                     mode,
                     port
@@ -2706,7 +2861,6 @@ impl Node {
                         .alloc_id(true, |id| oc.contains_key(&id))
                 };
 
-                let source_sid = source.identity.service_id();
                 let server_conn = tarnet_api::service::Connection::new(
                     source_sid,
                     mode,
@@ -2715,16 +2869,20 @@ impl Node {
                     server_tx,
                     server_rx,
                 );
-                match self
-                    .dispatch_incoming_connection(service_id, mode, port, server_conn)
-                    .await
-                {
-                    ListenerDispatch::Enqueued => {}
-                    ListenerDispatch::NoListener => {
-                        return Err(Error::Protocol("no listener for local service".into()));
-                    }
-                    ListenerDispatch::QueueFull => {
-                        return Err(Error::Protocol("listener queue full".into()));
+                if let Some(backend) = backend {
+                    Self::relay_redirect(server_conn, backend);
+                } else {
+                    match self
+                        .dispatch_incoming_connection(service_id, mode, port, server_conn)
+                        .await
+                    {
+                        ListenerDispatch::Enqueued => {}
+                        ListenerDispatch::NoListener => {
+                            return Err(Error::Protocol("no listener for local service".into()));
+                        }
+                        ListenerDispatch::QueueFull => {
+                            return Err(Error::Protocol("listener queue full".into()));
+                        }
                     }
                 }
 
@@ -2757,8 +2915,10 @@ impl Node {
         if let Some(dest_peer) = dest_peer {
             log::info!("circuit_connect: trying explicit peer hint {:?}", dest_peer);
             if let Some(conn) = self
-                .try_connect_to_peer(service_id, mode, port, &dest_peer, min_hops, &connected, &source)
-                .await
+                .try_connect_to_peer(
+                    service_id, mode, port, &dest_peer, min_hops, &connected, &source,
+                )
+                .await?
             {
                 return Ok(conn);
             }
@@ -2785,7 +2945,7 @@ impl Node {
                         .try_connect_to_peer(
                             service_id, mode, port, &dest_peer, min_hops, &connected, &source,
                         )
-                        .await
+                        .await?
                     {
                         return Ok(conn);
                     }
@@ -2828,6 +2988,9 @@ impl Node {
             {
                 Ok(conn) => return Ok(conn),
                 Err(e) => {
+                    if matches!(e, Error::FirewallRefused) {
+                        return Err(e);
+                    }
                     self.tns_cache().lock().await.forget(&service_id, "intro");
                     last_err = Some(e);
                 }
@@ -2842,8 +3005,8 @@ impl Node {
         ))
     }
 
-    /// Try to build a circuit to `dest_peer` and establish a stream connection.
-    /// Returns `Some(Connection)` on success, `None` if all attempts failed.
+    /// Try to connect via this peer. A firewall refusal ends the attempt;
+    /// other failures leave the caller free to try alternate destinations.
     async fn try_connect_to_peer(
         &self,
         service_id: tarnet_api::types::ServiceId,
@@ -2853,7 +3016,7 @@ impl Node {
         min_hops: usize,
         connected: &[PeerId],
         source: &Keypair,
-    ) -> Option<tarnet_api::service::Connection> {
+    ) -> Result<Option<Connection>> {
         let deadline = tokio::time::Instant::now() + CONNECT_PERSIST;
         let mut gap = CONNECT_ROUND_GAP;
         // Waiting is worth it for a destination we knew how to reach when we
@@ -2873,22 +3036,34 @@ impl Node {
             // No route: bounded route search (RouteSearch) is not implemented yet.
             if first_hops.is_empty() {
                 log::info!("try_connect_to_peer: no route to {:?}", dest_peer);
-                return None;
+                return Ok(None);
             }
 
-            let built = match self
-                .try_build_with_hops(service_id, mode, port, dest_peer, &waypoints, &first_hops, source)
+            let failure = match self
+                .try_build_with_hops(
+                    service_id,
+                    mode,
+                    port,
+                    dest_peer,
+                    &waypoints,
+                    &first_hops,
+                    source,
+                )
                 .await
             {
-                Ok(conn) => return Some(conn),
-                Err(built) => built,
+                Ok(conn) => return Ok(Some(conn)),
+                Err(ConnectFailure::FirewallRefused) => return Err(Error::FirewallRefused),
+                Err(failure) => failure,
             };
             // A stale address may be why: look it up afresh next time.
             self.forget_address(dest_peer).await;
             // A circuit was built but the stream failed: the service said
             // no, which waiting won't change.
-            if built || !known || tokio::time::Instant::now() + gap >= deadline {
-                return None;
+            if matches!(failure, ConnectFailure::StreamFailed)
+                || !known
+                || tokio::time::Instant::now() + gap >= deadline
+            {
+                return Ok(None);
             }
             log::info!(
                 "try_connect_to_peer: no circuit to {:?} yet, trying again in {:?}",
@@ -2901,8 +3076,7 @@ impl Node {
     }
 
     /// Try each first_hop candidate to build a circuit and establish a connection.
-    /// On failure, says whether any circuit was built (the stream failed,
-    /// not the path).
+    /// Distinguishes circuit build failures from stream setup failures.
     ///
     /// The whole sweep is retried with backoff: mid-path relays forward
     /// EXTEND/EXTENDED as opaque cells they may drop under congestion, so a
@@ -2918,9 +3092,9 @@ impl Node {
         waypoints: &[PeerId],
         first_hops: &[PeerId],
         source: &Keypair,
-    ) -> std::result::Result<tarnet_api::service::Connection, bool> {
+    ) -> std::result::Result<Connection, ConnectFailure> {
         const BUILD_ATTEMPTS: u32 = 3;
-        let mut built = false;
+        let mut failure = ConnectFailure::NoCircuit;
         for attempt in 0..BUILD_ATTEMPTS {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(200 << attempt)).await;
@@ -2928,19 +3102,21 @@ impl Node {
             for first_hop in first_hops {
                 match self.build_circuit(*first_hop, waypoints.to_vec()).await {
                     Ok(circuit_id) => {
-                        built = true;
+                        failure = ConnectFailure::StreamFailed;
                         match self
                             .setup_circuit_connection(service_id, mode, port, circuit_id, source)
                             .await
                         {
                             Ok(conn) => return Ok(conn),
+                            Err(Error::FirewallRefused) => {
+                                return Err(ConnectFailure::FirewallRefused)
+                            }
                             Err(e) => {
                                 log::info!(
                                     "circuit_connect: StreamBegin to {:?} failed: {}",
                                     dest_peer,
                                     e
                                 );
-                                let _ = self.destroy_circuit(circuit_id).await;
                             }
                         }
                     }
@@ -2955,7 +3131,7 @@ impl Node {
                 }
             }
         }
-        Err(built)
+        Err(failure)
     }
 
     /// Plan the full circuit path: choose waypoints and determine first hops,
@@ -3054,6 +3230,7 @@ impl Node {
         circuit_id: u32,
         source: &Keypair,
     ) -> Result<tarnet_api::service::Connection> {
+        let mut attempt = self.circuit_attempt_guard(circuit_id);
         // A backend may send a greeting as soon as it accepts. Register the
         // receive channel before STREAM_BEGIN so that first DATA is buffered.
         let conn = self
@@ -3077,6 +3254,7 @@ impl Node {
             stream_begin_payload,
         )
         .await?;
+        attempt.armed = false;
         Ok(conn)
     }
 
@@ -3114,7 +3292,7 @@ impl Node {
 
         for attempt in 0..=MAX_STREAM_RETRIES {
             // Register a fresh pending connect each attempt.
-            let (connect_tx, connect_rx) = oneshot::channel::<bool>();
+            let (connect_tx, connect_rx) = oneshot::channel::<StreamConnectReply>();
             self.endpoints
                 .pending_connects
                 .lock()
@@ -3146,8 +3324,9 @@ impl Node {
 
             // Wait for StreamConnected or StreamRefused.
             match tokio::time::timeout(Duration::from_millis(timeout_ms), connect_rx).await {
-                Ok(Ok(true)) => break, // accepted
-                Ok(Ok(false)) => {
+                Ok(Ok(StreamConnectReply::Connected)) => break,
+                Ok(Ok(StreamConnectReply::FirewallRefused)) => return Err(Error::FirewallRefused),
+                Ok(Ok(StreamConnectReply::Refused)) => {
                     return Err(Error::Protocol(
                         "stream refused: remote is not listening on this ServiceId/port".into(),
                     ));
@@ -3215,5 +3394,6 @@ impl Node {
             true,
         )
         .await
+        .0
     }
 }

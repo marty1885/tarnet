@@ -381,7 +381,7 @@ impl Node {
         port: &str,
         key: CircuitKey,
         outbound: bool,
-    ) -> Connection {
+    ) -> (Connection, Arc<StreamState>) {
         use tarnet_api::service::PortMode;
         let reliable = mode != PortMode::UnreliableUnordered;
         let ordered = mode == PortMode::ReliableOrdered;
@@ -518,7 +518,9 @@ impl Node {
         let circuits = self.circuits.clone();
         let endpoints = self.endpoints.clone();
         let sender = self.sender.clone();
+        let sender_stream = stream.clone();
         tokio::spawn(async move {
+            let stream = sender_stream;
             let mut pending = VecDeque::<Vec<u8>>::new();
             let mut next_msg_id: u16 = 0;
             let mut closing = false;
@@ -743,7 +745,10 @@ impl Node {
                     .remove(&key.circuit_id);
             }
         });
-        Connection::new(sid, mode, port.to_string(), key.circuit_id, app_tx, app_rx)
+        (
+            Connection::new(sid, mode, port.to_string(), key.circuit_id, app_tx, app_rx),
+            stream,
+        )
     }
 
     pub(super) async fn handle_stream_data(&self, key: CircuitKey, data: &[u8]) -> Result<()> {
@@ -929,6 +934,83 @@ mod tests {
             .unwrap();
         let incoming = server.circuit_accept(listener.id).await.unwrap();
         (client, server, outgoing, incoming)
+    }
+
+    #[tokio::test]
+    async fn firewall_redirects_authenticated_connections_and_keeps_rules_on_bad_reload() {
+        use tarnet_api::service::PortMode;
+        use tarnet_api::types::{IdentityScheme, PrivacyLevel};
+
+        let mode = PortMode::ReliableOrdered;
+        let (client, gateway, _, _) = connected_pair(mode).await;
+        let gateway_sid = gateway.default_service_id().await;
+        let client_sid = client.default_service_id().await;
+        let backend_sid = client
+            .create_identity("backend", PrivacyLevel::Public, 1, IdentityScheme::Rooted)
+            .await
+            .unwrap();
+        let backend_listener = client
+            .circuit_listen(backend_sid, mode, "management", ListenerOptions::default())
+            .await
+            .unwrap();
+        // The existing wildcard listener on "flow" must also be covered.
+        gateway
+            .configure_firewall(&format!(
+                r#"
+            table gateway {{
+                set trusted {{
+                    type service_id;
+                    elements = {{ "{client_sid}", "{backend_sid}" }};
+                }}
+                chain input {{
+                    identity "default";
+                    policy reject;
+                    from @trusted port "admin" mode reliable-ordered
+                        redirect to "{backend_sid}" port "management";
+                }}
+            }}
+        "#
+            ))
+            .await
+            .unwrap();
+        assert!(gateway
+            .configure_firewall("table incomplete {")
+            .await
+            .is_err());
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            assert!(matches!(
+                client
+                    .circuit_connect(gateway_sid, mode, "flow", Some(gateway.peer_id()), None)
+                    .await,
+                Err(Error::FirewallRefused),
+            ));
+            assert!(matches!(
+                gateway
+                    .circuit_connect(gateway_sid, mode, "admin", None, None)
+                    .await,
+                Err(Error::FirewallRefused),
+            ));
+
+            let outgoing = client
+                .circuit_connect(gateway_sid, mode, "admin", Some(gateway.peer_id()), None)
+                .await
+                .unwrap();
+            let incoming = client.circuit_accept(backend_listener.id).await.unwrap();
+            assert_eq!(incoming.remote_service_id, gateway_sid);
+            assert_eq!(incoming.mode, mode);
+            assert_eq!(incoming.port, "management");
+            let (client_tx, mut client_rx) = outgoing.into_split();
+            let (backend_tx, mut backend_rx) = incoming.into_split();
+            client_tx.send(b"request".to_vec()).await.unwrap();
+            drop(client_tx);
+            assert_eq!(backend_rx.recv().await.unwrap(), b"request");
+            assert!(backend_rx.recv().await.is_none());
+            backend_tx.send(b"response".to_vec()).await.unwrap();
+            assert_eq!(client_rx.recv().await.unwrap(), b"response");
+        })
+        .await
+        .expect("firewall connection setup or relay timed out");
     }
 
     async fn paused_sender(node: &Node, id: u32) -> Arc<StreamState> {

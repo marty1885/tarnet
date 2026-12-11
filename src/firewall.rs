@@ -9,6 +9,7 @@
 //! sent (every outgoing message passes through it); the firewall keeps no
 //! per-flow state of its own.
 
+pub(crate) mod config;
 
 use rand::prelude::*;
 use rand::rngs::StdRng;

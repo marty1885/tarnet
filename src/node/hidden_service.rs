@@ -149,6 +149,7 @@ impl Node {
                 .await
             {
                 Ok(conn) => return Ok(conn),
+                Err(Error::FirewallRefused) => return Err(Error::FirewallRefused),
                 Err(e) => {
                     log::debug!("Rendezvous attempt for {:?} failed: {}", service_id, e);
                     last_err = e;
@@ -397,6 +398,69 @@ impl Node {
             }
             None => Err(Error::Protocol("unknown listener id".into())),
         }
+    }
+
+    pub(super) fn service_firewall(
+        &self,
+        identity: tarnet_api::types::ServiceId,
+        from: tarnet_api::types::ServiceId,
+        port: &str,
+        mode: tarnet_api::service::PortMode,
+    ) -> ServiceAction {
+        self.firewall_ruleset
+            .lock()
+            .unwrap()
+            .evaluate(identity, from, port, mode)
+    }
+
+    pub(super) fn dial_redirect<'a>(
+        &'a self,
+        identity: tarnet_api::types::ServiceId,
+        to: tarnet_api::types::ServiceId,
+        mode: tarnet_api::service::PortMode,
+        port: &'a str,
+        redirects_remaining: u8,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Connection>> + Send + 'a>> {
+        Box::pin(async move {
+            let remaining = redirects_remaining
+                .checked_sub(1)
+                .ok_or_else(|| Error::Protocol("too many local firewall redirects".into()))?;
+            let _permit = self
+                .redirect_dials
+                .try_acquire()
+                .map_err(|_| Error::Protocol("too many pending firewall redirects".into()))?;
+            tokio::time::timeout(
+                Duration::from_secs(25),
+                self.circuit_connect_inner(to, mode, port, None, Some(identity), remaining),
+            )
+            .await
+            .map_err(|_| Error::Protocol("firewall redirect timed out".into()))?
+        })
+    }
+
+    pub(super) fn relay_redirect(incoming: Connection, backend: Connection) {
+        async fn forward(mut rx: mpsc::Receiver<Vec<u8>>, tx: mpsc::Sender<Vec<u8>>) {
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    message = rx.recv() => {
+                        let Some(message) = message else { break };
+                        if tx.send(message).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let (incoming_tx, incoming_rx) = incoming.into_split();
+        let (backend_tx, backend_rx) = backend.into_split();
+        tokio::spawn(async move {
+            tokio::join!(
+                forward(incoming_rx, backend_tx),
+                forward(backend_rx, incoming_tx)
+            );
+        });
     }
 
     pub(super) async fn has_matching_listener(
@@ -998,9 +1062,6 @@ impl Node {
             sealed
         };
         let (mode, port) = (intro.mode, intro.port);
-        let mut conn = self
-            .circuit_connection(service_sid, mode, &port, circuit_id)
-            .await;
         let (fh, cid, cells) = sealed_join;
         for cell in &cells {
             if let Err(e) = self
@@ -1030,8 +1091,8 @@ impl Node {
                 verdict = check(&self.certs);
             }
         }
-        match verdict {
-            Ok(client) => conn.remote_service_id = client,
+        let client = match verdict {
+            Ok(client) => client,
             Err(e) => {
                 log::debug!("Hidden-service client refused: {}", e);
                 let _ = self
@@ -1039,7 +1100,57 @@ impl Node {
                     .await;
                 return;
             }
-        }
+        };
+        let backend = match self.service_firewall(service_sid, client, &port, mode) {
+            ServiceAction::Accept => None,
+            ServiceAction::Drop => {
+                // Leave the caller's READY unanswered through its setup window.
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                return;
+            }
+            ServiceAction::Reject => {
+                let _ = self
+                    .send_circuit_data_cmd(
+                        circuit_id,
+                        RelayCellCommand::StreamRefused,
+                        super::circuit::FIREWALL_REFUSAL,
+                    )
+                    .await;
+                return;
+            }
+            ServiceAction::Redirect {
+                to,
+                port: target_port,
+            } => {
+                match self
+                    .dial_redirect(
+                        service_sid,
+                        to,
+                        mode,
+                        target_port.as_deref().unwrap_or(&port),
+                        MAX_LOCAL_REDIRECTS,
+                    )
+                    .await
+                {
+                    Ok(backend) => Some(backend),
+                    Err(e) => {
+                        log::debug!("Hidden-service firewall redirect failed: {e}");
+                        let _ = self
+                            .send_circuit_data_cmd(
+                                circuit_id,
+                                RelayCellCommand::StreamRefused,
+                                super::circuit::FIREWALL_REFUSAL,
+                            )
+                            .await;
+                        return;
+                    }
+                }
+            }
+        };
+        let mut conn = self
+            .circuit_connection(service_sid, mode, &port, circuit_id)
+            .await;
+        conn.remote_service_id = client;
         {
             let mut circuits = self.circuits.outbound.lock().await;
             let Some(circuit) = circuits.get_mut(&circuit_id) else {
@@ -1054,6 +1165,10 @@ impl Node {
             return;
         }
         attempt.armed = false;
+        if let Some(backend) = backend {
+            Self::relay_redirect(conn, backend);
+            return;
+        }
         let port_name = conn.port.clone();
         match self
             .dispatch_incoming_connection(service_sid, mode, &port_name, conn)
