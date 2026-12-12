@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -52,6 +52,9 @@ pub struct DhtNeighbor {
     /// Whether the neighbour stores records for others (from its `DhtNeighbor`
     /// message; assumed true until one arrives).
     pub stores: bool,
+    /// Whether the neighbour carries other nodes' walks (same message, same
+    /// default). Walks are never sent to one that does not.
+    pub transit: bool,
 }
 
 impl DhtNeighbor {
@@ -60,6 +63,16 @@ impl DhtNeighbor {
             peer,
             id: dht_id_from_peer_id(&peer),
             stores,
+            transit: true,
+        }
+    }
+
+    /// A neighbour that asked to be left out of walks. It is not offered
+    /// records either, whatever it says about storing.
+    pub fn no_transit(peer: PeerId) -> Self {
+        Self {
+            transit: false,
+            ..Self::new(peer, false)
         }
     }
 }
@@ -87,6 +100,16 @@ pub fn walk_step<R: Rng + ?Sized>(
     rng: &mut R,
 ) -> WalkStep {
     use rand::seq::SliceRandom;
+
+    // Neighbours that asked to be left out of walks do not exist for routing:
+    // not as a random hop, not as a closer node, not as a detour.
+    let transit: Vec<DhtNeighbor>;
+    let neighbors = if neighbors.iter().all(|n| n.transit) {
+        neighbors
+    } else {
+        transit = neighbors.iter().filter(|n| n.transit).copied().collect();
+        &transit
+    };
 
     let mut h = *header;
     if h.walking() {
@@ -771,9 +794,11 @@ pub const MAX_HELLO_TTL: Duration = Duration::from_secs(3600);
 pub fn max_ttl(record_type: RecordType) -> Duration {
     match record_type {
         RecordType::Hello => MAX_HELLO_TTL,
-        // TNS publications refresh well within this cap. A replay gains no
-        // extension at a node already holding the same immutable candidate.
-        RecordType::ZoneRoot | RecordType::ZoneKey | RecordType::TnsLabel => Duration::from_secs(crate::tns::publication::TTL as u64),
+        // The longest lifetime a zone may choose for its publications
+        // (most keep the far shorter default). A replay gains no extension
+        // at a node already holding the same immutable candidate, and a
+        // label's signed expiry holds whatever TTL a replay claims.
+        RecordType::ZoneRoot | RecordType::ZoneKey | RecordType::TnsLabel => Duration::from_secs(crate::tns::publication::MAX_TTL as u64),
         _ => MAX_RECORD_TTL,
     }
 }
@@ -819,6 +844,18 @@ pub struct DhtStore {
     /// Records (key, signer) that must never reach the database: a
     /// throwaway identity's. They live in memory only.
     memory_only: std::collections::HashSet<([u8; 64], [u8; 32])>,
+    /// Last-known addresses for isolation recovery, independent of record expiry.
+    recovery_hellos: VecDeque<RecoveryHello>,
+}
+
+const RECOVERY_PEERS: usize = 16;
+const RECOVERY_ADDRESSES_PER_PEER: usize = 2;
+const RECOVERY_ADDRESS_MAX_BYTES: usize = 1024;
+
+struct RecoveryHello {
+    peer: PeerId,
+    sequence: u64,
+    addresses: Vec<String>,
 }
 
 fn dead_id(record: &DhtRecord) -> [u8; 32] {
@@ -987,6 +1024,7 @@ impl DhtStore {
             db: None,
             dead: crate::bounded::BoundedMap::new(limits.max_records.saturating_mul(2), MAX_RECORD_TTL),
             memory_only: std::collections::HashSet::new(),
+            recovery_hellos: VecDeque::new(),
         }
     }
 
@@ -1203,11 +1241,65 @@ impl DhtStore {
         if news || (!was_local && e.source == RecordSource::Local) {
             self.mirror_put(e);
         }
+        if record_type == RecordType::Hello && dht_id_from_peer_id(&signer) != self.local_id {
+            if let Some(hello) = hello_from_record(&signer, &e.record) {
+                self.remember_recovery_hello(hello, e.record.sequence);
+            }
+        }
         PutOutcome { stored: true, news }
+    }
+
+    fn remember_recovery_hello(&mut self, hello: crate::wire::HelloRecord, sequence: u64) {
+        let peer = hello.peer_id;
+        if let Some(index) = self
+            .recovery_hellos
+            .iter()
+            .position(|entry| entry.peer == peer)
+        {
+            if sequence <= self.recovery_hellos[index].sequence {
+                return;
+            }
+            self.recovery_hellos.remove(index);
+        }
+
+        let mut addresses = Vec::new();
+        for address in hello
+            .global_addresses
+            .iter()
+            .filter_map(|addr| addr.to_connect_string())
+        {
+            if address.len() <= RECOVERY_ADDRESS_MAX_BYTES && !addresses.contains(&address) {
+                addresses.push(address);
+                if addresses.len() == RECOVERY_ADDRESSES_PER_PEER {
+                    break;
+                }
+            }
+        }
+
+        // Keep an empty entry for a peer that withdrew its addresses so an
+        // older HELLO cannot restore them while the entry is still cached.
+        if self.recovery_hellos.len() == RECOVERY_PEERS {
+            self.recovery_hellos.pop_back();
+        }
+        self.recovery_hellos.push_front(RecoveryHello {
+            peer,
+            sequence,
+            addresses,
+        });
+    }
+
+    pub(crate) fn recovery_addresses(&self) -> impl Iterator<Item = (PeerId, &str)> + '_ {
+        self.recovery_hellos.iter().flat_map(|entry| {
+            entry
+                .addresses
+                .iter()
+                .map(|address| (entry.peer, address.as_str()))
+        })
     }
 
     /// A relay-only node keeps only its own records: drop everyone else's.
     pub fn drop_replicas(&mut self) {
+        self.recovery_hellos.clear();
         let mut gone = Vec::new();
         for entries in self.records.values_mut() {
             entries.retain(|e| {
@@ -2364,7 +2456,8 @@ mod tests {
         put.ttl = u32::MAX;
         let got = VerifiedRecord::from_put_msg(&put, &crate::identity::CertStore::new()).unwrap();
         assert!(got.record().remaining_ttl() <= MAX_HELLO_TTL);
-        assert_eq!(clamp_ttl_secs(RecordType::ZoneKey, u32::MAX), crate::tns::ZONE_ROOT_TTL);
+        assert_eq!(clamp_ttl_secs(RecordType::ZoneKey, u32::MAX), crate::tns::publication::MAX_TTL);
+        assert_eq!(clamp_ttl_secs(RecordType::TnsLabel, 3600), 3600);
         assert_eq!(clamp_ttl_secs(RecordType::SignedContent, u32::MAX), MAX_RECORD_TTL.as_secs() as u32);
         let minted = VerifiedRecord::new_hello(&kp, b"h", 2, Duration::from_secs(u32::MAX as u64));
         assert!(minted.record().remaining_ttl() <= MAX_HELLO_TTL);
@@ -2641,6 +2734,67 @@ mod tests {
         assert_eq!(store.records.len(), 0);
     }
 
+
+    #[test]
+    fn recovery_addresses_survive_hello_expiry_and_respect_withdrawal() {
+        use crate::types::{AddressScope, ScopedAddress, TransportType};
+        use crate::wire::HelloRecord;
+
+        let identity = Keypair::generate();
+        let peer = identity.peer_id();
+        let key = identity_address_key(&peer);
+        let mut store = DhtStore::new(&PeerId([1; 32]));
+        let mut hello = HelloRecord {
+            peer_id: peer,
+            capabilities: 0,
+            signaling_secret: [0; 16],
+            transports: vec![TransportType::Tcp4],
+            introducers: Vec::new(),
+            global_addresses: vec![ScopedAddress {
+                scope: AddressScope::Global,
+                transport_type: TransportType::Tcp4,
+                address: vec![203, 0, 113, 5, 0x1f, 0x0a],
+            }],
+        };
+
+        assert!(
+            store
+                .put_record(
+                    VerifiedRecord::new_hello(
+                        &identity,
+                        &hello.to_bytes(),
+                        1,
+                        Duration::from_secs(600),
+                    ),
+                    RecordSource::Peer(peer),
+                )
+                .stored
+        );
+        let entry = &mut store.records.get_mut(key.as_bytes()).unwrap()[0];
+        entry.record.expires = expires_in(Duration::ZERO);
+        store.expire();
+        assert!(store.hello_of(&peer).is_none());
+        assert_eq!(
+            store.recovery_addresses().collect::<Vec<_>>(),
+            vec![(peer, "203.0.113.5:7946")]
+        );
+
+        hello.global_addresses.clear();
+        assert!(
+            store
+                .put_record(
+                    VerifiedRecord::new_hello(
+                        &identity,
+                        &hello.to_bytes(),
+                        2,
+                        Duration::from_secs(600),
+                    ),
+                    RecordSource::Peer(peer),
+                )
+                .stored
+        );
+        assert!(store.recovery_addresses().next().is_none());
+    }
 
     #[test]
     fn hello_higher_sequence_replaces() {
@@ -3472,6 +3626,40 @@ mod tests {
         let nbrs = neighbors(&[(p[0], true)]);
         assert_eq!(walk_step(&p[1], true, &key, &h, &p[0], &nbrs, &mut rand::thread_rng()), WalkStep::End);
         assert_eq!(walk_step(&p[1], false, &key, &h, &p[0], &nbrs, &mut rand::thread_rng()), WalkStep::Drop);
+    }
+
+    #[test]
+    fn walks_route_around_no_transit_neighbors() {
+        let key = DhtId([0x77; 64]);
+        let p = by_distance(&key, 4);
+        let mut rng = rand::thread_rng();
+        // p[0] is the closest node to the key and asked to be left out.
+        let mut nbrs = neighbors(&[(p[1], true), (p[3], true)]);
+        nbrs.push(DhtNeighbor::no_transit(p[0]));
+
+        // Greedy passes it over for the closest neighbour that carries walks.
+        let step = walk_step(&p[2], true, &key, &greedy(), &p[3], &nbrs, &mut rng);
+        assert!(matches!(step, WalkStep::Forward(to, _) if to == p[1]), "{step:?}");
+        // The random phase never picks it.
+        for _ in 0..500 {
+            if let WalkStep::Forward(to, _) = walk_step(&p[2], true, &key, &WalkHeader::origin(), &p[3], &nbrs, &mut rng) {
+                assert_ne!(to, p[0]);
+            }
+        }
+
+        // With it out of the picture p[1] is a local minimum: a storing p[1]
+        // keeps the record, a relay-only p[1] detours to p[2] instead.
+        let nbrs = vec![DhtNeighbor::no_transit(p[0]), DhtNeighbor::new(p[2], true)];
+        assert_eq!(walk_step(&p[1], true, &key, &greedy(), &p[2], &nbrs, &mut rng), WalkStep::End);
+        let step = walk_step(&p[1], false, &key, &greedy(), &p[3], &nbrs, &mut rng);
+        assert!(matches!(step, WalkStep::Forward(to, h) if to == p[2] && h.deliver()), "{step:?}");
+
+        // A walk such a node started is handled like any other: its only
+        // neighbour stores it, and a relay-only one has nowhere to send it
+        // but back, which it does not.
+        let only = vec![DhtNeighbor::no_transit(p[0])];
+        assert_eq!(walk_step(&p[1], true, &key, &WalkHeader::origin(), &p[0], &only, &mut rng), WalkStep::End);
+        assert_eq!(walk_step(&p[1], false, &key, &greedy(), &p[0], &only, &mut rng), WalkStep::Drop);
     }
 
     /// Graph-level check of the walk rules: a PUT from one node and up to

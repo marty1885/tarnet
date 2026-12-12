@@ -643,6 +643,86 @@ async fn dht_get_from_remote_node() {
     assert_eq!(retrieved.as_deref(), Some(&data[..]), "Node C should find content put by Node A");
 }
 
+/// A triangle of two ordinary nodes and a relay-only leaf, the leaf carrying
+/// walks or not. Returns the nodes once every link is up and the traffic
+/// that link-up itself causes (routes, hellos) has passed.
+async fn spawn_triangle_with_leaf(transit: bool) -> (TestNode, TestNode, TestNode) {
+    let a = spawn_node(vec![]).await;
+    let b = spawn_node(vec![a.addr.clone()]).await;
+
+    let mut leaf = Node::new(Keypair::generate());
+    leaf.set_dht_store(false);
+    leaf.set_dht_transit(transit);
+    let leaf = Arc::new(leaf);
+    let disc = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
+    let addr = disc.local_addrs()[0].to_string();
+    let (n, bootstrap) = (leaf.clone(), vec![a.addr.clone(), b.addr.clone()]);
+    tokio::spawn(async move {
+        n.run(Box::new(disc), bootstrap, vec![]).await.ok();
+    });
+    let leaf = TestNode { node: leaf, addr };
+
+    for (x, y) in [(&a, &b), (&a, &leaf), (&b, &leaf)] {
+        let linked = wait_for(Duration::from_secs(5), || {
+            let (x, y) = (x.node.clone(), y.node.peer_id());
+            async move { x.connected_peers().await.contains(&y) }
+        })
+        .await;
+        assert!(linked, "triangle should be fully linked");
+    }
+    // Link-up republishes follow within 1–3 s.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    (a, b, leaf)
+}
+
+/// Bytes the leaf receives while its neighbour publishes `PUBLISHED` bytes of
+/// records. With two neighbours each PUT leaves on one walk through each.
+const PUBLISHED: u64 = 20 * 4096;
+async fn leaf_bytes_during_publication(a: &Node, leaf: &Node) -> u64 {
+    let before = leaf.node_status().await.traffic.bytes_down.total;
+    for i in 0..20u8 {
+        a.dht_put_content(&[i; 4096]).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    leaf.node_status().await.traffic.bytes_down.total - before
+}
+
+/// A relay-only node sits on its neighbours' walks: what they publish crosses
+/// its links. (The case `set_dht_transit(false)` exists for.)
+#[tokio::test]
+async fn relay_only_leaf_carries_its_neighbours_walks() {
+    init_log();
+    let (a, _b, leaf) = spawn_triangle_with_leaf(true).await;
+    let carried = leaf_bytes_during_publication(&a.node, &leaf.node).await;
+    assert!(carried >= PUBLISHED, "leaf should have relayed the records, received {carried} B");
+}
+
+/// A node that asked to be left out of walks receives none of what its
+/// neighbours publish, and still publishes and looks up through them.
+#[tokio::test]
+async fn no_transit_leaf_is_left_out_of_walks_and_still_uses_the_dht() {
+    init_log();
+    let (a, b, leaf) = spawn_triangle_with_leaf(false).await;
+
+    let carried = leaf_bytes_during_publication(&a.node, &leaf.node).await;
+    assert!(
+        carried < PUBLISHED / 8,
+        "walks should route around the leaf, yet it received {carried} B"
+    );
+
+    // What the neighbours published is still placed and found...
+    let theirs = a.node.dht_put_content(b"published by a neighbour").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let found = leaf.node.dht_get_content(&theirs, Duration::from_secs(6)).await;
+    assert_eq!(found.as_deref(), Some(&b"published by a neighbour"[..]));
+
+    // ...and so is what the leaf publishes itself.
+    let ours = leaf.node.dht_put_content(b"published by the leaf").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let found = b.node.dht_get_content(&ours, Duration::from_secs(6)).await;
+    assert_eq!(found.as_deref(), Some(&b"published by the leaf"[..]));
+}
+
 /// Signed content put by A, retrieved by C with signer verification.
 #[tokio::test]
 async fn signed_content_cross_node() {
@@ -671,6 +751,66 @@ async fn signed_content_cross_node() {
 async fn zone_owner(node: &Node) -> tarnet::identity::Keypair {
     let sid = node.default_service_id().await;
     node.keypair_for_service(&sid).await.unwrap()
+}
+
+/// A leaf configured as a phone is (stores nothing, carries no walks, long
+/// record lifetime) publishes a name: its neighbour ends up holding every
+/// record of it, with the lifetime the leaf chose rather than the default.
+#[tokio::test]
+async fn long_record_ttl_survives_the_wire() {
+    init_log();
+    let b = spawn_node(vec![]).await;
+    let mut a = Node::new(Keypair::generate());
+    a.set_dht_store(false);
+    a.set_dht_transit(false);
+    a.set_record_ttl(Duration::from_secs(3600));
+    let a = Arc::new(a);
+    let disc = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
+    let (n, bootstrap) = (a.clone(), vec![b.addr.clone()]);
+    tokio::spawn(async move {
+        n.run(Box::new(disc), bootstrap, vec![]).await.ok();
+    });
+    let linked = wait_for(Duration::from_secs(5), || {
+        let (a, b) = (a.clone(), b.node.peer_id());
+        async move { a.connected_peers().await.contains(&b) }
+    })
+    .await;
+    assert!(linked);
+
+    let owner = zone_owner(&a).await;
+    let zone_sid = owner.identity.service_id();
+    let record = tarnet::tns::TnsRecord::Text("long-lived".into());
+    tarnet::tns::publish(&a, &owner, "server", &[record.clone()]).await.unwrap();
+
+    let mut keys = tarnet::tns::label_lookup_keys(&tarnet::tns::ZoneKeys::of(&owner).unwrap(), "server").unwrap();
+    keys.push(tarnet::dht::zone_key(&zone_sid));
+    let stored = wait_for(Duration::from_secs(10), || {
+        let (b, keys) = (b.node.clone(), keys.clone());
+        async move {
+            for key in &keys {
+                if b.dht_held(key).await.is_empty() {
+                    return false;
+                }
+            }
+            true
+        }
+    })
+    .await;
+    assert!(stored, "B should hold every lane and the key descriptor");
+    for key in &keys {
+        for held in b.node.dht_held(key).await {
+            assert!(
+                held.remaining_ttl() > Duration::from_secs(3000),
+                "B holds a {:?} for only {:?}",
+                held.record_type,
+                held.remaining_ttl()
+            );
+        }
+    }
+    match tarnet::tns::resolve(&b.node, zone_sid, "server").await {
+        tarnet::tns::TnsResolution::Records(records) => assert_eq!(records, vec![record]),
+        other => panic!("expected Records, got {:?}", other),
+    }
 }
 
 /// Node A publishes a TNS record, Node C resolves it (through B).
@@ -1052,6 +1192,140 @@ fn dht_record_expiry() {
     assert!(!store.put(record));
     store.expire();
     assert!(store.get(&tarnet::dht::content_key(&handle)).is_empty());
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Link floor: links on demand
+// ═══════════════════════════════════════════════════════════════════════
+
+/// A hello may not carry a loopback address, so the nodes of this test
+/// advertise `FAKE_HOST` and dial it here as this host.
+const FAKE_HOST: &str = "10.255.255.1:";
+
+struct RemapDiscovery(TcpDiscovery);
+
+#[async_trait::async_trait]
+impl tarnet::transport::Discovery for RemapDiscovery {
+    async fn accept(&self) -> tarnet::types::Result<Box<dyn tarnet::transport::Transport>> {
+        self.0.accept().await
+    }
+    async fn connect(&self, addr: &str) -> tarnet::types::Result<Box<dyn tarnet::transport::Transport>> {
+        match addr.strip_prefix(FAKE_HOST) {
+            Some(port) => self.0.connect(&format!("127.0.0.1:{}", port)).await,
+            None => self.0.connect(addr).await,
+        }
+    }
+}
+
+/// A node with a link floor keeps to its floor, links to a session's
+/// destination when the session opens, and drops that link once the session
+/// is over.
+#[tokio::test]
+async fn link_floor_links_for_a_session_and_drops_the_link_after() {
+    init_log();
+    // B and C are ordinary nodes; C advertises an address.
+    let b = spawn_node(vec![]).await;
+    let c = spawn_node(vec![b.addr.clone()]).await;
+    let (pid_b, pid_c) = (b.node.peer_id(), c.node.peer_id());
+    advertise_fake_addr(&c).await;
+
+    // A keeps one link, which bootstrapping from B gives it.
+    let mut a = Node::new(Keypair::generate());
+    a.set_link_floor(1);
+    a.set_on_demand_link_idle(Duration::from_secs(2));
+    let a = Arc::new(a);
+    let disc = RemapDiscovery(TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap());
+    let na = a.clone();
+    let bootstrap = vec![b.addr.clone()];
+    tokio::spawn(async move { na.run(Box::new(disc), bootstrap, vec![]).await.ok() });
+    assert!(wait_route(&a, pid_c, Duration::from_secs(5)).await, "A should have a route to C");
+    assert_eq!(a.connected_peers().await, vec![pid_b]);
+
+    let service_c = c.node.default_service_id().await;
+    let listener = c
+        .node
+        .circuit_listen(ServiceId::ALL, TEST_MODE, "80", ListenerOptions::default())
+        .await
+        .unwrap();
+    let nc = c.node.clone();
+    let accept = tokio::spawn(async move { nc.circuit_accept(listener.id).await.unwrap() });
+
+    // The session to C brings a link to C with it.
+    let conn_a = tokio::time::timeout(
+        Duration::from_secs(15),
+        a.circuit_connect(service_c, TEST_MODE, "80", Some(pid_c), None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(a.connected_peers().await.contains(&pid_c), "the session should have linked A to C");
+    let conn_c = tokio::time::timeout(Duration::from_secs(5), accept).await.unwrap().unwrap();
+    conn_a.send(b"direct").await.unwrap();
+    let data = tokio::time::timeout(Duration::from_secs(5), conn_c.recv()).await.unwrap().unwrap();
+    assert_eq!(data, b"direct");
+
+    // The link lasts as long as the session, well past the idle time.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(a.connected_peers().await.contains(&pid_c), "a link in use should stay");
+    conn_a.send(b"still").await.unwrap();
+    let data = tokio::time::timeout(Duration::from_secs(5), conn_c.recv()).await.unwrap().unwrap();
+    assert_eq!(data, b"still");
+
+    // And goes after it, leaving the standing link.
+    drop(conn_a);
+    drop(conn_c);
+    let dropped = wait_for(Duration::from_secs(15), || {
+        let a = a.clone();
+        async move { !a.connected_peers().await.contains(&pid_c) }
+    })
+    .await;
+    assert!(dropped, "the on-demand link should be dropped once idle");
+    assert_eq!(a.connected_peers().await, vec![pid_b]);
+}
+
+/// Advertise `node`'s listening port under `FAKE_HOST`.
+async fn advertise_fake_addr(node: &TestNode) {
+    let port = node.addr.rsplit(':').next().unwrap();
+    node.node
+        .set_global_addrs(vec![tarnet::types::ScopedAddress::global_from_socket_addr(
+            format!("{}{}", FAKE_HOST, port).parse().unwrap(),
+        )])
+        .await;
+    node.node.publish_hello().await;
+}
+
+/// A node with a link floor links to peers on its own until it has that
+/// many, and to no more, however many it could reach.
+#[tokio::test]
+async fn link_floor_is_reached_and_not_passed() {
+    init_log();
+    let nodes = spawn_chain(4).await;
+    for node in &nodes {
+        advertise_fake_addr(node).await;
+    }
+
+    let mut a = Node::new(Keypair::generate());
+    a.set_link_floor(2);
+    let a = Arc::new(a);
+    let disc = RemapDiscovery(TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap());
+    let na = a.clone();
+    let bootstrap = vec![nodes[0].addr.clone()];
+    tokio::spawn(async move { na.run(Box::new(disc), bootstrap, vec![]).await.ok() });
+    assert!(
+        wait_route(&a, nodes[3].node.peer_id(), Duration::from_secs(10)).await,
+        "A should learn of every node"
+    );
+    assert_eq!(a.connected_peers().await.len(), 1);
+
+    // Link upkeep starts half a minute in.
+    let reached = wait_for(Duration::from_secs(60), || {
+        let a = a.clone();
+        async move { a.connected_peers().await.len() >= 2 }
+    })
+    .await;
+    assert!(reached, "A should link to a second peer by itself");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(a.connected_peers().await.len(), 2, "and stop at its floor");
 }
 
 // ═══════════════════════════════════════════════════════════════════════

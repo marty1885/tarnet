@@ -71,11 +71,24 @@ Each lane encrypts an owner-signed bundle with XChaCha20-Poly1305 and a fresh
 24-byte nonce. Key derivation binds the SID, exact label, and lane. Associated
 data binds the protocol and lookup location. The identity signature binds the
 SID, label, lane, authoritative sequence, expiry, and complete serialized
-record set. The expiry is Unix seconds, set to the publication TTL (600 s)
+record set. The expiry is Unix seconds, set to the publication TTL
 after signing; readers refuse a bundle more than 300 s (clock skew) past
 it and cache an answer no longer than that. Anyone can re-publish a
 candidate they have seen, so the signed expiry is what bounds how long an
 old version can be passed off as current.
+
+The publication TTL is the publisher's choice, per node (`record_ttl`): 600 s
+by default, 60 s to 6 h. It covers the node's hello (at most 1 h), its
+identities' key descriptors and every label of their zones. Storing and
+forwarding nodes clamp the unsigned DHT TTL of zone records to the 6 h
+maximum, not to the default, so the choice survives the walk. A publisher
+refreshes a zone once a third of the TTL has passed since a refresh that left
+the node (one made without a link is repeated at the next check), a hello at
+half its TTL and on link changes, and a certificate-bearing descriptor at
+half the TTL. A long TTL is for publishers that should rarely transmit; it
+lengthens, by the same factor, how long a superseded or withdrawn label can be
+answered from a cache or a replay, and how long the records of a node that
+left stay in the network.
 The identity public key and signature remain inside encryption. An empty record
 set is an authenticated tombstone.
 

@@ -47,6 +47,17 @@ const SLOW_LINK_BPS: u64 = 100_000;
 /// Maximum time a deferred (non-critical) message waits before being flushed,
 /// even if no high-priority message arrives to share its frame.
 const DEFERRED_FLUSH_MS: u64 = 30;
+/// How long a lazy message (a heartbeat) waits for another message's frame to
+/// leave in, before it is sent in a frame of its own; drawn from this range
+/// per wait. Longer than the routing digest interval on a fast link, so on a
+/// healthy idle link a heartbeat never costs a frame.
+#[cfg(not(test))]
+const LAZY_FLUSH: std::ops::Range<Duration> = Duration::from_secs(35)..Duration::from_secs(45);
+/// Short enough for a test to wait out.
+#[cfg(test)]
+const LAZY_FLUSH: std::ops::Range<Duration> = Duration::from_millis(200)..Duration::from_millis(300);
+/// Lazy messages held at once; one more sends them all.
+const LAZY_MAX: usize = 16;
 const KEEPALIVE_MAX_PADDING: usize = 256;
 
 const TAG_SIZE: usize = 16;
@@ -415,6 +426,8 @@ enum Outgoing {
     Critical(Vec<u8>),
     /// A wire message that waits briefly to share a frame with another.
     Deferred(Vec<u8>),
+    /// A wire message that waits for any other frame, up to [`LAZY_FLUSH`].
+    Lazy(Vec<u8>),
     /// An encoded record (NACK or resent fragment), sent ahead of messages.
     Repair(Vec<u8>),
 }
@@ -1320,7 +1333,7 @@ impl PeerLink {
             let take = |sched: &mut Scheduler, ready: &mut VecDeque<ReadyRecord>, background_rest: &VecDeque<ReadyRecord>, out: Outgoing| {
                 let now = std::time::Instant::now();
                 match out {
-                    Outgoing::Message(data) | Outgoing::Deferred(data) => sched.push(data, false, now),
+                    Outgoing::Message(data) | Outgoing::Deferred(data) | Outgoing::Lazy(data) => sched.push(data, false, now),
                     Outgoing::Critical(data) => sched.push(data, true, now),
                     Outgoing::Repair(rec) => {
                         // A fragment still queued goes out anyway: the peer
@@ -1338,12 +1351,32 @@ impl PeerLink {
                 }
             };
 
+            // Lazy messages wait here, outside the scheduler (waiting for
+            // company is not queueing delay), until a frame leaves anyway or
+            // `lazy_due` passes.
+            let mut lazy: Vec<Vec<u8>> = Vec::new();
+            let mut lazy_due: Option<std::time::Instant> = None;
+            let hold = |lazy: &mut Vec<Vec<u8>>, due: &mut Option<std::time::Instant>, data: Vec<u8>| {
+                use rand::Rng;
+                let now = std::time::Instant::now();
+                if lazy.is_empty() {
+                    *due = Some(now + rand::thread_rng().gen_range(LAZY_FLUSH));
+                }
+                lazy.push(data);
+                if lazy.len() > LAZY_MAX {
+                    *due = Some(now);
+                }
+            };
+
             'drain: loop {
                 // Bound admission work so continuously refilling producers
                 // cannot keep us in try_recv forever without sending a frame.
                 for _ in 0..OUTBOUND_QUEUE_SIZE {
-                    let Ok(out) = rx.try_recv() else { break };
-                    take(&mut sched, &mut ready, &background_rest, out);
+                    match rx.try_recv() {
+                        Ok(Outgoing::Lazy(data)) => hold(&mut lazy, &mut lazy_due, data),
+                        Ok(out) => take(&mut sched, &mut ready, &background_rest, out),
+                        Err(_) => break,
+                    }
                 }
                 // New fragments can move the next repair deadline earlier
                 // or later. Cache it between notifications rather than
@@ -1362,10 +1395,29 @@ impl PeerLink {
                     }));
                 }
 
+                // Lazy messages leave with whatever is going out, or by
+                // themselves once they have waited long enough.
+                if !lazy.is_empty() {
+                    let idle = ready.is_empty() && sched.is_empty() && background_rest.is_empty();
+                    if !idle || lazy_due.is_some_and(|at| now >= at) {
+                        for data in lazy.drain(..) {
+                            sched.push(data, false, now);
+                        }
+                        lazy_due = None;
+                    }
+                }
+
                 if ready.is_empty() && sched.is_empty() && background_rest.is_empty() {
                     tokio::select! {
                         out = rx.recv() => {
                             let Some(out) = out else { break };
+                            let out = match out {
+                                Outgoing::Lazy(data) => {
+                                    hold(&mut lazy, &mut lazy_due, data);
+                                    continue;
+                                }
+                                out => out,
+                            };
                             let Outgoing::Deferred(first) = out else {
                                 take(&mut sched, &mut ready, &background_rest, out);
                                 continue;
@@ -1386,6 +1438,7 @@ impl PeerLink {
                                     out = rx.recv() => match out {
                                         None => break 'drain,
                                         Some(Outgoing::Deferred(data)) => held.push(data),
+                                        Some(Outgoing::Lazy(data)) => hold(&mut lazy, &mut lazy_due, data),
                                         Some(out) => {
                                             take(&mut sched, &mut ready, &background_rest, out);
                                             break;
@@ -1406,6 +1459,12 @@ impl PeerLink {
                         }
                         _ = async {
                             match next_nack_poll {
+                                Some(at) => tokio::time::sleep_until(at.into()).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {}
+                        _ = async {
+                            match lazy_due {
                                 Some(at) => tokio::time::sleep_until(at.into()).await,
                                 None => std::future::pending::<()>().await,
                             }
@@ -1513,10 +1572,13 @@ impl PeerLink {
             probe_nonce: ka.probe_nonce,
             padding: Vec::new(),
         };
-        let _ = self.send_keepalive(pong).await;
+        // At once: the time to this reply is the peer's round-trip sample.
+        let _ = self.send_keepalive(pong, false).await;
     }
 
-    pub(crate) async fn send_keepalive(&self, mut message: crate::wire::KeepaliveMsg) -> Result<()> {
+    /// Send a keepalive: `lazy` in the link's next frame whatever causes it
+    /// (see [`send_lazy`](Self::send_lazy)), otherwise now.
+    pub(crate) async fn send_keepalive(&self, mut message: crate::wire::KeepaliveMsg, lazy: bool) -> Result<()> {
         // Bluetooth frames are already padded by the link layer. Extra
         // keepalive padding can force a second frame onto a slow radio.
         if self.transport_name() == "bluetooth" {
@@ -1527,7 +1589,12 @@ impl PeerLink {
             message.padding.resize(rng.gen_range(0..=KEEPALIVE_MAX_PADDING), 0);
             rng.fill_bytes(&mut message.padding);
         }
-        self.send_deferred(&message.to_wire().encode()).await
+        let encoded = message.to_wire().encode();
+        if lazy {
+            self.send_lazy(&encoded).await
+        } else {
+            self.send_deferred(&encoded).await
+        }
     }
 
     /// Reject a message the link can't carry.
@@ -1585,6 +1652,11 @@ impl PeerLink {
         }
     }
 
+    /// Wait for the outbound worker to stop, even if the transport can still read.
+    pub(crate) async fn outbound_closed(&self) {
+        self.outbound_tx.closed().await;
+    }
+
     /// Send a message over the high-priority (data) queue.
     ///
     /// If the queue is full (peer is congested), the message is silently
@@ -1624,6 +1696,20 @@ impl PeerLink {
             .try_reserve()
             .map_err(|e| Error::Wire(format!("deferred queue admission failed: {}", e)))?;
         permit.send(Outgoing::Deferred(data.to_vec()));
+        Ok(())
+    }
+
+    /// Send a message that is in no hurry: it leaves in the next frame this
+    /// link sends for any other reason, or in one of its own once it has
+    /// waited [`LAZY_FLUSH`]. For messages whose timing nobody depends on
+    /// (heartbeats): on an idle link every frame is a full padded one, so a
+    /// small message sent by itself costs as much as a frame's worth of them.
+    pub async fn send_lazy(&self, data: &[u8]) -> Result<()> {
+        self.outgoing(data)?;
+        let permit = self.outbound_tx
+            .try_reserve()
+            .map_err(|e| Error::Wire(format!("lazy queue admission failed: {}", e)))?;
+        permit.send(Outgoing::Lazy(data.to_vec()));
         Ok(())
     }
 
@@ -2535,7 +2621,7 @@ mod tests {
                 ping_id: Some(1),
                 probe_nonce: Some([3; 16]),
                 padding: vec![0; KEEPALIVE_MAX_PADDING],
-            })
+            }, false)
             .await
             .unwrap();
         let ping = WireMessage::decode(&recv_good(&responder).await).unwrap();
@@ -2752,6 +2838,49 @@ mod tests {
         assert!(frames < 10, "10 keepalives took {} frames", frames);
         let sizes = log.sizes.lock().unwrap()[before..].to_vec();
         assert!(sizes.iter().all(|&n| n == FAST_FRAME_PLAIN + SEQ_SIZE + TAG_SIZE));
+    }
+
+    /// A lazy message costs no frame of its own while the link has anything
+    /// else to send: it waits, and leaves in that message's frame.
+    #[tokio::test]
+    async fn lazy_messages_wait_for_another_frame() {
+        let (a, b) = lossy_pair(&[], &[]);
+        let log = SentLog::of(&a);
+        let (la, lb) = handshake_over(a, b).await;
+        let before = log.count();
+        for _ in 0..3 {
+            la.send_lazy(&ping()).await.unwrap();
+        }
+        // Past the longest deferred wait: still held.
+        tokio::time::sleep(Duration::from_millis(3 * DEFERRED_FLUSH_MS)).await;
+        assert_eq!(log.count(), before, "a lazy message left by itself");
+
+        let other = vec![9u8; 40];
+        la.send_deferred(&other).await.unwrap();
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            got.push(recv_good(&lb).await);
+        }
+        assert_eq!(got.iter().filter(|m| **m == ping()).count(), 3);
+        assert_eq!(got.iter().filter(|m| **m == other).count(), 1);
+        assert_eq!(log.count() - before, 1, "all four should share one frame");
+    }
+
+    /// With nothing else to send, lazy messages go together once the first
+    /// has waited `LAZY_FLUSH`.
+    #[tokio::test]
+    async fn lazy_messages_leave_alone_after_their_wait() {
+        let (a, b) = lossy_pair(&[], &[]);
+        let log = SentLog::of(&a);
+        let (la, lb) = handshake_over(a, b).await;
+        let before = log.count();
+        la.send_lazy(&ping()).await.unwrap();
+        tokio::time::sleep(LAZY_FLUSH.start - Duration::from_millis(100)).await;
+        assert_eq!(log.count(), before, "sent before its wait was over");
+        la.send_lazy(&ping()).await.unwrap();
+        assert_eq!(recv_good(&lb).await, ping());
+        assert_eq!(recv_good(&lb).await, ping());
+        assert_eq!(log.count() - before, 1, "both should leave in one frame when the first is due");
     }
 
     #[tokio::test]

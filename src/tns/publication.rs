@@ -18,7 +18,18 @@ use tarnet_api::types::{ServiceId, SigningAlgo};
 use tarnet_pq::{P521_PUBLIC_LEN, P521_SCALAR_LEN};
 
 pub const LANES: u8 = 4;
+/// How long a publication (a label candidate, the key descriptor) lives
+/// unless its publisher chooses otherwise, in seconds
+/// (`Node::set_record_ttl`).
 pub const TTL: u32 = 600;
+/// The shortest lifetime a publisher may choose: below this the refreshes
+/// cost the network more than the freshness is worth.
+pub const MIN_TTL: u32 = 60;
+/// The longest lifetime a publisher may choose, and what every node clamps a
+/// zone record's unsigned TTL to. A long lifetime is for publishers that
+/// should rarely transmit (a phone); it is also how long a superseded label
+/// can still be passed off as current.
+pub const MAX_TTL: u32 = 6 * 3600;
 pub const MAX_VALUE_BYTES: usize = 60 * 1024;
 /// The value of a direct identity's ZoneKey descriptor. A rooted identity's
 /// descriptor carries its certificate instead.
@@ -211,7 +222,7 @@ pub fn verify_envelope(record: &DhtRecord) -> std::result::Result<(), &'static s
 }
 
 /// Seal a label's record set for one lane. The zone signs it with an
-/// expiry [`TTL`] from now: anyone can re-publish a candidate they have
+/// expiry `ttl` from now: anyone can re-publish a candidate they have
 /// seen, so the expiry is what stops an old one being passed off as
 /// current once its successor is out.
 pub fn build(
@@ -220,8 +231,9 @@ pub fn build(
     lane: u8,
     sequence: u64,
     set: &[u8],
+    ttl: std::time::Duration,
 ) -> Result<VerifiedRecord> {
-    build_expiring(owner, label, lane, sequence, unix_now() + TTL as u64, set)
+    build_expiring(owner, label, lane, sequence, unix_now() + ttl.as_secs(), ttl, set)
 }
 
 fn build_expiring(
@@ -230,6 +242,7 @@ fn build_expiring(
     lane: u8,
     sequence: u64,
     expires_at: u64,
+    ttl: std::time::Duration,
     set: &[u8],
 ) -> Result<VerifiedRecord> {
     let sid = owner.identity.service_id();
@@ -247,7 +260,7 @@ fn build_expiring(
     plaintext.extend_from_slice(set);
     plaintext.extend_from_slice(&(sig.len() as u16).to_be_bytes());
     plaintext.extend_from_slice(&sig);
-    seal_candidate(owner, label, lane, &plaintext)
+    seal_candidate(owner, label, lane, &plaintext, ttl)
 }
 
 fn seal_candidate(
@@ -255,6 +268,7 @@ fn seal_candidate(
     label: &str,
     lane: u8,
     plaintext: &[u8],
+    ttl: std::time::Duration,
 ) -> Result<VerifiedRecord> {
     let sid = owner.identity.service_id();
     let (public, q) = label_key(&ZoneKeys::of(owner)?, label, lane)?;
@@ -297,7 +311,7 @@ fn seal_candidate(
         signer_algo: SigningAlgo::Direct as u8,
         signer_pubkey: public.to_vec(),
         value,
-        expires: crate::dht::expires_in(std::time::Duration::from_secs(TTL as u64)),
+        expires: crate::dht::expires_in(ttl.min(std::time::Duration::from_secs(MAX_TTL as u64))),
         stored_at: std::time::Instant::now(),
         signature,
     };
@@ -383,6 +397,8 @@ mod tests {
         state::StorageLimits,
     };
 
+    const DEFAULT: std::time::Duration = std::time::Duration::from_secs(TTL as u64);
+
     fn record(owner: &Keypair, sequence: u64) -> VerifiedRecord {
         build(
             owner,
@@ -392,6 +408,7 @@ mod tests {
             &super::super::serialize_record_set(&[super::super::TnsRecord::Text(
                 "secret endpoint".into(),
             )]),
+            DEFAULT,
         )
         .unwrap()
     }
@@ -439,10 +456,10 @@ mod tests {
         let (z, certs) = zone(&owner);
         let set = super::super::serialize_record_set(&[super::super::TnsRecord::Text("old".into())]);
         let now = unix_now();
-        let stale = build_expiring(&owner, "ssh", 0, 1, now - CLOCK_SKEW - 1, &set).unwrap();
+        let stale = build_expiring(&owner, "ssh", 0, 1, now - CLOCK_SKEW - 1, DEFAULT, &set).unwrap();
         assert!(open(&certs, &z, "ssh", 0, stale.record()).is_none());
         // Within the clock-skew allowance it still opens, briefly.
-        let skewed = build_expiring(&owner, "ssh", 0, 1, now - 10, &set).unwrap();
+        let skewed = build_expiring(&owner, "ssh", 0, 1, now - 10, DEFAULT, &set).unwrap();
         let got = open(&certs, &z, "ssh", 0, skewed.record()).unwrap();
         assert!(got.expires <= std::time::Instant::now() + std::time::Duration::from_secs(CLOCK_SKEW));
     }
@@ -545,7 +562,7 @@ mod tests {
             }
             // Simulate possession of the blinded signing scalar: the
             // envelope and work pass, but reader authentication must fail.
-            let candidate = seal_candidate(&owner, "ssh", 0, &tampered).unwrap();
+            let candidate = seal_candidate(&owner, "ssh", 0, &tampered, DEFAULT).unwrap();
             assert!(verify_envelope(candidate.record()).is_ok());
             assert!(open(&certs, &z, "ssh", 0, candidate.record()).is_none());
         }

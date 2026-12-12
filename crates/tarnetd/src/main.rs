@@ -183,8 +183,10 @@ async fn daemon() {
         std::process::exit(1);
     }
     node.set_link_limits(opts.max_inbound, opts.max_outbound);
+    node.set_link_floor(opts.link_floor);
     node.set_bandwidth_limits(opts.upload_limit, opts.download_limit);
     node.set_dht_store(opts.dht_store);
+    node.set_record_ttl(opts.record_ttl);
     node.set_client_only(opts.client_only);
     node.set_landmark_config(tarnet::node::LandmarkConfig {
         mode: opts.landmark,

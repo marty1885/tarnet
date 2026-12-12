@@ -8,8 +8,9 @@ pub(crate) struct DhtWalker {
     pub(super) local: PeerId,
     pub(super) links: Arc<Mutex<LinkTable>>,
     pub(super) routing_table: Arc<Mutex<RoutingTable>>,
-    /// Neighbours' `DhtNeighbor` store flags; missing means "assume it stores".
-    pub(super) neighbor_stores: Arc<Mutex<HashMap<PeerId, bool>>>,
+    /// What neighbours said in their `DhtNeighbor` message; missing means
+    /// "assume it stores and carries walks".
+    pub(super) neighbor_info: Arc<Mutex<HashMap<PeerId, crate::wire::DhtNeighborMsg>>>,
     pub(super) query_tokens: Arc<std::sync::Mutex<QueryTokens>>,
     pub(super) sender: super::sender::Sender,
 }
@@ -61,19 +62,30 @@ const WATCH_REGISTRATION: Duration = Duration::from_secs(2 * 60);
 impl DhtWalker {
     pub(super) async fn neighbors(&self) -> Vec<DhtNeighbor> {
         let peers: Vec<PeerId> = self.links.lock().await.iter().map(|(p, _)| *p).collect();
-        let stores = self.neighbor_stores.lock().await;
+        let info = self.neighbor_info.lock().await;
         peers
             .into_iter()
-            .map(|p| DhtNeighbor::new(p, stores.get(&p).copied().unwrap_or(true)))
+            .map(|p| match info.get(&p) {
+                Some(said) if !said.transit() => DhtNeighbor::no_transit(p),
+                Some(said) => DhtNeighbor::new(p, said.stores()),
+                None => DhtNeighbor::new(p, true),
+            })
             .collect()
     }
 
     /// First hops for one round of walks (ρ of them, for the estimated
     /// network size and our degree): distinct random neighbours, cycling once
-    /// every neighbour has one. Empty without links.
+    /// every neighbour has one. Neighbours that asked to be left out of walks
+    /// are not counted or used. Empty without a neighbour to walk through.
     pub(super) async fn first_hops(&self) -> Vec<PeerId> {
         use rand::seq::SliceRandom;
-        let mut peers: Vec<PeerId> = self.links.lock().await.iter().map(|(p, _)| *p).collect();
+        let mut peers: Vec<PeerId> = self
+            .neighbors()
+            .await
+            .into_iter()
+            .filter(|n| n.transit)
+            .map(|n| n.peer)
+            .collect();
         if peers.is_empty() {
             return Vec::new();
         }

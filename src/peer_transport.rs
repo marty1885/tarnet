@@ -59,7 +59,29 @@ struct ScoredLink {
     /// link. Drawn from a Poisson process so an observer can't distinguish
     /// heartbeats from real traffic by timing alone.
     next_heartbeat_at: Instant,
+    /// When a heartbeat last asked the peer for a reply.
+    last_ping_at: Option<Instant>,
 }
+
+/// What a due heartbeat should be. Every frame on a fast link is a full
+/// padded one, so a heartbeat that travels alone, and the reply it asks for,
+/// each cost one: most heartbeats do neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Heartbeat {
+    /// A ping sent and answered at once: the link has gone quiet and is being
+    /// probed, or it is a slow link (whose small frames a ping does not waste).
+    Ping,
+    /// A ping that leaves with the link's next frame and is answered at
+    /// once: the round-trip sample is due a refresh.
+    LazyPing,
+    /// A keepalive that asks for nothing and leaves with the link's next
+    /// frame. On a link carrying anything else it costs no frame at all.
+    Idle,
+}
+
+/// A fast link that is not quiet asks for a reply only this often, to keep
+/// its round-trip sample from going stale (`link::RTT_STALE_AFTER`).
+pub const PING_INTERVAL: Duration = Duration::from_secs(120);
 
 impl ScoredLink {
     fn priority(&self) -> (bool, bool) {
@@ -150,6 +172,7 @@ impl PeerTransport {
                 evictable: true,
                 created_at: Instant::now(),
                 next_heartbeat_at: Instant::now() + next_heartbeat_delay(),
+                last_ping_at: None,
                 recv_task: None,
             },
         );
@@ -229,7 +252,7 @@ impl PeerTransport {
     /// Return links whose next heartbeat is due, bumping their schedule to a
     /// fresh draw from the Poisson process. Drains all currently-due links in
     /// one shot; callers should send a heartbeat on each.
-    fn heartbeat_due(&mut self) -> Vec<(LinkId, Arc<PeerLink>)> {
+    fn heartbeat_due(&mut self) -> Vec<(LinkId, Arc<PeerLink>, Heartbeat)> {
         let now = Instant::now();
         let mut out = Vec::new();
         for (&id, sl) in self.links.iter_mut() {
@@ -246,7 +269,17 @@ impl PeerTransport {
                     } else {
                         next_heartbeat_delay()
                     };
-                out.push((id, sl.link.clone()));
+                let kind = if quiet || sl.link.is_slow() {
+                    Heartbeat::Ping
+                } else if sl.last_ping_at.map_or(true, |at| now.saturating_duration_since(at) >= PING_INTERVAL) {
+                    Heartbeat::LazyPing
+                } else {
+                    Heartbeat::Idle
+                };
+                if kind != Heartbeat::Idle {
+                    sl.last_ping_at = Some(now);
+                }
+                out.push((id, sl.link.clone(), kind));
             }
         }
         out
@@ -517,11 +550,11 @@ impl LinkTable {
 
     /// Drain all links whose next heartbeat is due. Each returned link gets
     /// its next-fire time rescheduled to a fresh exponential draw.
-    pub fn heartbeat_due(&mut self) -> Vec<(PeerId, LinkId, Arc<PeerLink>)> {
+    pub fn heartbeat_due(&mut self) -> Vec<(PeerId, LinkId, Arc<PeerLink>, Heartbeat)> {
         let mut result = Vec::new();
         for (&peer, pt) in self.peers.iter_mut() {
-            for (id, link) in pt.heartbeat_due() {
-                result.push((peer, id, link));
+            for (id, link, kind) in pt.heartbeat_due() {
+                result.push((peer, id, link, kind));
             }
         }
         result
@@ -988,6 +1021,39 @@ mod tests {
         pt.links.get_mut(&id).unwrap().next_heartbeat_at = Instant::now();
         assert_eq!(pt.heartbeat_due().len(), 1);
         assert!(pt.links[&id].next_heartbeat_at <= Instant::now() + PROBE_MAX);
+    }
+
+    /// A fast link asks for a reply on its first heartbeat and then once per
+    /// `PING_INTERVAL`; the heartbeats in between ask for nothing. A quiet
+    /// link is pinged at once every time.
+    #[tokio::test]
+    async fn heartbeats_ask_for_a_reply_only_when_one_is_needed() {
+        let (link, _) = make_test_link_pair().await;
+        let mut pt = PeerTransport::new();
+        let id = 0;
+        pt.add_link(id, link);
+        let next = |pt: &mut PeerTransport| {
+            pt.links.get_mut(&id).unwrap().next_heartbeat_at = Instant::now();
+            let due = pt.heartbeat_due();
+            assert_eq!(due.len(), 1);
+            due[0].2
+        };
+
+        assert_eq!(next(&mut pt), Heartbeat::LazyPing, "the first heartbeat measures");
+        assert_eq!(next(&mut pt), Heartbeat::Idle);
+        assert_eq!(next(&mut pt), Heartbeat::Idle);
+
+        let Some(long_ago) = Instant::now().checked_sub(PING_INTERVAL + Duration::from_secs(1)) else {
+            return; // monotonic clock too young to back-date
+        };
+        pt.links.get_mut(&id).unwrap().last_ping_at = Some(long_ago);
+        assert_eq!(next(&mut pt), Heartbeat::LazyPing, "the sample is due a refresh");
+        assert_eq!(next(&mut pt), Heartbeat::Idle);
+
+        // Nothing received for a while: probe, and keep probing.
+        pt.links.get_mut(&id).unwrap().last_recv = long_ago;
+        assert_eq!(next(&mut pt), Heartbeat::Ping);
+        assert_eq!(next(&mut pt), Heartbeat::Ping);
     }
 
     #[tokio::test]

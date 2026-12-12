@@ -2336,10 +2336,19 @@ impl DhtWatchNotifyMsg {
 pub mod dht_neighbor_flags {
     /// The sender stores DHT records for others. Relay-only nodes clear it.
     pub const STORES: u8 = 0x01;
+    /// The sender asks to be left out of other nodes' walks: neighbours
+    /// neither start a walk through it nor forward one to it. For leaf nodes
+    /// (a phone on metered data) that would otherwise carry every record
+    /// republished around them. Its own walks still leave through its
+    /// neighbours, which therefore know it started them.
+    pub const NO_TRANSIT: u8 = 0x02;
+    /// The bits this version understands; others are dropped on both ends.
+    pub const KNOWN: u8 = STORES | NO_TRANSIT;
 }
 
 /// DhtNeighbor: version(u8) || flags(u8). Sent once to each neighbour on
-/// link-up so relay-only nodes can steer `DELIVER` detours to a storing node.
+/// link-up so relay-only nodes can steer `DELIVER` detours to a storing node,
+/// and so walks stay off nodes that asked not to carry them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DhtNeighborMsg {
     pub flags: u8,
@@ -2350,8 +2359,13 @@ impl DhtNeighborMsg {
         self.flags & dht_neighbor_flags::STORES != 0
     }
 
+    /// Whether the sender carries other nodes' walks.
+    pub fn transit(&self) -> bool {
+        self.flags & dht_neighbor_flags::NO_TRANSIT == 0
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
-        vec![DHT_VERSION, self.flags & dht_neighbor_flags::STORES]
+        vec![DHT_VERSION, self.flags & dht_neighbor_flags::KNOWN]
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
@@ -2360,7 +2374,7 @@ impl DhtNeighborMsg {
         if version != DHT_VERSION {
             return Err(Error::Wire(format!("unsupported DHT version {}", version)));
         }
-        let flags = r.read_u8()? & dht_neighbor_flags::STORES;
+        let flags = r.read_u8()? & dht_neighbor_flags::KNOWN;
         r.finish()?;
         Ok(Self { flags })
     }
@@ -3160,12 +3174,18 @@ mod tests {
 
     #[test]
     fn dht_neighbor_msg_roundtrip() {
-        for flags in [0, dht_neighbor_flags::STORES] {
+        use dht_neighbor_flags::{NO_TRANSIT, STORES};
+        for flags in [0, STORES, NO_TRANSIT, STORES | NO_TRANSIT] {
             let msg = DhtNeighborMsg { flags };
             let decoded = DhtNeighborMsg::from_bytes(&msg.to_bytes()).unwrap();
             assert_eq!(decoded, msg);
+            assert_eq!(decoded.stores(), flags & STORES != 0);
+            assert_eq!(decoded.transit(), flags & NO_TRANSIT == 0);
         }
-        assert!(!DhtNeighborMsg::from_bytes(&[DHT_VERSION, 0xFE]).unwrap().stores());
+        // Bits a later version may define are dropped, not rejected.
+        let future = DhtNeighborMsg::from_bytes(&[DHT_VERSION, 0xFC]).unwrap();
+        assert_eq!(future.flags, 0);
+        assert!(!future.stores() && future.transit());
     }
 
     #[test]

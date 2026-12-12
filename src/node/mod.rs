@@ -197,10 +197,67 @@ impl Default for NodeConfig {
     }
 }
 
-const HELLO_PUBLISH_INTERVAL: Duration = Duration::from_secs(300);
-const HELLO_TTL: u32 = 600;
 /// How long background link upkeep searches for a peer's hello.
 const HELLO_SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long link upkeep leaves a peer alone after failing to link to it, and
+/// the most that grows to for a peer that offers nothing to connect to.
+const CONNECT_RETRY_MIN: Duration = Duration::from_secs(300);
+const CONNECT_RETRY_MAX: Duration = Duration::from_secs(3600);
+/// How long a session waits for a direct link to its destination before it
+/// is built through relays (nodes with a link floor only).
+const ON_DEMAND_LINK_WAIT: Duration = Duration::from_secs(5);
+/// How long a link being set up is waited for before it is given up on.
+const ON_DEMAND_LINK_SETUP: Duration = Duration::from_secs(20);
+/// A peer an on-demand link could not be made to is not tried again, and
+/// sessions to it not held up, for this long.
+const ON_DEMAND_LINK_RETRY: Duration = Duration::from_secs(300);
+/// Unless set otherwise, a link made for a session is dropped this long
+/// after its last circuit.
+const ON_DEMAND_LINK_IDLE: Duration = Duration::from_secs(300);
+
+/// When link upkeep may next try each peer it could not link to. Trying
+/// costs a DHT search for the peer's hello, answered with a record of several
+/// KB from every walk that finds it: asked once a minute, one peer that can
+/// never be linked to (a client-only node publishes no address) costs its
+/// neighbours' links tens of KB a minute for nothing.
+/// How an attempt to link to a peer directly ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkAttempt {
+    /// Its hello was not found or offers nothing we can use.
+    NothingToTry,
+    Failed,
+    Linked,
+}
+
+#[derive(Default)]
+struct ConnectBackoff {
+    /// Peer → when it may be tried again, and the wait that led there.
+    peers: HashMap<PeerId, (Instant, Duration)>,
+}
+
+impl ConnectBackoff {
+    fn ready(&self, peer: &PeerId, now: Instant) -> bool {
+        self.peers.get(peer).map_or(true, |(at, _)| now >= *at)
+    }
+
+    /// The try came to nothing. `nothing_to_try` (no hello found, or nothing
+    /// in it we can connect to) doubles the wait each time, since the answer
+    /// changes only when the peer's setup does; a connection that was
+    /// attempted and failed is retried after the shortest wait.
+    fn failed(&mut self, peer: PeerId, now: Instant, nothing_to_try: bool) {
+        let wait = match self.peers.get(&peer) {
+            Some((_, last)) if nothing_to_try => (*last * 2).min(CONNECT_RETRY_MAX),
+            _ => CONNECT_RETRY_MIN,
+        };
+        self.peers.insert(peer, (now + wait, wait));
+    }
+
+    /// Forget peers that are no longer candidates: linked now, or gone. One
+    /// that becomes a candidate again starts afresh.
+    fn retain(&mut self, candidates: &[PeerId]) {
+        self.peers.retain(|peer, _| candidates.contains(peer));
+    }
+}
 
 /// How often we scan for Hidden identities that have no maintenance task yet.
 /// Also paces the Public identities' peer-record maintenance.
@@ -594,6 +651,17 @@ pub struct Node {
     /// Link limits. 0 = unlimited.
     max_inbound: usize,
     max_outbound: usize,
+    /// Peers to keep links to for redundancy and no more, the rest being
+    /// linked to only for sessions. 0: link to every peer there is room for.
+    link_floor: usize,
+    /// How long a link made for a session outlives its last circuit.
+    on_demand_idle: Duration,
+    /// Peers linked to because a session wanted them, and when a circuit
+    /// last used the link.
+    on_demand_links: Mutex<HashMap<PeerId, Instant>>,
+    /// Peers an on-demand link attempt is running for (`None`), or failed
+    /// for and is not to be repeated before the given time.
+    on_demand_pending: Mutex<HashMap<PeerId, Option<Instant>>>,
     links: Arc<Mutex<LinkTable>>,
     routing_table: Arc<Mutex<RoutingTable>>,
     dht_store: Arc<Mutex<DhtStore>>,
@@ -648,6 +716,14 @@ pub struct Node {
     /// Whether this node stores DHT records for others. Relay-only nodes
     /// (`false`) forward walks but never store, verify or cache them.
     dht_stores: bool,
+    /// Whether this node carries other nodes' DHT walks. A node that does not
+    /// (`false`) asks its neighbours to route around it.
+    dht_transit: bool,
+    /// Lifetime of the records this node publishes about itself: hello, key
+    /// descriptors and labels. Their refresh timers follow it.
+    record_ttl: Duration,
+    /// When each Public identity's zone was last refreshed with a link up.
+    zone_refreshed: Mutex<HashMap<tarnet_api::types::ServiceId, Instant>>,
     /// When our own records were last republished because a link came or
     /// went, and whether such a republish is scheduled.
     dht_link_up_republish: Mutex<(Option<Instant>, bool)>,
@@ -1006,7 +1082,7 @@ impl Node {
             local: peer_id,
             links: links.clone(),
             routing_table: routing_table.clone(),
-            neighbor_stores: Arc::new(Mutex::new(HashMap::new())),
+            neighbor_info: Arc::new(Mutex::new(HashMap::new())),
             query_tokens: query_tokens.clone(),
             sender: sender.clone(),
         };
@@ -1016,6 +1092,10 @@ impl Node {
             identity: Arc::new(identity),
             max_inbound: DEFAULT_MAX_INBOUND,
             max_outbound: DEFAULT_MAX_OUTBOUND,
+            link_floor: 0,
+            on_demand_idle: ON_DEMAND_LINK_IDLE,
+            on_demand_links: Mutex::new(HashMap::new()),
+            on_demand_pending: Mutex::new(HashMap::new()),
             links,
             routing_table,
             sender,
@@ -1051,6 +1131,9 @@ impl Node {
             dht_searches: Arc::new(std::sync::Mutex::new(HashMap::new())),
             dht_walker,
             dht_stores: true,
+            dht_transit: true,
+            record_ttl: Duration::from_secs(crate::tns::publication::TTL as u64),
+            zone_refreshed: Mutex::new(HashMap::new()),
             dht_link_up_republish: Mutex::new((None, false)),
             signed_content_sequence: Arc::new(Mutex::new(sc_seq)),
             circuits: CircuitState::new(),
@@ -1336,28 +1419,39 @@ impl Node {
         if self.webrtc_connector.is_some() {
             let node = self.clone();
             tokio::spawn(async move {
-                // Peers tried recently, not tried again for this long.
-                let mut cooldown = crate::bounded::BoundedMap::new(4096, Duration::from_secs(300));
+                let mut backoff = ConnectBackoff::default();
                 let mut interval = jittered_interval(Duration::from_secs(30));
                 loop {
                     interval.tick().await;
-                    node.try_webrtc_upgrades(&mut cooldown).await;
+                    node.try_webrtc_upgrades(&mut backoff).await;
                 }
             });
         }
 
         // Proactive outbound fill: if we have spare outbound slots, connect
         // to peers from the k-bucket by looking up their Hello records.
-        if self.max_outbound > 0 {
+        if self.link_floor > 0 {
+            let node = self.clone();
+            tokio::spawn(async move {
+                let every = (node.on_demand_idle / 4).clamp(Duration::from_secs(1), Duration::from_secs(60));
+                let mut interval = jittered_interval(every);
+                loop {
+                    interval.tick().await;
+                    node.reap_on_demand_links().await;
+                }
+            });
+        }
+        if self.max_outbound > 0 || self.link_floor > 0 {
             let node = self.clone();
             let disc = discovery.clone();
             tokio::spawn(async move {
                 // Wait for initial bootstrap to settle
                 tokio::time::sleep(Duration::from_secs(30)).await;
+                let mut backoff = ConnectBackoff::default();
                 let mut interval = jittered_interval(Duration::from_secs(60));
                 loop {
                     interval.tick().await;
-                    node.try_fill_outbound_links(&disc).await;
+                    node.try_fill_outbound_links(&disc, &mut backoff).await;
                 }
             });
         }
@@ -1432,15 +1526,33 @@ impl Node {
         self.event_loop(self.clone()).await
     }
 
-    /// Attempt WebRTC upgrades to peers reachable only via relay.
-    async fn try_webrtc_upgrades(&self, cooldown: &mut crate::bounded::BoundedMap<PeerId, ()>) {
+    /// How many more peers link upkeep may link to on its own initiative:
+    /// what the outbound limit leaves room for and, with a link floor, only
+    /// what is missing from the floor. `None` is no limit.
+    fn proactive_room(&self, peers: usize, outbound: usize) -> Option<usize> {
+        let cap = (self.max_outbound > 0).then(|| self.max_outbound.saturating_sub(outbound));
+        let floor = (self.link_floor > 0).then(|| self.link_floor.saturating_sub(peers));
+        match (cap, floor) {
+            (Some(cap), Some(floor)) => Some(cap.min(floor)),
+            (cap, floor) => cap.or(floor),
+        }
+    }
 
-        // Don't try to upgrade if we already have enough outbound links.
-        if self.max_outbound > 0 {
-            let outbound_count = self.links.lock().await.outbound_count();
-            if outbound_count >= self.max_outbound {
-                return;
-            }
+    async fn proactive_room_now(&self) -> Option<usize> {
+        let links = self.links.lock().await;
+        self.proactive_room(links.iter().count(), links.outbound_count())
+    }
+
+    /// Attempt WebRTC upgrades to peers reachable only via relay.
+    async fn try_webrtc_upgrades(&self, backoff: &mut ConnectBackoff) {
+        // A node with a link floor reaches it in `try_fill_outbound_links`,
+        // one peer at a time, so that two passes don't overshoot it together.
+        if self.link_floor > 0 {
+            return;
+        }
+        // Don't try to upgrade if we already have enough links.
+        if self.proactive_room_now().await == Some(0) {
+            return;
         }
 
         // Collect peers with cost > 1 (relay-only)
@@ -1460,39 +1572,36 @@ impl Node {
             .filter(|pid| !links.contains_key(pid))
             .collect();
         drop(links);
+        backoff.retain(&candidates);
+        let now = Instant::now();
+        let due: Vec<PeerId> = candidates.into_iter().filter(|p| backoff.ready(p, now)).collect();
 
-        for peer_id in candidates {
-            if cooldown.contains_key(&peer_id) {
-                continue;
-            }
-
+        for peer_id in due {
             // Check if peer's hello record advertises WebRTC
-            let _ = cooldown.try_insert(peer_id, ());
-            let Some(hello) = self.find_hello(&peer_id, HELLO_SEARCH_TIMEOUT).await else {
-                continue;
-            };
-            if hello.transports.contains(&TransportType::WebRtc) {
+            let hello = self.find_hello(&peer_id, HELLO_SEARCH_TIMEOUT).await;
+            let offers_webrtc = hello.is_some_and(|h| h.transports.contains(&TransportType::WebRtc));
+            if offers_webrtc {
                 log::info!("Attempting WebRTC upgrade to {:?}", peer_id);
                 if let Err(e) = self.connect_webrtc(peer_id).await {
                     log::debug!("WebRTC upgrade to {:?} failed: {}", peer_id, e);
                 }
             }
+            // Linked or not, it is left alone for a while: a link takes the
+            // peer off the candidate list, and with it out of here.
+            backoff.failed(peer_id, Instant::now(), !offers_webrtc);
         }
     }
 
     /// Proactively fill outbound link slots by connecting to known peers.
     /// Candidates are peers we reach only through others, whose hellos
     /// advertise connectable addresses.
-    async fn try_fill_outbound_links(&self, discovery: &Arc<Box<dyn Discovery>>) {
-        let outbound_count = self.links.lock().await.outbound_count();
-        if self.max_outbound > 0 && outbound_count >= self.max_outbound {
-            return;
-        }
-        let slots = if self.max_outbound > 0 {
-            self.max_outbound - outbound_count
-        } else {
+    async fn try_fill_outbound_links(&self, discovery: &Arc<Box<dyn Discovery>>, backoff: &mut ConnectBackoff) {
+        let Some(slots) = self.proactive_room_now().await else {
             return; // unlimited — don't proactively fill
         };
+        if slots == 0 {
+            return;
+        }
 
         // Candidates: peers we reach only through others.
         let candidates: Vec<PeerId> = {
@@ -1502,52 +1611,216 @@ impl Node {
                 .all_destinations()
                 .filter(|(pid, route)| route.cost > 1 && !links.contains_key(pid))
                 .map(|(pid, _)| *pid)
-                .take(slots)
                 .collect()
         };
+        backoff.retain(&candidates);
+        let now = Instant::now();
+        let due: Vec<PeerId> = candidates.into_iter().filter(|p| backoff.ready(p, now)).take(slots).collect();
 
-        for peer_id in candidates {
-            if let Some(hello) = self.find_hello(&peer_id, HELLO_SEARCH_TIMEOUT).await {
-                for addr in &hello.global_addresses {
-                    if let Some(addr_str) = addr.to_connect_string() {
-                        match discovery.connect(&addr_str).await {
-                            Ok(transport) => {
-                                match PeerLink::initiator(transport, &self.identity, Some(peer_id))
-                                    .await
-                                {
-                                    Ok(link) => {
-                                        let link = Arc::new(link);
-                                        log::info!(
-                                            "Proactive outbound link to {:?} via {}",
-                                            link.remote_peer(),
-                                            addr_str,
-                                        );
-                                        let _ = self
-                                            .lifecycle_tx
-                                            .send(NodeEvent::LinkUp(link.remote_peer(), link))
-                                            .await;
-                                        break; // one link per peer is enough
-                                    }
-                                    Err(e) => {
-                                        log::debug!(
-                                            "Proactive handshake to {:?} failed: {}",
-                                            peer_id,
-                                            e,
-                                        );
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                log::debug!(
-                                    "Proactive connect to {:?} at {} failed: {}",
-                                    peer_id,
-                                    addr_str,
-                                    e,
-                                );
-                            }
-                        }
-                    }
+        for peer_id in due {
+            if self.link_floor > 0 {
+                // Up to the floor and no further, by an address or WebRTC,
+                // each link up (or given up on) before the next is tried.
+                if self.proactive_room_now().await == Some(0) {
+                    break;
                 }
+                let attempt = self.link_directly(peer_id).await;
+                backoff.failed(peer_id, Instant::now(), attempt == LinkAttempt::NothingToTry);
+                continue;
+            }
+            let attempted = match self.find_hello(&peer_id, HELLO_SEARCH_TIMEOUT).await {
+                Some(hello) => self.connect_hello_addresses(discovery, peer_id, &hello, "Proactive").await.0,
+                None => false,
+            };
+            // Linked or not, it is left alone for a while: a link takes the
+            // peer off the candidate list, and with it out of here.
+            backoff.failed(peer_id, Instant::now(), !attempted);
+        }
+    }
+
+    /// Try the addresses in `hello` until one gives a link to `peer_id`.
+    /// Returns whether any was tried, and whether one worked.
+    async fn connect_hello_addresses(
+        &self,
+        discovery: &Arc<Box<dyn Discovery>>,
+        peer_id: PeerId,
+        hello: &HelloRecord,
+        why: &str,
+    ) -> (bool, bool) {
+        let mut attempted = false;
+        for addr in &hello.global_addresses {
+            let Some(addr_str) = addr.to_connect_string() else {
+                continue;
+            };
+            attempted = true;
+            let transport = match discovery.connect(&addr_str).await {
+                Ok(transport) => transport,
+                Err(e) => {
+                    log::debug!("{} connect to {:?} at {} failed: {}", why, peer_id, addr_str, e);
+                    continue;
+                }
+            };
+            match PeerLink::initiator(transport, &self.identity, Some(peer_id)).await {
+                Ok(link) => {
+                    let link = Arc::new(link);
+                    log::info!("{} outbound link to {:?} via {}", why, link.remote_peer(), addr_str);
+                    let _ = self
+                        .lifecycle_tx
+                        .send(NodeEvent::LinkUp(link.remote_peer(), link))
+                        .await;
+                    return (true, true); // one link per peer is enough
+                }
+                Err(e) => log::debug!("{} handshake to {:?} failed: {}", why, peer_id, e),
+            }
+        }
+        (attempted, false)
+    }
+
+    /// A session is about to be built to `peer`. A node with a link floor
+    /// does not link to peers in advance, so the destination is usually not a
+    /// neighbour: try to make it one now, and wait up to
+    /// [`ON_DEMAND_LINK_WAIT`] for that before the session goes through
+    /// relays instead. The attempt carries on after the wait, for the next
+    /// session. Returns whether the peer became a neighbour in time.
+    ///
+    /// Only for a session that would go straight to `peer` if it could
+    /// (`min_hops` of 1): a link shows the destination our address, which is
+    /// what the extra hops of a longer path are there to hide.
+    pub(super) async fn link_for_session(&self, peer: &PeerId, min_hops: usize) -> bool {
+        if self.link_floor == 0 || min_hops > 1 {
+            return false;
+        }
+        {
+            let links = self.links.lock().await;
+            if links.contains_key(peer) {
+                drop(links);
+                if let Some(used) = self.on_demand_links.lock().await.get_mut(peer) {
+                    *used = Instant::now();
+                }
+                return false;
+            }
+            if self.max_outbound > 0 && links.outbound_count() >= self.max_outbound {
+                return false;
+            }
+        }
+        let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) else {
+            return false;
+        };
+        let peer = *peer;
+        {
+            // One attempt per peer at a time (a second session waits on the
+            // first's), and none for a while after one that got nowhere.
+            let mut pending = self.on_demand_pending.lock().await;
+            let now = Instant::now();
+            pending.retain(|_, retry_at| retry_at.map_or(true, |at| now < at));
+            match pending.get(&peer) {
+                Some(Some(_)) => return false,
+                Some(None) => {}
+                None => {
+                    pending.insert(peer, None);
+                    tokio::spawn(async move {
+                        let linked = node.link_directly(peer).await == LinkAttempt::Linked;
+                        if linked {
+                            node.on_demand_links.lock().await.insert(peer, Instant::now());
+                        }
+                        let mut pending = node.on_demand_pending.lock().await;
+                        if linked {
+                            pending.remove(&peer);
+                        } else {
+                            pending.insert(peer, Some(Instant::now() + ON_DEMAND_LINK_RETRY));
+                        }
+                    });
+                }
+            }
+        }
+        let deadline = Instant::now() + ON_DEMAND_LINK_WAIT;
+        loop {
+            if self.links.lock().await.contains_key(&peer) {
+                return true;
+            }
+            let running = matches!(self.on_demand_pending.lock().await.get(&peer), Some(None));
+            if Instant::now() >= deadline || !running {
+                return self.links.lock().await.contains_key(&peer);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Look `peer` up and link to it by whatever its hello offers: an
+    /// address, else WebRTC. Returns once the link is up or given up on.
+    async fn link_directly(&self, peer: PeerId) -> LinkAttempt {
+        let Some(hello) = self.find_hello(&peer, HELLO_SEARCH_TIMEOUT).await else {
+            return LinkAttempt::NothingToTry;
+        };
+        let discovery = self.discovery.lock().await.clone();
+        let (mut tried, mut started) = match discovery {
+            Some(discovery) => self.connect_hello_addresses(&discovery, peer, &hello, "Direct").await,
+            None => (false, false),
+        };
+        if !started && self.webrtc_connector.is_some() && hello.transports.contains(&TransportType::WebRtc) {
+            log::info!("Attempting WebRTC link to {:?}", peer);
+            tried = true;
+            // Returns once the offer is out; the link follows.
+            match self.connect_webrtc(peer).await {
+                Ok(()) => started = true,
+                Err(e) => log::debug!("WebRTC link to {:?} failed: {}", peer, e),
+            }
+        }
+        if !tried {
+            return LinkAttempt::NothingToTry;
+        }
+        if !started {
+            return LinkAttempt::Failed;
+        }
+        // Either way the link reaches the table through the event loop.
+        let deadline = Instant::now() + ON_DEMAND_LINK_SETUP;
+        while Instant::now() < deadline {
+            if self.links.lock().await.contains_key(&peer) {
+                return LinkAttempt::Linked;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        LinkAttempt::Failed
+    }
+
+    /// Drop the links made for sessions once no circuit has used them for
+    /// [`ON_DEMAND_LINK_IDLE`], down to the floor: one the floor needs stays,
+    /// as a standing link.
+    pub(super) async fn reap_on_demand_links(&self) {
+        let now = Instant::now();
+        let in_use: HashSet<PeerId> = self
+            .circuits
+            .outbound
+            .lock()
+            .await
+            .values()
+            .flat_map(|c| [Some(c.first_hop), c.waypoints.last().copied()])
+            .flatten()
+            .collect();
+        // Circuits others built through or to us count as well.
+        let carried = self.circuits.table.lock().await.circuits_per_peer();
+        let peers = self.connected_peers().await;
+        let mut idle = Vec::new();
+        {
+            let mut on_demand = self.on_demand_links.lock().await;
+            on_demand.retain(|peer, _| peers.contains(peer));
+            for (peer, used) in on_demand.iter_mut() {
+                if in_use.contains(peer) || carried.contains_key(peer) {
+                    *used = now;
+                } else if now.saturating_duration_since(*used) >= self.on_demand_idle {
+                    idle.push(*peer);
+                }
+            }
+            for peer in &idle {
+                on_demand.remove(peer);
+            }
+        }
+        let mut count = peers.len();
+        for peer in idle {
+            if count > self.link_floor {
+                log::info!("Dropping the on-demand link to {:?}: no session for {:?}", peer, self.on_demand_idle);
+                self.disconnect_peer(&peer).await;
+                count -= 1;
             }
         }
     }
@@ -1616,14 +1889,17 @@ impl Node {
                     let _ = hb_event_tx.send(NodeEvent::LinkDown(peer, link_id)).await;
                 }
 
-                for (peer, link_id, link) in due {
+                for (peer, link_id, link, kind) in due {
+                    use crate::peer_transport::Heartbeat;
                     if reported.contains(&(peer, link_id)) { continue; }
+                    // Only a ping is answered; the rest just show we are here.
+                    let ping = kind != Heartbeat::Idle;
                     let ka_msg = KeepaliveMsg {
-                        ping_id: Some(rand::random()),
-                        probe_nonce: Some(rand::random()),
+                        ping_id: ping.then(rand::random),
+                        probe_nonce: ping.then(rand::random),
                         padding: Vec::new(),
                     };
-                    let _ = link.send_keepalive(ka_msg).await;
+                    let _ = link.send_keepalive(ka_msg, kind != Heartbeat::Ping).await;
                 }
                 let at = {
                     let links = hb_links.lock().await;
@@ -1998,7 +2274,8 @@ impl Node {
         tokio::spawn(async move {
             // Wait a bit for initial links to establish
             tokio::time::sleep(Duration::from_secs(2)).await;
-            let mut interval = jittered_interval(HELLO_PUBLISH_INTERVAL);
+            // Twice within a hello's lifetime; link changes publish it too.
+            let mut interval = jittered_interval(hello_node.hello_ttl() / 2);
             loop {
                 interval.tick().await;
                 hello_node.publish_hello().await;
@@ -2236,13 +2513,23 @@ impl Node {
             }
         }
 
-        // Start recv loop for this link
+        // Supervise both directions of this link.
         let event_tx = self.event_tx.clone();
         let lifecycle_tx = self.lifecycle_tx.clone();
         let remote = peer_id;
         let recv_link_id = link_id;
         let recv_task = tokio::spawn(async move {
             tokio::select! {
+                _ = link.outbound_closed() => {
+                    log::info!(
+                        "Outbound worker to {:?} stopped (link_id={}), reporting link down",
+                        remote,
+                        recv_link_id
+                    );
+                    let _ = lifecycle_tx
+                        .send(NodeEvent::LinkDown(remote, recv_link_id))
+                        .await;
+                }
                 _ = link.drive_rekey() => {}
                 _ = async {
                     loop {
@@ -2294,10 +2581,11 @@ impl Node {
         self.routing_link_up(&peer_id).await;
 
         // Relay-only nodes say so, so a relay-only neighbour can steer DELIVER
-        // detours to a storing node. Storing is the assumed default, so a
-        // storing node sends nothing.
-        if !self.dht_stores {
-            let msg = crate::wire::DhtNeighborMsg { flags: 0 }.to_wire().encode();
+        // detours to a storing node; nodes that carry no walks say so, so the
+        // neighbour routes around them. Storing and carrying are the assumed
+        // defaults, so a node that does both sends nothing.
+        if let Some(flags) = self.dht_neighbor_flags() {
+            let msg = crate::wire::DhtNeighborMsg { flags }.to_wire().encode();
             let _ = self
                 .sender
                 .to_peer(&peer_id, &msg, sender::Queue::Deferred)
@@ -2385,7 +2673,7 @@ impl Node {
         self.route_dumps_sent.lock().await.remove(&peer_id);
         self.routing_link_down(&peer_id).await;
         self.dht_watches.lock().await.remove_peer(&peer_id);
-        self.dht_walker.neighbor_stores.lock().await.remove(&peer_id);
+        self.dht_walker.neighbor_info.lock().await.remove(&peer_id);
         self.dht_verify.peer_gone(&peer_id);
         self.cleanup_peer_circuits(peer_id).await;
         let _ = self
@@ -2505,6 +2793,7 @@ impl Node {
         let event_tx = self.lifecycle_tx.clone();
         let bootstrap_addrs = self.bootstrap_addrs.clone();
         let dht_store = self.dht_store.clone();
+        let node = self.weak_self.get().cloned();
         let active_flag = self.isolation_recovery_active.clone();
 
         tokio::spawn(async move {
@@ -2544,29 +2833,37 @@ impl Node {
                     }
                 };
 
-                // Gather seed addresses: bootstrap peers first, then cached Hellos.
-                let mut seed_addrs: Vec<String> = Vec::new();
+                // Try configured seeds, live HELLOs, then last-known addresses.
+                let mut seeds = Vec::new();
 
                 // Bootstrap peers (always available, highest priority).
                 for addr in bootstrap_addrs.lock().await.iter() {
                     if let Some(connect_addr) = resolve_bootstrap_addr(addr) {
-                        seed_addrs.push(connect_addr);
+                        seeds.push((connect_addr, None));
                     }
                 }
 
-                // Addresses from the hellos we hold.
-                let hellos = dht_store.lock().await.hellos();
-                for hello in &hellos {
-                    for addr in &hello.global_addresses {
-                        if let Some(s) = addr.to_connect_string() {
-                            if !seed_addrs.contains(&s) {
-                                seed_addrs.push(s);
+                {
+                    let store = dht_store.lock().await;
+                    for hello in store.hellos() {
+                        if hello.peer_id == identity.peer_id() {
+                            continue;
+                        }
+                        for addr in &hello.global_addresses {
+                            if let Some(address) = addr.to_connect_string() {
+                                seeds.push((address, Some(hello.peer_id)));
                             }
                         }
                     }
+                    seeds.extend(
+                        store.recovery_addresses()
+                            .map(|(peer, address)| (address.to_owned(), Some(peer))),
+                    );
                 }
+                let mut seen = HashSet::new();
+                seeds.retain(|seed| seen.insert(seed.clone()));
 
-                if seed_addrs.is_empty() {
+                if seeds.is_empty() {
                     log::warn!("Isolation recovery: no seed addresses available");
                     backoff = (backoff * 2).min(MAX_DELAY);
                     continue;
@@ -2574,15 +2871,22 @@ impl Node {
 
                 log::info!(
                     "Isolation recovery: trying {} seed addresses (backoff={}s)",
-                    seed_addrs.len(),
+                    seeds.len(),
                     backoff.as_secs(),
                 );
 
                 let mut connected = false;
-                for addr_str in &seed_addrs {
-                    match disc.connect(addr_str).await {
+                for (addr_str, expected_peer) in seeds {
+                    if let (Some(peer), Some(node)) =
+                        (expected_peer, node.as_ref().and_then(|node| node.upgrade()))
+                    {
+                        if node.governor.lock().await.is_blocked(&peer) {
+                            continue;
+                        }
+                    }
+                    match disc.connect(&addr_str).await {
                         Ok(transport) => {
-                            match PeerLink::initiator(transport, &identity, None).await {
+                            match PeerLink::initiator(transport, &identity, expected_peer).await {
                                 Ok(link) => {
                                     let link = Arc::new(link);
                                     log::info!(
@@ -2772,11 +3076,7 @@ impl Node {
             MessageType::DhtWatchNotify => self.handle_dht_watch_notify(from, &msg.payload).await?,
             MessageType::DhtNeighbor => {
                 let info = crate::wire::DhtNeighborMsg::from_bytes(&msg.payload)?;
-                self.dht_walker
-                    .neighbor_stores
-                    .lock()
-                    .await
-                    .insert(from, info.stores());
+                self.dht_walker.neighbor_info.lock().await.insert(from, info);
             }
             MessageType::CircuitRelay => {
                 self.handle_circuit_relay(from, &msg.payload).await?;
@@ -2991,10 +3291,98 @@ impl Node {
         }
     }
 
+    /// Choose whether this node carries other nodes' DHT walks (default
+    /// `true`). With `false` it asks its neighbours, in the `DhtNeighbor`
+    /// message, to neither start walks through it nor forward any to it, so
+    /// records republished around it no longer cross its links: for leaf
+    /// nodes on metered or battery-powered connections. Nothing is offered to
+    /// such a node, so it should not store either
+    /// ([`set_dht_store`](Self::set_dht_store)).
+    ///
+    /// The cost is its own cover: neighbours know that every walk arriving
+    /// from it is one it started. A walk that reaches it anyway (from a
+    /// neighbour that predates the flag, or before the message arrives) is
+    /// still forwarded, never dropped. Set before [`run`](Self::run).
+    pub fn set_dht_transit(&mut self, transit: bool) {
+        self.dht_transit = transit;
+    }
+
+    /// Choose how long the records this node publishes about itself live:
+    /// its hello, its identities' key descriptors and every label of their
+    /// zones (default 10 minutes, clamped to
+    /// [`ZONE_MIN_TTL`](crate::tns::ZONE_MIN_TTL)..=[`ZONE_MAX_TTL`](crate::tns::ZONE_MAX_TTL);
+    /// a hello lives at most [`MAX_HELLO_TTL`](crate::dht::MAX_HELLO_TTL)).
+    /// The node republishes each kind two to three times per lifetime, so a
+    /// longer one means proportionally less to send: for nodes on metered or
+    /// battery-powered connections.
+    ///
+    /// The cost is freshness. A changed or removed name, and an address this
+    /// node no longer has, can be served from caches and replayed until the
+    /// old record's lifetime is over; so can the records of a node that has
+    /// left. Nodes that predate the setting cap zone records at the default
+    /// lifetime, so a long one needs them updated. Set before
+    /// [`run`](Self::run).
+    pub fn set_record_ttl(&mut self, ttl: Duration) {
+        use crate::tns::publication::{MAX_TTL, MIN_TTL};
+        self.record_ttl = ttl.clamp(Duration::from_secs(MIN_TTL as u64), Duration::from_secs(MAX_TTL as u64));
+        // An INTRODUCE can't be replayed once the records naming its intro
+        // point have expired.
+        self.hidden.introduce_seen = Arc::new(Mutex::new(crate::bounded::BoundedMap::new(
+            MAX_INTRODUCE_SEEN,
+            2 * self.record_ttl,
+        )));
+    }
+
+    /// Lifetime of the key descriptors and labels this node publishes.
+    pub fn record_ttl(&self) -> Duration {
+        self.record_ttl
+    }
+
+    /// Lifetime of this node's hello record.
+    pub(crate) fn hello_ttl(&self) -> Duration {
+        self.record_ttl.min(crate::dht::MAX_HELLO_TTL)
+    }
+
+    /// The `DhtNeighbor` flags to announce on link-up, or `None` for the
+    /// assumed defaults (stores and carries walks), which are not announced.
+    fn dht_neighbor_flags(&self) -> Option<u8> {
+        use crate::wire::dht_neighbor_flags::NO_TRANSIT;
+        match (self.dht_stores, self.dht_transit) {
+            (true, true) => None,
+            (false, true) => Some(0),
+            // A node left out of walks is offered nothing to store.
+            (_, false) => Some(NO_TRANSIT),
+        }
+    }
+
     /// Configure link limits. 0 = unlimited.
     pub fn set_link_limits(&mut self, max_inbound: usize, max_outbound: usize) {
         self.max_inbound = max_inbound;
         self.max_outbound = max_outbound;
+    }
+
+    /// Keep links to only `floor` peers on this node's own initiative (0,
+    /// the default: to every peer the outbound limit has room for). Every
+    /// link costs its upkeep for as long as it is up, used or not, so a node
+    /// on a metered or battery-powered connection wants few: enough that
+    /// losing one does not cut it off.
+    ///
+    /// With a floor the node looks for peers to link to only while it has
+    /// fewer than `floor`; any other peer is linked to when a session to it
+    /// is opened (the session waits a few seconds for that link, and goes
+    /// through relays if it does not come), and that link is dropped a few
+    /// minutes after the last such session ends. The node does not offer
+    /// WebRTC in its hello, so others do not link to it unasked: it makes
+    /// its own links. Set before [`run`](Self::run).
+    pub fn set_link_floor(&mut self, floor: usize) {
+        self.link_floor = floor;
+    }
+
+    /// How long a link made for a session (see
+    /// [`set_link_floor`](Self::set_link_floor)) is kept after the last
+    /// circuit through it ends. Five minutes unless set.
+    pub fn set_on_demand_link_idle(&mut self, idle: Duration) {
+        self.on_demand_idle = idle;
     }
 
     /// Configure total link-message bandwidth, including encryption, padding,
@@ -3330,6 +3718,95 @@ mod tests {
     use super::*;
     use tarnet_api::types::{IdentityScheme, KemAlgo, SigningAlgo};
 
+    #[tokio::test]
+    async fn write_failure_reports_link_down_while_read_is_pending() {
+        use crate::transport::Transport;
+
+        struct TestTransport {
+            tx: mpsc::Sender<Vec<u8>>,
+            rx: Mutex<mpsc::Receiver<Vec<u8>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Transport for TestTransport {
+            async fn send(&self, data: &[u8]) -> Result<()> {
+                self.tx
+                    .send(data.to_vec())
+                    .await
+                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
+                Ok(())
+            }
+
+            async fn send_frame(&self, _: &[u8], _: bool) -> Result<()> {
+                Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into())
+            }
+
+            async fn recv(&self, data: &mut [u8]) -> Result<usize> {
+                let frame = self.rx.lock().await.recv().await.unwrap();
+                data[..frame.len()].copy_from_slice(&frame);
+                Ok(frame.len())
+            }
+
+            async fn recv_frame(&self, _: &mut [u8]) -> Result<usize> {
+                std::future::pending().await
+            }
+
+            fn mtu(&self) -> usize {
+                65_536
+            }
+
+            fn is_reliable(&self) -> bool {
+                true
+            }
+
+            fn name(&self) -> &'static str {
+                "memory"
+            }
+        }
+
+        let node = Node::new(Keypair::generate());
+        let remote = Keypair::generate();
+        let peer = remote.peer_id();
+        let (to_server, server_rx) = mpsc::channel(8);
+        let (to_client, client_rx) = mpsc::channel(8);
+        let client = TestTransport {
+            tx: to_server,
+            rx: Mutex::new(client_rx),
+        };
+        let server = TestTransport {
+            tx: to_client,
+            rx: Mutex::new(server_rx),
+        };
+        let identity = node.identity_clone();
+        let (link, remote_link) = tokio::try_join!(
+            PeerLink::initiator(Box::new(client), &identity, Some(peer)),
+            PeerLink::responder(Box::new(server), &remote),
+        )
+        .unwrap();
+        let _remote_link = remote_link;
+        let link = Arc::new(link);
+        node.handle_link_up(peer, link.clone()).await;
+        let expected = node.links.lock().await.link_ids(&peer)[0];
+        // Registration can also enqueue frames. The worker may already have
+        // closed by the time this send is attempted.
+        let _ = link.send_message(&[0]).await;
+
+        let mut lifecycle = node.lifecycle_rx.lock().await.take().unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), lifecycle.recv())
+            .await
+            .expect("write failure must report LinkDown without a read error");
+        let Some(NodeEvent::LinkDown(failed_peer, failed_id)) = event else {
+            panic!("expected LinkDown");
+        };
+        assert_eq!((failed_peer, failed_id), (peer, expected));
+        node.remove_link(failed_peer, failed_id).await;
+        assert!(!node
+            .links
+            .lock()
+            .await
+            .contains_link(&peer, &Arc::downgrade(&link)));
+    }
+
     fn temp_db(name: &str) -> (Arc<crate::state::StateDb>, std::path::PathBuf) {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3612,6 +4089,56 @@ mod tests {
         let later = t0 + Duration::from_secs_f64(1.0 / SOURCE_LIMIT.per_sec);
         assert!(slots.try_acquire_at(a, later).is_some());
         assert!(slots.try_acquire_at(a, later).is_none());
+    }
+
+    /// A peer with nothing to connect to is asked about at a doubling
+    /// interval, a failed attempt after the shortest one, and a peer that
+    /// stops being a candidate starts afresh.
+    #[test]
+    fn link_floor_limits_what_upkeep_links_to() {
+        let mut node = Node::new(Keypair::generate());
+        // No floor: whatever the outbound limit leaves; no limit, no fill.
+        node.set_link_limits(16, 24);
+        assert_eq!(node.proactive_room(5, 4), Some(20));
+        node.set_link_limits(0, 0);
+        assert_eq!(node.proactive_room(5, 4), None);
+        // A floor: only what is missing from it, inbound peers counting too,
+        // and never past the outbound limit.
+        node.set_link_floor(3);
+        assert_eq!(node.proactive_room(1, 1), Some(2));
+        assert_eq!(node.proactive_room(3, 0), Some(0));
+        assert_eq!(node.proactive_room(7, 7), Some(0));
+        node.set_link_limits(16, 2);
+        assert_eq!(node.proactive_room(1, 1), Some(1));
+        assert_eq!(node.proactive_room(1, 2), Some(0));
+    }
+
+    #[test]
+    fn connect_backoff_doubles_only_when_there_is_nothing_to_try() {
+        let (a, b) = (PeerId([1; 32]), PeerId([2; 32]));
+        let mut backoff = ConnectBackoff::default();
+        let now = Instant::now();
+        assert!(backoff.ready(&a, now));
+
+        backoff.failed(a, now, true);
+        assert!(!backoff.ready(&a, now + CONNECT_RETRY_MIN - Duration::from_secs(1)));
+        assert!(backoff.ready(&a, now + CONNECT_RETRY_MIN));
+        backoff.failed(a, now, true);
+        assert!(!backoff.ready(&a, now + 2 * CONNECT_RETRY_MIN - Duration::from_secs(1)));
+        assert!(backoff.ready(&a, now + 2 * CONNECT_RETRY_MIN));
+        for _ in 0..10 {
+            backoff.failed(a, now, true);
+        }
+        assert!(backoff.ready(&a, now + CONNECT_RETRY_MAX), "the wait is capped");
+
+        // An attempt that was made and failed goes back to the shortest wait.
+        backoff.failed(a, now, false);
+        assert!(backoff.ready(&a, now + CONNECT_RETRY_MIN));
+
+        backoff.failed(b, now, true);
+        backoff.retain(&[a]);
+        assert!(backoff.ready(&b, now), "no longer a candidate: forgotten");
+        assert!(!backoff.ready(&a, now));
     }
 
     fn running(node: Node) -> Arc<Node> {

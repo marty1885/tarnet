@@ -736,13 +736,19 @@ impl Node {
         // Re-signs the zone publication, with every label the zone publishes
         // (but one just published): this is the zone's refresh timer.
         crate::tns::refresh_zone_except(self, &zone_keypair, fresh).await?;
+        // A refresh made while isolated reached nobody and does not count.
+        if !self.links.lock().await.is_empty() {
+            self.zone_refreshed.lock().await.insert(service_id, Instant::now());
+        }
 
         log::info!("Published peer record for {:?} → {:?}", service_id, peer_id);
         Ok(())
     }
 
-    /// Publish peer records for all public identities.
-    /// Re-publishes periodically to keep DHT records alive.
+    /// Publish peer records for all public identities whose zone is due a
+    /// refresh: not refreshed (with a link up) in the last third of the
+    /// record lifetime. Called every [`HIDDEN_SERVICE_MAINTAIN_INTERVAL`],
+    /// which with the default lifetime makes every call a refresh.
     pub(super) async fn maintain_peer_records(&self) {
         let public_identities: Vec<tarnet_api::types::ServiceId> = {
             let store = self.identity_store.lock().await;
@@ -762,7 +768,12 @@ impl Node {
 
         // Publish to the local store even while isolated, so the first
         // neighbour can resolve our services as soon as its link comes up.
+        let fresh_for = self.record_ttl() / 3;
         for sid in public_identities {
+            let fresh = self.zone_refreshed.lock().await.get(&sid).is_some_and(|at| at.elapsed() < fresh_for);
+            if fresh {
+                continue;
+            }
             match self.publish_peer_record(sid).await {
                 Ok(()) => {}
                 Err(e) => {
@@ -821,7 +832,7 @@ impl Node {
     async fn maintain_hidden_service(&self, sid: tarnet_api::types::ServiceId) {
         use rand::Rng;
         // Intro labels and the key descriptor share this bounded lifetime.
-        let ttl = Duration::from_secs(crate::tns::ZONE_ROOT_TTL as u64);
+        let ttl = self.record_ttl();
         let draw_republish_after = || rand::thread_rng().gen_range(ttl / 3..ttl / 2);
         let mut republish_after = draw_republish_after();
         let mut warned_no_intros = false;
@@ -931,6 +942,10 @@ impl Node {
         };
         if let Err(e) = crate::tns::refresh_zone(self, &kp).await {
             log::warn!("Re-signing hidden zone {:?} failed: {}", sid, e);
+            return false;
+        }
+        // Signed while isolated, it reached nobody: sign again next check.
+        if self.links.lock().await.is_empty() {
             return false;
         }
         self.hidden.last_publish.lock().await.insert(sid, Instant::now());
@@ -1310,5 +1325,92 @@ mod tests {
         assert!(!signers.contains(&public_kp.peer_id()));
         node.dht_put_signed_content(b"node's own", 600).await.unwrap();
         assert_eq!(node.own_records_to_republish().await.len(), 1);
+    }
+
+    #[test]
+    fn record_ttl_is_clamped_and_a_hello_capped() {
+        use crate::tns::publication::{MAX_TTL, MIN_TTL, TTL};
+        let mut node = Node::new(Keypair::generate());
+        assert_eq!(node.record_ttl(), Duration::from_secs(TTL as u64));
+        assert_eq!(node.hello_ttl(), Duration::from_secs(TTL as u64));
+        node.set_record_ttl(Duration::from_secs(2 * 3600));
+        assert_eq!(node.record_ttl(), Duration::from_secs(2 * 3600));
+        assert_eq!(node.hello_ttl(), crate::dht::MAX_HELLO_TTL);
+        node.set_record_ttl(Duration::ZERO);
+        assert_eq!(node.record_ttl(), Duration::from_secs(MIN_TTL as u64));
+        node.set_record_ttl(Duration::MAX);
+        assert_eq!(node.record_ttl(), Duration::from_secs(MAX_TTL as u64));
+    }
+
+    /// The candidates held for a zone's `peer` label, and the shortest
+    /// lifetime left among them and the zone's key descriptor.
+    async fn peer_label_candidates(node: &Node, sid: &tarnet_api::types::ServiceId) -> (HashSet<PeerId>, Duration) {
+        let kp = node.keypair_for_service(sid).await.unwrap();
+        let mut keys = crate::tns::label_lookup_keys(&crate::tns::ZoneKeys::of(&kp).unwrap(), "peer").unwrap();
+        let lanes = keys.len();
+        keys.push(crate::dht::zone_key(sid));
+        let (mut candidates, mut shortest) = (HashSet::new(), Duration::MAX);
+        for (i, key) in keys.iter().enumerate() {
+            let held = node.dht_held(key).await;
+            assert!(!held.is_empty(), "nothing published at key {i}");
+            for record in held {
+                shortest = shortest.min(record.remaining_ttl());
+                if i < lanes {
+                    candidates.insert(record.signer);
+                }
+            }
+        }
+        (candidates, shortest)
+    }
+
+    /// A node's identities are published with the lifetime it chose.
+    #[tokio::test]
+    async fn identity_records_carry_the_nodes_record_ttl() {
+        use tarnet_api::types::{IdentityScheme, PrivacyLevel};
+
+        let mut node = Node::new(Keypair::generate());
+        node.set_record_ttl(Duration::from_secs(3600));
+        let sid = node.create_identity("p", PrivacyLevel::Public, 1, IdentityScheme::DEFAULT).await.unwrap();
+        let (_, shortest) = peer_label_candidates(&node, &sid).await;
+        assert!(shortest > Duration::from_secs(3500), "label or descriptor lives only {shortest:?}");
+        assert!(matches!(
+            crate::tns::lookup_label(&node, &sid, "peer").await.as_slice(),
+            [crate::tns::TnsRecord::Peer { peer_id, .. }] if *peer_id == node.peer_id()
+        ));
+
+        let default = Node::new(Keypair::generate());
+        let sid = default.create_identity("p", PrivacyLevel::Public, 1, IdentityScheme::DEFAULT).await.unwrap();
+        let (_, shortest) = peer_label_candidates(&default, &sid).await;
+        assert!(shortest <= Duration::from_secs(600) && shortest > Duration::from_secs(500), "{shortest:?}");
+    }
+
+    /// A Public zone is refreshed once a third of its record lifetime has
+    /// passed since the last refresh that went out, not on every maintenance
+    /// pass; a refresh made while isolated reached nobody and does not count.
+    #[tokio::test]
+    async fn public_zone_refresh_follows_the_record_ttl() {
+        use tarnet_api::types::{IdentityScheme, PrivacyLevel};
+
+        let mut node = Node::new(Keypair::generate());
+        node.set_record_ttl(Duration::from_secs(90));
+        let sid = node.create_identity("p", PrivacyLevel::Public, 1, IdentityScheme::DEFAULT).await.unwrap();
+        let published = peer_label_candidates(&node, &sid).await.0;
+
+        // Isolated: the publication above was not counted, nor is this one.
+        node.maintain_peer_records().await;
+        let isolated = peer_label_candidates(&node, &sid).await.0;
+        assert_ne!(isolated, published, "an isolated node keeps refreshing");
+        assert!(node.zone_refreshed.lock().await.is_empty());
+
+        // Refreshed a moment ago with a link up: left alone.
+        node.zone_refreshed.lock().await.insert(sid, Instant::now());
+        node.maintain_peer_records().await;
+        assert_eq!(peer_label_candidates(&node, &sid).await.0, isolated);
+
+        // A third of the lifetime later it is due again.
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(31)).expect("monotonic clock past 31 s");
+        node.zone_refreshed.lock().await.insert(sid, long_ago);
+        node.maintain_peer_records().await;
+        assert_ne!(peer_label_candidates(&node, &sid).await.0, isolated);
     }
 }

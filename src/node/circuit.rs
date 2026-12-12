@@ -3017,6 +3017,15 @@ impl Node {
         connected: &[PeerId],
         source: &Keypair,
     ) -> Result<Option<Connection>> {
+        // A node that keeps few links makes the one to its destination now.
+        let linked = self.link_for_session(dest_peer, min_hops).await;
+        let now_connected;
+        let connected = if linked {
+            now_connected = self.connected_peers().await;
+            &now_connected[..]
+        } else {
+            connected
+        };
         let deadline = tokio::time::Instant::now() + CONNECT_PERSIST;
         let mut gap = CONNECT_ROUND_GAP;
         // Waiting is worth it for a destination we knew how to reach when we

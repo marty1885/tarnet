@@ -18,6 +18,13 @@ a single DHT hop.
   others: it doesn't notify other nodes' watchers of PUTs passing through
   (the storing end of the walk does). It still keeps its own published
   records, and checks records for its own lookups and watches.
+* **Leaf nodes.** A node may ask to be left out of other nodes' walks
+  (`NO_TRANSIT`, e.g. a phone on metered data: a node on a walk carries the
+  whole record, and walks pass every node many times an hour). Its neighbours
+  then treat it as absent for everything below: it is not a first hop, not a
+  random hop, not a closer node and not a `DELIVER` target, and it does not
+  count towards their degree. Its own walks leave through its neighbours as
+  any other node's do. A leaf is offered nothing, so it is relay-only as well.
 * **Placement.** A record lives at the *ends of walks*: a storing node that is
   closer to the key than every one of its neighbours (a local minimum). Nodes on
   the way only forward. This bounds each node's share of the key space.
@@ -109,7 +116,7 @@ DhtGet         (0x0201)  walk_header || key(64) || query_token(32)
 DhtGetResponse (0x0202)  query_token(32) || key(64) || count(u16) || records
 DhtWatch       (0x0203)  walk_header || key(64) || query_token(32) || expiration_secs(u32)
 DhtWatchNotify (0x0204)  query_token(32) || record                               (DhtPut minus the walk header)
-DhtNeighbor    (0x0205)  dht_version(u8) || flags(u8)   bit0 STORES; sent on link-up by relay-only nodes
+DhtNeighbor    (0x0205)  dht_version(u8) || flags(u8)   bit0 STORES, bit1 NO_TRANSIT; sent on link-up by relay-only and leaf nodes
 DhtGetCancel   (0x0206)  key(64) || query_token(32)
 CertRequest    (0x0600)  sid(32) || cert_id(32) || offset(u32)
 CertChunk      (0x0601)  sid(32) || cert_id(32) || total(u32) || offset(u32) || data   (up to 16 KiB; nodes send 4 KiB)
@@ -135,8 +142,16 @@ Messages with an unknown `dht_version` are dropped. There is no hop counter,
 originator-set hop limit, or replication count on the wire: a neighbour cannot
 tell from a walking message whether the sender started it.
 
-A neighbour that sends no `DhtNeighbor` message is assumed to store. A false
-claim only sends a `DELIVER` detour one hop further.
+A neighbour that sends no `DhtNeighbor` message is assumed to store and to
+carry walks. A false claim to store only sends a `DELIVER` detour one hop
+further. Unknown flag bits are ignored, so a node that predates `NO_TRANSIT`
+keeps routing through a leaf; a leaf therefore still forwards any walk that
+reaches it, and never drops one.
+
+`NO_TRANSIT` trades the leaf's own cover for its bandwidth: its neighbours
+know that every walk arriving from it is one it started, where otherwise "a
+neighbour cannot tell from a walking message whether the sender started it".
+They learn which keys it publishes and looks up, not what is in them.
 
 Unknown record types are signature-checked generically (signer key, algorithm,
 signature over `"tarnet dht record v1" || key || type || sequence || value`) and kept newest-per-signer
@@ -230,7 +245,7 @@ transcript is untouched; it travels on the already-authenticated link.
 TNS uses an identity-signed `ZoneKey` descriptor (type 4), containing a fixed
 protocol marker for a direct identity or the certificate for a rooted one,
 and independent encrypted `TnsLabel` candidates (type 5). Legacy zone roots (type 3) are rejected. A label has four separately
-addressed lanes and a 10-minute TTL. Its outer sequence is zero and its signer
+addressed lanes and the TTL its publisher chose (10 minutes by default, 1 minute to 6 hours). Its outer sequence is zero and its signer
 slot identifies immutable ciphertext, not an identity. The admission gate checks
 the blinded ECC key's location, candidate digest, size-weighted hash puzzle,
 and blinded P-521 ECDSA signature. Readers check the encrypted identity
@@ -271,7 +286,7 @@ is a secret, so it is never logged.
 | DHT budget | per link: 256 queries (GET, WATCH) per window, plus the phase 1 ingest budget for records |
 | Record checks | run as jobs off the sending link's control lane, at most 64 waiting or running (8 per link); past that, or past the link's CPU share, the records are dropped. Each link's CPU budget refills at half the machine's cores and holds up to 4 CPU-seconds per core; each check is charged its measured time, so a slow node admits fewer checks per link without configuration |
 | Signature cache | checks that passed are remembered by digest (16,384, oldest forgotten first), so a copy already checked costs a hash. Failures are not remembered. Whether a certificate is still current is looked up on every check |
-| Expired-record memory | per (key, signer), for that record type's TTL cap after its latest expiry (10 min for TNS, 1 h for hellos, 24 h otherwise), in a table of twice the record cap |
+| Expired-record memory | per (key, signer), for that record type's TTL cap after its latest expiry (6 h for TNS, 1 h for hellos, 24 h otherwise), in a table of twice the record cap |
 
 ρ follows R5N: with about N/(d+1) local minima per key, ρ PUT walks and ρ GET
 walks meet with probability ≈ 1 − e^(−ρ²(d+1)/N). The factor 3 targets ≈ 95%

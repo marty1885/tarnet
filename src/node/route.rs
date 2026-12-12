@@ -323,10 +323,9 @@ mod stress_tests {
                 loop {
                     let bytes = remote.recv_message().await.unwrap();
                     let message = WireMessage::decode(&bytes).unwrap();
-                    if message.msg_type == MessageType::Keepalive {
-                        let keepalive = KeepaliveMsg::from_bytes(&message.payload).unwrap();
-                        if keepalive.ping_id.is_some() { break; }
-                    }
+                    // Any keepalive is a heartbeat here (we sent nothing to
+                    // answer); most ask for no reply.
+                    if message.msg_type == MessageType::Keepalive { break; }
                 }
             }).await.expect("earlier heartbeat deadline was lost");
         }

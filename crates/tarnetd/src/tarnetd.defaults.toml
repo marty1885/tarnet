@@ -50,6 +50,16 @@ max_inbound = 128
 # Maximum number of outbound (initiator) links. 0 = unlimited.
 max_outbound = 48
 
+# Keep links to only this many peers (0 = link to every peer there is room
+# for). Every link costs its upkeep while it is up, used or not, so a node on
+# a metered or battery-powered connection wants few: enough that losing one
+# does not cut it off. With a floor the node links to a peer beyond it only
+# when a session to that peer opens (the session waits a few seconds for the
+# link, and is relayed if it does not come) and drops the link a few minutes
+# after the last one ends. It does not offer WebRTC to others, so it is not
+# for a node others should link to.
+link_floor = 0
+
 # Upload bandwidth limit. Supports: 10Mbps, 1MB/s, 500kbps, 1GB/s, etc.
 # Empty string or "0" = unlimited.
 upload_limit = ""
@@ -60,6 +70,16 @@ download_limit = ""
 # Store DHT records for other nodes. Set to false on low-power relays: they
 # still forward DHT lookups but never store or verify other nodes' records.
 dht_store = true
+
+# How long the records this node publishes about itself live, in seconds:
+# its hello (at most 3600), its identities' key descriptors and every name in
+# their zones. Each is republished two to three times per lifetime, so a
+# longer one means less traffic, for this node and for those its records
+# pass through. The price: a changed or removed name can still be answered
+# from the old record until that expires, and records of a node that has left
+# linger as long. 60 to 21600; nodes older than this option keep names for at
+# most 600.
+record_ttl = 600
 
 # Publish no address and never become a landmark. For roaming machines that
 # only make outgoing connections: replies come back over their circuits.

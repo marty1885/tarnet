@@ -1225,8 +1225,13 @@ pub fn verify_peer_record(
 
 // ── Opaque per-label publication ──
 
-/// Label and bootstrap-descriptor TTL. Owners refresh within this bound.
+/// Default label and bootstrap-descriptor TTL. A node publishes with its own
+/// ([`Node::record_ttl`]) and refreshes within it.
 pub const ZONE_ROOT_TTL: u32 = publication::TTL;
+/// The shortest and longest TTL a node may choose for what it publishes.
+/// Every node clamps a zone record's unsigned TTL to the longest.
+pub const ZONE_MIN_TTL: u32 = publication::MIN_TTL;
+pub const ZONE_MAX_TTL: u32 = publication::MAX_TTL;
 
 async fn publish_label_snapshot(
     node: &Node,
@@ -1239,6 +1244,7 @@ async fn publish_label_snapshot(
     // The descriptor carries the certificate: once it is out, labels
     // published soon after need not repeat it.
     let descriptor = descriptor && !node.cert_recently_published(owner).await;
+    let ttl = node.record_ttl();
     // Mining and private signing do not block the async executor. Bound the
     // job to one label's four candidates; the zone map stays local.
     let signer = owner.clone();
@@ -1247,14 +1253,10 @@ async fn publish_label_snapshot(
         tokio::task::spawn_blocking(move || -> Result<Vec<crate::dht::VerifiedRecord>> {
             let mut records = Vec::new();
             if descriptor {
-                records.push(crate::dht::VerifiedRecord::new_zone_key(
-                    &signer,
-                    sequence,
-                    Duration::from_secs(publication::TTL as u64),
-                ));
+                records.push(crate::dht::VerifiedRecord::new_zone_key(&signer, sequence, ttl));
             }
             for lane in 0..publication::LANES {
-                records.push(publication::build(&signer, &label, lane, sequence, &set)?);
+                records.push(publication::build(&signer, &label, lane, sequence, &set, ttl)?);
             }
             Ok(records)
         })
@@ -1285,11 +1287,7 @@ pub(crate) async fn refresh_zone_except(node: &Node, zone_keypair: &Keypair, ski
     // out there is fresh. A throwaway's is small and always refreshed.
     let mut result = Ok(());
     if !node.cert_recently_published(zone_keypair).await {
-        let descriptor = crate::dht::VerifiedRecord::new_zone_key(
-            zone_keypair,
-            sequence,
-            Duration::from_secs(publication::TTL as u64),
-        );
+        let descriptor = crate::dht::VerifiedRecord::new_zone_key(zone_keypair, sequence, node.record_ttl());
         result = node.dht_publish_tns_batch(&sid, vec![descriptor]).await;
         if result.is_ok() {
             node.note_cert_published(zone_keypair).await;
@@ -1443,7 +1441,7 @@ mod tests {
         );
         node.dht_publish(descriptor).await.unwrap();
         let set = serialize_record_set(&[TnsRecord::Text("reachable".into())]);
-        let only_lane = publication::build(&owner, "ssh", 3, 1, &set).unwrap();
+        let only_lane = publication::build(&owner, "ssh", 3, 1, &set, Duration::from_secs(publication::TTL as u64)).unwrap();
         node.dht_publish(only_lane).await.unwrap();
         let answer = tokio::time::timeout(Duration::from_secs(2), lookup_label(&node, &sid, "ssh"))
             .await

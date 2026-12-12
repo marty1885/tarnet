@@ -178,12 +178,17 @@ pub struct CoreConfig {
     pub max_inbound: usize,
     /// Maximum number of outbound (initiator) links. 0 = unlimited.
     pub max_outbound: usize,
+    /// Keep links to only this many peers, linking to others for sessions.
+    /// 0 = link to every peer there is room for.
+    pub link_floor: usize,
     /// Upload bandwidth limit (e.g. "10Mbps", "1MB/s"). Empty or "0" = unlimited.
     pub upload_limit: String,
     /// Download bandwidth limit (e.g. "50Mbps", "5MB/s"). Empty or "0" = unlimited.
     pub download_limit: String,
     /// Store DHT records for other nodes. `false` makes this node relay-only.
     pub dht_store: bool,
+    /// Lifetime in seconds of the records this node publishes about itself.
+    pub record_ttl: u32,
     /// Publish no address and never become a landmark: replies reach this
     /// node only over circuits it builds (roaming laptops).
     pub client_only: bool,
@@ -199,9 +204,11 @@ impl Default for CoreConfig {
         Self {
             max_inbound: tarnet::node::DEFAULT_MAX_INBOUND,
             max_outbound: tarnet::node::DEFAULT_MAX_OUTBOUND,
+            link_floor: 0,
             upload_limit: String::new(),
             download_limit: String::new(),
             dht_store: true,
+            record_ttl: tarnet::tns::ZONE_ROOT_TTL,
             client_only: false,
             landmark: "auto".into(),
             route_budget: tarnet::routing::B_MIN,
@@ -280,12 +287,16 @@ pub struct ResolvedConfig {
     pub expose_dir: PathBuf,
     pub max_inbound: usize,
     pub max_outbound: usize,
+    /// Peers to keep links to and no more (0 = no floor).
+    pub link_floor: usize,
     /// Upload bandwidth limit in bytes/sec. 0 = unlimited.
     pub upload_limit: u64,
     /// Download bandwidth limit in bytes/sec. 0 = unlimited.
     pub download_limit: u64,
     /// Store DHT records for other nodes (false = relay-only).
     pub dht_store: bool,
+    /// Lifetime of the records this node publishes about itself.
+    pub record_ttl: std::time::Duration,
     pub client_only: bool,
     pub landmark: tarnet::node::LandmarkMode,
     pub route_budget: usize,
@@ -327,6 +338,16 @@ pub fn resolve(
 
     let max_inbound = cli.max_inbound.unwrap_or(config.core.max_inbound);
     let max_outbound = cli.max_outbound.unwrap_or(config.core.max_outbound);
+
+    let record_ttl = {
+        use tarnet::tns::{ZONE_MAX_TTL as MAX_TTL, ZONE_MIN_TTL as MIN_TTL};
+        let secs = config.core.record_ttl;
+        if !(MIN_TTL..=MAX_TTL).contains(&secs) {
+            eprintln!("Invalid record_ttl: {secs} (seconds; {MIN_TTL} to {MAX_TTL})");
+            std::process::exit(1);
+        }
+        std::time::Duration::from_secs(secs as u64)
+    };
 
     let upload_limit = tarnet::bandwidth::parse_bandwidth(
         cli.upload_limit
@@ -377,9 +398,11 @@ pub fn resolve(
         expose_dir,
         max_inbound,
         max_outbound,
+        link_floor: config.core.link_floor,
         upload_limit,
         download_limit,
         dht_store: config.core.dht_store,
+        record_ttl,
         client_only: config.core.client_only,
         landmark: match config.core.landmark.as_str() {
             "auto" | "" => tarnet::node::LandmarkMode::Auto,

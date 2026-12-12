@@ -408,7 +408,10 @@ impl Node {
         let global_addrs = self.global_addrs.lock().await.clone();
         let introducers = self.introducers.lock().await.clone();
         let mut transports = collect_transport_types(&global_addrs);
+        // A node with a link floor makes its own links: offering WebRTC
+        // would have every other node link to it.
         if self.webrtc_connector.is_some()
+            && self.link_floor == 0
             && !transports.iter().any(|t| *t == TransportType::WebRtc)
         {
             transports.push(TransportType::WebRtc);
@@ -442,7 +445,7 @@ impl Node {
             &self.identity,
             &hello.to_bytes(),
             sequence,
-            Duration::from_secs(HELLO_TTL as u64),
+            self.hello_ttl(),
         );
         if let Err(e) = self.dht_publish(record).await {
             log::warn!("Hello record not published: {}", e);

@@ -364,7 +364,7 @@ impl Node {
             return;
         }
         let sid = kp.identity.service_id();
-        let ttl = Duration::from_secs(crate::tns::publication::TTL as u64);
+        let ttl = self.record_ttl();
         let _guard = self.zone_publication.lock().await;
         // Someone else may have published it while we waited.
         if self.cert_recently_published(kp).await {
@@ -385,7 +385,7 @@ impl Node {
         let Some(cert) = kp.identity.signing.cert() else {
             return false;
         };
-        let ttl = Duration::from_secs(crate::tns::publication::TTL as u64);
+        let ttl = self.record_ttl();
         self.cert_fetch
             .published
             .lock()
@@ -394,8 +394,14 @@ impl Node {
             .is_some_and(|(id, at)| *id == cert.id() && at.elapsed() < ttl / 2)
     }
 
-    /// Record that `kp`'s current certificate was just published.
+    /// Record that `kp`'s current certificate was just published. Not while
+    /// isolated: the descriptor then went no further than our own store, and
+    /// counting it would keep the certificate off the network for half a
+    /// record lifetime after the first link comes up.
     pub(crate) async fn note_cert_published(&self, kp: &crate::identity::Keypair) {
+        if self.links.lock().await.is_empty() {
+            return;
+        }
         if let Some(cert) = kp.identity.signing.cert() {
             self.cert_fetch
                 .published

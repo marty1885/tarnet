@@ -179,6 +179,26 @@ without reason:
 * Reconnects after a link dies use backoff, so a flapping radio link doesn't
   spend all its airtime on handshakes.
 
+## Link floor (local policy, no wire change)
+
+A link costs its upkeep (digests, heartbeats, each a full frame) for as long
+as it is up. By default a node links to every peer its outbound limit has
+room for. A node told to keep a floor of *n* links instead:
+
+* looks peers up and links to them on its own only while it has fewer than
+  *n* peers, one at a time, by an advertised address or else WebRTC;
+* links to any other peer when a session to it opens, if the session is one
+  hop (`min_hops` 1: a link shows the destination our address, which a longer
+  path exists to hide). The session waits 5 s for the link and is built
+  through relays if it has not come; a peer that could not be linked to is
+  not tried again for 5 minutes;
+* drops such a link 5 minutes after the last circuit through it (its own or
+  anyone's) ends, unless that would take it below the floor;
+* does not advertise WebRTC in its hello, since every node that saw it would
+  link to it.
+
+Sessions to hidden services are unaffected: their node is not known.
+
 ## Link-aware timing (local policy, no wire change)
 
 Heartbeat and liveness scheduling sleeps until the earliest per-link
@@ -187,6 +207,24 @@ removals wake it; ordinary receive activity only postpones deadlines, which
 are rechecked when the current timer fires. An empty link table has no
 heartbeat timer. The existing Poisson heartbeat draws and quiet-link probe
 cadence are retained.
+
+What a due heartbeat sends depends on the link, because every frame on a fast
+link is a full padded one: a ping travelling alone and the reply it asks for
+cost a frame each, and on an idle link they were half of all frames.
+
+* On a fast link that is not quiet, a heartbeat is a keepalive that asks for
+  no reply (a pong nobody asked for; older peers ignore it). It is *lazy*: it
+  leaves in the next frame the link sends for any other reason, and only
+  after 35–45 s without one in a frame of its own. Routing digests go every
+  30 s on a fast link, so a healthy idle link sends no frame for heartbeats.
+* Once per 120 s such a link's heartbeat is a ping instead (also lazy), to
+  keep the round-trip sample fresh. Its reply is sent at once: the time to
+  the reply is the sample.
+* A quiet link (nothing received for 60 s) and a slow link ping at once every
+  time, as before.
+
+Liveness is unchanged: it was never the replies but any received frame that
+kept a link alive.
 
 Rekey maintenance belongs to each link's receive task. Crossing the traffic
 threshold in either direction, or explicitly requesting a rekey, wakes the
@@ -1261,6 +1299,8 @@ Hello record: `capabilities` gains bit 2 `LANDMARK_ELIGIBLE` and bit 3
 | Frame size, fast links | 1449 B (today's `LINK_PAD_SIZE`; fits two 512 B cells) |
 | Frame size, slow links (< 100 KB/s hint) | 256 B on the wire (232 B plaintext) |
 | Coalescing wait, fast links | 30 ms + jitter for deferred messages; held outside the scheduler, so the wait is not queueing delay |
+| Lazy wait, fast links | 35–45 s for heartbeats, ended by any frame the link sends; held outside the scheduler |
+| Reply-asking heartbeat, fast links | one per 120 s unless the link is quiet |
 | Coalescing, slow links | until the frame is full or the link is free |
 | Fragment reassembly | timeout `max(5 s, 4 · tx_time(message))`, 8 partial messages per link |
 | Fragment repair buffer | sent fragments kept max(5 s, 16 · tx_time(frame)), at most 16 KB per link; NACK at most 5 per message in a row without progress, backing off |
