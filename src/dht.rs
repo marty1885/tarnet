@@ -1,9 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::XChaCha20Poly1305;
-use rand::{Rng, RngCore};
+use rand::Rng;
 
 use crate::identity::{dht_id_from_peer_id, Keypair};
 use crate::state::{PersistedRecord, StorageLimits};
@@ -11,13 +9,12 @@ use crate::types::{ContentHandle, DhtId, PeerId, RecordType, Result};
 use crate::wire::{walk_flags, WalkHeader};
 use tarnet_api::types::{ServiceId, SigningAlgo};
 
-/// 64-byte XOF hash.
-fn hash_64(input: &[u8]) -> [u8; 64] {
+/// A 64-byte name in the DHT keyspace: `H(label, parts, 64)`. Locations are
+/// names every node computes alone, so they use `H`, the identity layer's
+/// frozen hash (`docs/spec/agility.md`, "The two roles").
+pub fn h64(label: &str, parts: &[&[u8]]) -> [u8; 64] {
     let mut out = [0u8; 64];
-    blake3::Hasher::new()
-        .update(input)
-        .finalize_xof()
-        .fill(&mut out);
+    tarnet_api::bundle::h_into(label, parts, &mut out);
     out
 }
 
@@ -111,7 +108,7 @@ pub fn walk_step<R: Rng + ?Sized>(
         &transit
     };
 
-    let mut h = *header;
+    let mut h = header.clone();
     if h.walking() {
         // A node whose only neighbour is the sender ends the random phase:
         // bouncing back adds traffic on that one link and no mixing.
@@ -363,6 +360,66 @@ impl std::fmt::Display for Rejected {
     }
 }
 
+/// Room a DHT record needs beyond its value, signature and signer key (key,
+/// type, sequence, lengths, walk header) when deciding whether a certificate
+/// fits inline in a ZoneKey descriptor.
+const RECORD_OVERHEAD: usize = 1024;
+/// Plaintext per certificate chunk.
+const CERT_CHUNK: usize = 48 * 1024;
+/// Most chunks a pointer may name: certificates are capped at 256 KiB.
+const CERT_POINTER_MAX_CHUNKS: usize = 8;
+
+/// A ZoneKey value naming a certificate stored as content-addressed chunks:
+/// `magic(8) || cert_id(32) || len(u32) || n(u8) || handle(64) × n`.
+///
+/// Storage nodes check the descriptor like any rooted-signed record (they
+/// fetch a certificate they lack from the sender, `NeedCert`); readers that
+/// lack it fetch the chunks, which are checked by their own hashes and, put
+/// together, by `cert_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertPointer {
+    pub cert_id: [u8; 32],
+    pub len: u32,
+    pub chunks: Vec<ContentHandle>,
+}
+
+impl CertPointer {
+    const MAGIC: &'static [u8; 8] = b"tarnetCP";
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(45 + 64 * self.chunks.len());
+        out.extend_from_slice(Self::MAGIC);
+        out.extend_from_slice(&self.cert_id);
+        out.extend_from_slice(&self.len.to_be_bytes());
+        out.push(self.chunks.len() as u8);
+        for h in &self.chunks {
+            out.extend_from_slice(h.as_bytes());
+        }
+        out
+    }
+
+    /// `None` if `value` isn't a pointer (an inline certificate or a marker);
+    /// `Some(Err)` if it is one but malformed.
+    pub fn parse(value: &[u8]) -> Option<std::result::Result<Self, Rejected>> {
+        let rest = value.strip_prefix(Self::MAGIC.as_slice())?;
+        Some((|| {
+            let mut r = crate::codec::Reader::new(rest);
+            let cert_id = r.read_array::<32>().ok()?;
+            let len = r.read_u32().ok()?;
+            let n = r.read_u8().ok()? as usize;
+            if n == 0 || n > CERT_POINTER_MAX_CHUNKS || (len as usize).div_ceil(CERT_CHUNK) != n {
+                return None;
+            }
+            let chunks = (0..n)
+                .map(|_| r.read_array::<64>().ok().map(ContentHandle))
+                .collect::<Option<Vec<_>>>()?;
+            r.finish().ok()?;
+            Some(Self { cert_id, len, chunks })
+        })()
+        .ok_or(Rejected::Invalid("malformed certificate pointer")))
+    }
+}
+
 /// A ZoneKey descriptor's value: a rooted identity's certificate (the one
 /// its reference names, accepted into `certs` here), or the marker for a
 /// direct identity.
@@ -385,6 +442,22 @@ fn check_zone_key(
         Some(Signer::Rooted(r)) => {
             if r.sid.0 != signer.0 || signer_algo != SigningAlgo::Rooted as u8 {
                 return Err("zone descriptor signer mismatch".into());
+            }
+            if let Some(pointer) = CertPointer::parse(value) {
+                // The certificate lives in chunks: check the descriptor with
+                // the one we hold, or ask the sender for it.
+                if pointer?.cert_id != r.cert_id {
+                    return Err("zone descriptor points to another certificate".into());
+                }
+                let crate::identity::Lookup::Found(cert) = certs.lookup(&r) else {
+                    return Err(Rejected::NeedCert(r));
+                };
+                if cert.sid != r.sid
+                    || !certs.check_signature(&cert.sign_key_refs(), crate::identity::policy::SIGNING, signable, signature)
+                {
+                    return Err("not signed by its signer".into());
+                }
+                return Ok(true);
             }
             if tarnet_api::cert::cert_id(value) != r.cert_id {
                 return Err("zone descriptor doesn't carry its signer's certificate".into());
@@ -625,10 +698,9 @@ impl VerifiedRecord {
         (Self(record), inner_hash)
     }
 
-    /// Mint a signed, content-addressed record. The value is content-addressed
-    /// and then wrapped with [`signed_record_encrypt`] under the lookup key, so
-    /// storage nodes see only a blob; the record is signed by `signer`. Returns
-    /// the record and the content handle a reader needs to fetch and decrypt it.
+    /// Mint a signed, content-addressed record: the content blob, signed by
+    /// `signer`. Returns the record and the content handle a reader needs to
+    /// fetch and decrypt it.
     pub fn new_signed_content(
         signer: &Keypair,
         plaintext: &[u8],
@@ -636,8 +708,7 @@ impl VerifiedRecord {
         ttl: Duration,
     ) -> (Self, ContentHandle) {
         let (key, blob, inner_hash) = content_address_put(plaintext);
-        let value = signed_record_encrypt(&key, &blob);
-        let record = sign_record(signer, key, RecordType::SignedContent, sequence, value, ttl);
+        let record = sign_record(signer, key, RecordType::SignedContent, sequence, blob, ttl);
         (Self(record), inner_hash)
     }
 
@@ -665,28 +736,43 @@ impl VerifiedRecord {
 
     /// An identity's descriptor at `zone_key(sid)`: its certificate (rooted
     /// identities; how any node learns it), or a marker (direct identities).
-    pub fn new_zone_key(zone_keypair: &Keypair, sequence: u64, ttl: Duration) -> Self {
+    ///
+    /// Returns the descriptor first, then the records it depends on: a
+    /// certificate too large for one message travels as content-addressed
+    /// chunks and the descriptor carries a [`CertPointer`] to them. Publish
+    /// all of them.
+    pub fn new_zone_key(zone_keypair: &Keypair, sequence: u64, ttl: Duration) -> Vec<Self> {
         let key = zone_key(&zone_keypair.identity.service_id());
-        let value = match zone_keypair.identity.signing.cert() {
-            Some(c) => c.bytes.clone(),
-            None => crate::tns::publication::KEY_MARKER.to_vec(),
+        let Some(cert) = zone_keypair.identity.signing.cert() else {
+            let value = crate::tns::publication::KEY_MARKER.to_vec();
+            return vec![Self(sign_record(zone_keypair, key, RecordType::ZoneKey, sequence, value, ttl))];
         };
-        Self(sign_record(zone_keypair, key, RecordType::ZoneKey, sequence, value, ttl))
+        let inline = sign_record(zone_keypair, key, RecordType::ZoneKey, sequence, cert.bytes.clone(), ttl);
+        if inline.value.len() + inline.signature.len() + inline.signer_pubkey.len() + RECORD_OVERHEAD
+            <= crate::wire::MAX_PAYLOAD
+        {
+            return vec![Self(inline)];
+        }
+        let (chunks, handles): (Vec<_>, Vec<_>) = cert
+            .bytes
+            .chunks(CERT_CHUNK)
+            .map(|c| Self::new_content(c, ttl))
+            .unzip();
+        let pointer = CertPointer { cert_id: tarnet_api::cert::cert_id(&cert.bytes), len: cert.bytes.len() as u32, chunks: handles };
+        let descriptor = Self(sign_record(zone_keypair, key, RecordType::ZoneKey, sequence, pointer.to_bytes(), ttl));
+        std::iter::once(descriptor).chain(chunks).collect()
     }
 
-    /// Mint a Hello record at the identity-addressed key for `identity`. The
-    /// serialized hello bytes are wrapped with [`signed_record_encrypt`] under
-    /// the key (readable by anyone holding the record — hellos are public by
-    /// design), then signed by `identity`.
+    /// Mint a Hello record at the identity-addressed key for `identity`,
+    /// signed by `identity`. Hellos are public by design.
     pub fn new_hello(identity: &Keypair, hello_bytes: &[u8], sequence: u64, ttl: Duration) -> Self {
         let key = identity_address_key(&identity.peer_id());
-        let encrypted = signed_record_encrypt(&key, hello_bytes);
         Self(sign_record(
             identity,
             key,
             RecordType::Hello,
             sequence,
-            encrypted,
+            hello_bytes.to_vec(),
             ttl,
         ))
     }
@@ -1588,8 +1674,7 @@ pub fn hello_from_record(peer: &PeerId, r: &DhtRecord) -> Option<crate::wire::He
     if r.record_type != RecordType::Hello || r.signer != *peer || r.key != key {
         return None;
     }
-    let plain = signed_record_decrypt(&key, &r.value).ok()?;
-    crate::wire::HelloRecord::from_bytes(&plain)
+    crate::wire::HelloRecord::from_bytes(&r.value)
         .ok()
         .filter(|h| h.peer_id == *peer)
 }
@@ -2009,11 +2094,7 @@ impl BloomFilter {
     }
 
     fn peer_hash(salt: u32, peer: &PeerId) -> [u8; 64] {
-        let mut input = Vec::with_capacity(19 + 4 + 32);
-        input.extend_from_slice(b"tarnet dht bloom v1");
-        input.extend_from_slice(&salt.to_be_bytes());
-        input.extend_from_slice(peer.as_bytes());
-        hash_64(&input)
+        h64("tarnet dht bloom v2", &[&salt.to_be_bytes(), peer.as_bytes()])
     }
 
     /// Insert a PeerId into the bloom filter under `salt`.
@@ -2053,37 +2134,48 @@ impl Default for BloomFilter {
 /// the blob itself. The DHT key is derived from `chk` alone, so a storing
 /// node, which sees only the opaque blob, can check that the blob belongs at
 /// its key ([`content_key_of_blob`]) and refuses anything else: exactly one
-/// blob is valid per key, and junk can't compete with it. Convergent: the
-/// same plaintext always gives the same handle, blob and key, so honest
-/// copies from every publisher are identical.
+/// blob is valid per key, and junk can't compete with it. Convergent per
+/// (hash, cipher): the same plaintext under the same pair always gives the
+/// same handle, blob and key, so honest copies from every publisher are
+/// identical.
+///
+/// ```text
+/// blob    = hash(u16) || cipher(u16) || cipher.aead(enc_key, 0, hash || cipher, plaintext)
+/// enc_key = hash("tarnet content v3 key", plaintext)
+/// chk     = H("tarnet content chk v3", blob)
+/// ```
+///
+/// `chk` is under `H` and `enc_key` under the blob's hash, so with the
+/// BLAKE3 entry, substituting content under a handle needs second preimages
+/// of two unrelated hashes together (`docs/spec/agility.md`, "Content").
 ///
 /// Returns the DHT key, the blob to store, and the handle a reader needs.
 pub fn content_address_put(value: &[u8]) -> (DhtId, Vec<u8>, ContentHandle) {
-    // The key only ever seals this one plaintext, so a fixed nonce derived
-    // from it leaks nothing, and makes the blob a pure function of the content.
-    let enc_key = blake3::derive_key("tarnet content v2 encryption key", value);
-    let mut nonce = [0u8; 24];
-    nonce.copy_from_slice(&blake3::derive_key("tarnet content v2 nonce", &enc_key)[..24]);
-    let ciphertext = XChaCha20Poly1305::new((&enc_key).into())
-        .encrypt(
-            (&nonce).into(),
-            Payload {
-                msg: value,
-                aad: b"",
-            },
-        )
-        .expect("AEAD encryption should not fail");
-    // Stored blob: nonce || ciphertext+tag
-    let mut blob = Vec::with_capacity(24 + ciphertext.len());
-    blob.extend_from_slice(&nonce);
+    content_address_put_with(crate::suite::policy().preferred(), value)
+}
+
+/// [`content_address_put`] under a given pair.
+pub fn content_address_put_with(suite: crate::suite::Choice, value: &[u8]) -> (DhtId, Vec<u8>, ContentHandle) {
+    use crate::suite::{CipherOps as _, HashOps as _};
+    // The key only ever seals this one plaintext, so the zero nonce is safe,
+    // and makes the blob a pure function of the content.
+    let enc_key = suite.hash.kdf("tarnet content v3 key", &[value]);
+    let pair = suite.to_bytes();
+    let ciphertext = suite.cipher.seal(&enc_key, &crate::suite::ZERO_NONCE, &pair, value);
+    let mut blob = Vec::with_capacity(4 + ciphertext.len());
+    blob.extend_from_slice(&pair);
     blob.extend_from_slice(&ciphertext);
 
-    let chk = *blake3::hash(&blob).as_bytes();
+    let chk = content_chk(&blob);
     let mut handle = [0u8; 64];
-    handle[..32].copy_from_slice(&enc_key);
+    handle[..32].copy_from_slice(&*enc_key);
     handle[32..].copy_from_slice(&chk);
     let handle = ContentHandle(handle);
     (content_key(&handle), blob, handle)
+}
+
+fn content_chk(blob: &[u8]) -> [u8; 32] {
+    tarnet_api::bundle::h("tarnet content chk v3", &[blob])
 }
 
 /// The DHT key of the content a handle names.
@@ -2093,43 +2185,45 @@ pub fn content_key(handle: &ContentHandle) -> DhtId {
 
 /// The only DHT key `blob` may be stored at as content.
 pub fn content_key_of_blob(blob: &[u8]) -> DhtId {
-    content_key_of_chk(blake3::hash(blob).as_bytes())
+    content_key_of_chk(&content_chk(blob))
 }
 
 fn content_key_of_chk(chk: &[u8]) -> DhtId {
-    let mut input = Vec::with_capacity(21 + 32);
-    input.extend_from_slice(b"tarnet content key v2");
-    input.extend_from_slice(chk);
-    DhtId(hash_64(&input))
+    DhtId(h64("tarnet content key v3", &[chk]))
 }
 
-/// Content-addressed GET: check the blob against the handle and decrypt it.
+/// Content-addressed GET: check the blob against the handle, refuse a pair
+/// our policy refuses, decrypt, and check the handle's key against the
+/// plaintext.
 pub fn content_address_get(handle: &ContentHandle, blob: &[u8]) -> Result<Vec<u8>> {
+    use crate::suite::{CipherOps as _, HashOps as _};
+    use subtle::ConstantTimeEq;
     let handle = handle.as_bytes();
-    if blake3::hash(blob).as_bytes()[..] != handle[32..] {
+    if content_chk(blob)[..] != handle[32..] {
         return Err(crate::types::Error::Crypto("content blob does not match its handle".into()));
     }
-    if blob.len() < 24 + 16 {
+    let Some(((hash, cipher), sealed)) = crate::suite::Choice::decode_raw(blob) else {
         return Err(crate::types::Error::Wire("content blob too short".into()));
-    }
-    let mut enc_key = [0u8; 32];
+    };
+    let suite = crate::suite::policy().accept(hash, cipher).ok_or_else(|| {
+        crate::types::Error::Crypto(format!(
+            "content sealed under hash {hash:#06x}, cipher {cipher:#06x}, which we refuse; it must be published again"
+        ))
+    })?;
+    let mut enc_key = zeroize::Zeroizing::new([0u8; 32]);
     enc_key.copy_from_slice(&handle[..32]);
-    let plaintext = XChaCha20Poly1305::new((&enc_key).into())
-        .decrypt(
-            blob[..24].into(),
-            Payload {
-                msg: &blob[24..],
-                aad: b"",
-            },
-        )
-        .map_err(|_| crate::types::Error::Crypto("content AEAD decryption failed".into()))?;
-    if blake3::derive_key("tarnet content v2 encryption key", &plaintext) != enc_key {
+    let plaintext = suite
+        .cipher
+        .open(&enc_key, &crate::suite::ZERO_NONCE, &blob[..4], sealed)
+        .ok_or_else(|| crate::types::Error::Crypto("content AEAD decryption failed".into()))?;
+    let derived = suite.hash.kdf("tarnet content v3 key", &[&plaintext]);
+    if !bool::from(derived.ct_eq(&*enc_key)) {
         return Err(crate::types::Error::Crypto("content handle does not match its plaintext".into()));
     }
     Ok(plaintext)
 }
 
-/// Identity-addressed key: BLAKE2b(peer_pubkey)
+/// Identity-addressed key: the peer's DHT id.
 pub fn identity_address_key(peer_id: &PeerId) -> DhtId {
     dht_id_from_peer_id(peer_id)
 }
@@ -2138,13 +2232,7 @@ pub fn identity_address_key(peer_id: &PeerId) -> DhtId {
 /// label directory or private record values. The complete signing public key
 /// must hash to the SID and its identity signature must verify.
 pub fn zone_key(sid: &ServiceId) -> DhtId {
-    let mut out = [0u8; 64];
-    blake3::Hasher::new()
-        .update(b"tarnet tns zone-key v2")
-        .update(sid.as_bytes())
-        .finalize_xof()
-        .fill(&mut out);
-    DhtId(out)
+    DhtId(h64("tarnet tns zone-key v3", &[sid.as_bytes()]))
 }
 
 /// Legacy spelling for callers migrating to the key-only bootstrap format.
@@ -2152,65 +2240,12 @@ pub fn zone_root_key(sid: &ServiceId) -> DhtId {
     zone_key(sid)
 }
 
-/// Encrypt the value of a signed or hello DHT record under a key derived from
-/// the DHT lookup key. This is obfuscation, not confidentiality: anyone who
-/// holds the record also holds its key (and for hellos, the signer's PeerId the
-/// key is derived from), so storage nodes can read it. It only keeps the value
-/// opaque to observers who see neither.
-///
-/// Layout of the returned blob: `nonce (24 bytes) || ciphertext+tag`.
-pub fn signed_record_encrypt(dht_key: &DhtId, value: &[u8]) -> Vec<u8> {
-    let enc_key: [u8; 32] = *blake3::hash(dht_key.as_bytes()).as_bytes();
-
-    let mut nonce = [0u8; 24];
-    rand::thread_rng().fill_bytes(&mut nonce);
-
-    let cipher = XChaCha20Poly1305::new((&enc_key).into());
-    let ciphertext = cipher
-        .encrypt(
-            (&nonce).into(),
-            Payload {
-                msg: value,
-                aad: b"",
-            },
-        )
-        .expect("AEAD encryption should not fail");
-
-    let mut blob = Vec::with_capacity(24 + ciphertext.len());
-    blob.extend_from_slice(&nonce);
-    blob.extend_from_slice(&ciphertext);
-    blob
-}
-
-/// Decrypt the value of a signed or hello DHT record using the DHT lookup key.
-pub fn signed_record_decrypt(dht_key: &DhtId, blob: &[u8]) -> Result<Vec<u8>> {
-    if blob.len() < 24 + 16 {
-        return Err(crate::types::Error::Wire(
-            "signed record blob too short".into(),
-        ));
-    }
-    let nonce = &blob[..24];
-    let ciphertext_with_tag = &blob[24..];
-
-    let enc_key: [u8; 32] = *blake3::hash(dht_key.as_bytes()).as_bytes();
-    let cipher = XChaCha20Poly1305::new((&enc_key).into());
-    cipher
-        .decrypt(
-            nonce.into(),
-            Payload {
-                msg: ciphertext_with_tag,
-                aad: b"",
-            },
-        )
-        .map_err(|_| crate::types::Error::Crypto("signed record AEAD decryption failed".into()))
-}
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::identity::Keypair;
     use crate::state::StorageLimits;
+    use rand::RngCore;
 
     /// Store a hand-built record in tests without going through the signature
     /// gate. These fixtures carry dummy signatures by design; `locally_trusted`
@@ -2748,6 +2783,8 @@ mod tests {
             peer_id: peer,
             capabilities: 0,
             signaling_secret: [0; 16],
+            offer: crate::suite::SuitePolicy::default().offer(),
+            ext: tarnet_api::ext::Ext::new(),
             transports: vec![TransportType::Tcp4],
             introducers: Vec::new(),
             global_addresses: vec![ScopedAddress {
@@ -3500,6 +3537,7 @@ mod tests {
             greedy_budget: GREEDY_BUDGET,
             bloom_salt: 0,
             bloom: [0u8; 256],
+            ext: Default::default(),
         }
     }
 
@@ -3652,7 +3690,7 @@ mod tests {
         let nbrs = vec![DhtNeighbor::no_transit(p[0]), DhtNeighbor::new(p[2], true)];
         assert_eq!(walk_step(&p[1], true, &key, &greedy(), &p[2], &nbrs, &mut rng), WalkStep::End);
         let step = walk_step(&p[1], false, &key, &greedy(), &p[3], &nbrs, &mut rng);
-        assert!(matches!(step, WalkStep::Forward(to, h) if to == p[2] && h.deliver()), "{step:?}");
+        assert!(matches!(step, WalkStep::Forward(to, ref h) if to == p[2] && h.deliver()), "{step:?}");
 
         // A walk such a node started is handled like any other: its only
         // neighbour stores it, and a relay-only one has nowhere to send it
@@ -3839,29 +3877,34 @@ mod tests {
         assert!(!bloom.contains(2, &peer));
     }
 
+    /// Content opens under every pair; the blob names its pair, and the
+    /// handle rests on `H` (chk) and the blob's hash (enc_key).
     #[test]
-    fn signed_record_encrypt_roundtrip() {
-        let dht_key = DhtId([0xAB; 64]);
-        let plaintext = b"hello record payload";
-        let blob = signed_record_encrypt(&dht_key, plaintext);
-        // blob should be nonce(24) + ciphertext + tag(16)
-        assert!(blob.len() >= 24 + 16 + plaintext.len());
-        let decrypted = signed_record_decrypt(&dht_key, &blob).unwrap();
-        assert_eq!(decrypted, plaintext);
-    }
-
-    #[test]
-    fn signed_record_wrong_key_fails() {
-        let dht_key = DhtId([0xAB; 64]);
-        let wrong_key = DhtId([0xCD; 64]);
-        let blob = signed_record_encrypt(&dht_key, b"secret");
-        assert!(signed_record_decrypt(&wrong_key, &blob).is_err());
-    }
-
-    #[test]
-    fn signed_record_short_blob_fails() {
-        let dht_key = DhtId([0xAB; 64]);
-        assert!(signed_record_decrypt(&dht_key, &[0u8; 10]).is_err());
+    fn content_round_trips_under_every_pair_and_refuses_tampering() {
+        use crate::suite::{CipherId, Choice, HashId};
+        for &hash in HashId::ALL {
+            for &cipher in CipherId::ALL {
+                let suite = Choice { hash, cipher };
+                let (key, blob, handle) = content_address_put_with(suite, b"some content");
+                assert_eq!(&blob[..4], &suite.to_bytes());
+                assert_eq!(key, content_key_of_blob(&blob));
+                assert_eq!(content_address_get(&handle, &blob).unwrap(), b"some content");
+                // Convergent per pair.
+                assert_eq!(content_address_put_with(suite, b"some content").2, handle);
+                // Any change to the blob breaks chk.
+                let mut bad = blob.clone();
+                *bad.last_mut().unwrap() ^= 1;
+                assert!(content_address_get(&handle, &bad).is_err());
+                // A blob relabelled to another pair has another chk too.
+                let mut relabelled = blob.clone();
+                relabelled[3] ^= 1;
+                assert!(content_address_get(&handle, &relabelled).is_err());
+            }
+        }
+        // Different pairs give different handles for the same content.
+        let a = content_address_put_with(Choice { hash: HashId::Blake3, cipher: CipherId::ChaCha }, b"x").2;
+        let b = content_address_put_with(Choice { hash: HashId::Shake256, cipher: CipherId::ChaCha }, b"x").2;
+        assert_ne!(a, b);
     }
 }
 

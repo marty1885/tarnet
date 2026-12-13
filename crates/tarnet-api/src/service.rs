@@ -110,6 +110,9 @@ pub enum TnsRecord {
         relay_peer_id: PeerId,
         kem_algo: u8,
         kem_pubkey: Vec<u8>,
+        /// The hashes and ciphers the service accepts, best first; the client
+        /// picks its pair for INTRODUCE from these (`docs/spec/agility.md`).
+        offer: crate::suite::Offer,
     },
     /// Signed peer record for public service discovery.
     /// Allows resolving ServiceId → PeerId without scanning.
@@ -139,7 +142,8 @@ pub enum TnsRecord {
 }
 
 /// Context for the VHost wire-port derivation key.
-const VHOST_LABEL_CTX: &str = "tarnet/vhost/label/v1";
+const VHOST_LABEL_CTX: &str = "tarnet vhost label v2";
+const VHOST_PORT_CTX: &str = "tarnet vhost port v2";
 
 /// Derive the opaque wire port for a VHost endpoint from its canonical label
 /// and the connector's supplied port.
@@ -156,10 +160,11 @@ const VHOST_LABEL_CTX: &str = "tarnet/vhost/label/v1";
 /// supplied_port)` and arrive at the identical wire port. The apex is not
 /// special: it uses canonical label `"@"`.
 pub fn vhost_wire_port(canonical_label: &str, supplied_port: &str) -> String {
-    let label_key = blake3::derive_key(VHOST_LABEL_CTX, canonical_label.as_bytes());
-    blake3::keyed_hash(&label_key, supplied_port.as_bytes())
-        .to_hex()
-        .to_string()
+    // A name, so `H` (`docs/spec/agility.md`, "The two roles"):
+    // `H("tarnet vhost port v2", H("tarnet vhost label v2", label) || port)`.
+    let label = crate::bundle::h(VHOST_LABEL_CTX, &[canonical_label.as_bytes()]);
+    let port = crate::bundle::h(VHOST_PORT_CTX, &[&label, supplied_port.as_bytes()]);
+    port.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The result of a TNS name resolution.
@@ -528,9 +533,18 @@ pub trait ServiceApi: Send + Sync {
     }
 
     /// Decapsulate a hybrid KEM ciphertext to `identity`'s static key. The
-    /// secret is returned only after a KDF bound to `context`.
-    async fn identity_kem_decap(&self, identity: ServiceId, context: &[u8], ciphertext: &[u8]) -> ApiResult<[u8; 32]> {
-        let _ = (identity, context, ciphertext);
+    /// secret is returned only after a KDF bound to `context`. `hash`
+    /// combines the KEM's two secrets and runs that KDF; the encapsulating
+    /// side must use the same one, and the daemon refuses a hash its policy
+    /// refuses.
+    async fn identity_kem_decap(
+        &self,
+        identity: ServiceId,
+        hash: crate::suite::HashId,
+        context: &[u8],
+        ciphertext: &[u8],
+    ) -> ApiResult<[u8; 32]> {
+        let _ = (identity, hash, context, ciphertext);
         Err(ApiError::Protocol("identity_kem_decap not supported".into()))
     }
 

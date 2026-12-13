@@ -1141,11 +1141,26 @@ fn print_tns_record(rec: &TnsRecord) {
             relay_peer_id,
             kem_algo,
             kem_pubkey,
+            offer,
         } => {
+            let names = |ids: &[u16], name: &dyn Fn(u16) -> Option<&'static str>| {
+                ids.iter()
+                    .map(|&v| name(v).map_or_else(|| format!("{v:#06x}"), str::to_string))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
             println!(
-                "  INTRO-POINT relay={} kem_algo={} kem_pk={}",
+                "  INTRO-POINT relay={} kem_algo={} hashes={} ciphers={} kems={} kem_pk={}",
                 relay_peer_id,
                 kem_algo,
+                names(&offer.hashes, &|v| tarnet_api::suite::HashId::from_u16(v).map(|h| h.name())),
+                names(&offer.ciphers, &|v| tarnet_api::suite::CipherId::from_u16(v).map(|c| c.name())),
+                offer
+                    .kems
+                    .iter()
+                    .map(|&v| tarnet_api::types::KemAlgo::from_u8(v).map_or_else(|_| format!("{v:#04x}"), |k| k.name().to_string()))
+                    .collect::<Vec<_>>()
+                    .join(","),
                 hex_encode(kem_pubkey)
             )
         }

@@ -684,7 +684,9 @@ pub struct Node {
     /// Monotonically increasing sequence number for hello records.
     hello_sequence: Arc<Mutex<u64>>,
     /// Pending key exchanges: initiator_nonce → (KEM offer, completion notifier, destination peer)
-    pending_key_exchanges: Arc<Mutex<crate::bounded::BoundedMap<[u8; 32], (KexOffer, oneshot::Sender<PeerId>, PeerId)>>>,
+    /// Tunnel key exchanges we started, by nonce: the offer, who waits, the
+    /// responder, and our signed bytes (the response signs over them).
+    pending_key_exchanges: Arc<Mutex<crate::bounded::BoundedMap<[u8; 32], (KexOffer, oneshot::Sender<PeerId>, PeerId, Vec<u8>)>>>,
     /// Notifies app when an incoming tunnel is established (peer_id)
     tunnel_notify_tx: mpsc::Sender<PeerId>,
     tunnel_notify_rx: Mutex<Option<mpsc::Receiver<PeerId>>>,
@@ -3042,7 +3044,8 @@ impl Node {
             }
             MessageType::HandshakeHello
             | MessageType::HandshakeAuth
-            | MessageType::HandshakeConfirm => {
+            | MessageType::HandshakeConfirm
+            | MessageType::HandshakeRetry => {
                 log::warn!(
                     "Received handshake message on established link from {:?}",
                     from
@@ -3884,9 +3887,11 @@ mod tests {
             let kex = crate::key_exchange::KexOffer::new(initiator.identity.kem_algo());
             let mut ke = TunnelKeyExchangeMsg {
                 kem_algo: kex.algo_byte(),
+                offer: crate::suite::SuitePolicy::default().offer(),
                 ephemeral_pubkey: kex.pubkey_bytes(),
                 initiator_peer_id: initiator.peer_id(),
                 nonce,
+                ext: tarnet_api::ext::Ext::new(),
                 signer_algo: initiator.identity.signing_algo() as u8,
                 signer_pubkey: initiator.identity.signing.signing_pubkey_bytes(),
                 signature: Vec::new(),

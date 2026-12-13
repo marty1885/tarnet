@@ -222,12 +222,13 @@ impl PassedChecks {
 /// Digest naming one check: a domain, then each part length-prefixed so
 /// distinct inputs can't run together.
 pub fn check_id(domain: &str, parts: &[&[u8]]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new_derive_key(domain);
-    for part in parts {
-        h.update(&(part.len() as u64).to_be_bytes());
-        h.update(part);
+    let lens: Vec<[u8; 8]> = parts.iter().map(|p| (p.len() as u64).to_be_bytes()).collect();
+    let mut data: Vec<&[u8]> = Vec::with_capacity(2 * parts.len());
+    for (len, part) in lens.iter().zip(parts) {
+        data.push(len);
+        data.push(part);
     }
-    *h.finalize().as_bytes()
+    tarnet_api::bundle::h(domain, &data)
 }
 
 impl CertStore {

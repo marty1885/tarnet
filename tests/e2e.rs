@@ -1480,7 +1480,7 @@ async fn hidden_chain_connection() -> (
         .hidden_intro_peers(&sid)
         .await
         .into_iter()
-        .map(|p| (p, kp.identity.kem_algo() as u8, kp.identity.kem.kem_pubkey_bytes()))
+        .map(|p| (p, kp.identity.kem_algo() as u8, kp.identity.kem.kem_pubkey_bytes(), tarnet::suite::policy().offer()))
         .collect();
     assert!(!intro_points.is_empty());
 
@@ -1660,7 +1660,7 @@ async fn hidden_service_with_sampled_relays() {
         .hidden_intro_peers(&sid)
         .await
         .into_iter()
-        .map(|p| (p, kp.identity.kem_algo() as u8, kp.identity.kem.kem_pubkey_bytes()))
+        .map(|p| (p, kp.identity.kem_algo() as u8, kp.identity.kem.kem_pubkey_bytes(), tarnet::suite::policy().offer()))
         .collect();
     assert!(!intro_points.is_empty());
 
@@ -2606,7 +2606,7 @@ async fn hidden_throwaway_serves_until_dropped() {
         .hidden_intro_peers(&sid)
         .await
         .into_iter()
-        .map(|p| (p, kp.identity.kem_algo() as u8, kp.identity.kem.kem_pubkey_bytes()))
+        .map(|p| (p, kp.identity.kem_algo() as u8, kp.identity.kem.kem_pubkey_bytes(), tarnet::suite::policy().offer()))
         .collect();
     assert!(!intro_points.is_empty());
 

@@ -5,10 +5,10 @@ const TAG_OFFER: u8 = 0x01;
 const TAG_ANSWER: u8 = 0x02;
 const TAG_ICE_CANDIDATE: u8 = 0x03;
 
-/// Derive the 32-byte signaling channel port hash from a hello record's secret
-/// using blake3 KDF with domain separation. No string intermediary.
+/// Derive the 32-byte signaling channel port hash from a hello record's
+/// secret: a name both ends compute alone, so `H`.
 fn signaling_port_hash(secret: &[u8; 16]) -> [u8; 32] {
-    blake3::derive_key("tarnet webrtc signaling port", secret)
+    tarnet_api::bundle::h("tarnet webrtc signaling port v2", &[secret])
 }
 
 impl Node {

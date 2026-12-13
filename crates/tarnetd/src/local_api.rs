@@ -377,9 +377,15 @@ impl ServiceApi for LocalServiceApi {
         ))
     }
 
-    async fn identity_kem_decap(&self, identity: ServiceId, context: &[u8], ciphertext: &[u8]) -> ApiResult<[u8; 32]> {
+    async fn identity_kem_decap(
+        &self,
+        identity: ServiceId,
+        hash: tarnet_api::suite::HashId,
+        context: &[u8],
+        ciphertext: &[u8],
+    ) -> ApiResult<[u8; 32]> {
         self.node
-            .identity_kem_decap(&identity, context, ciphertext)
+            .identity_kem_decap(&identity, hash, context, ciphertext)
             .await
             .map_err(|e| ApiError::Service(e.to_string()))
     }

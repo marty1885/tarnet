@@ -24,6 +24,7 @@ pub mod pool;
 pub mod routing;
 pub mod state;
 pub mod stats;
+pub mod suite;
 pub mod tns;
 pub mod transport;
 pub mod tunnel;

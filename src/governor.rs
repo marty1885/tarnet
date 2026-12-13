@@ -76,7 +76,7 @@ pub fn message_cost(mt: MessageType, payload: &[u8]) -> Cost {
     use MessageType as M;
     use Resource as R;
     match mt {
-        M::HandshakeHello | M::HandshakeAuth | M::HandshakeConfirm | M::Rekey | M::Keepalive => Cost::Free,
+        M::HandshakeHello | M::HandshakeAuth | M::HandshakeConfirm | M::HandshakeRetry | M::Rekey | M::Keepalive => Cost::Free,
         // Bounded by the routing table's own caps, and rate-limited by the
         // sender's batching; dropping them would break convergence.
         M::RouteUpdate | M::RouteDigest => Cost::Free,
@@ -486,6 +486,7 @@ fn is_essential(mt: MessageType) -> bool {
         MessageType::HandshakeHello
             | MessageType::HandshakeAuth
             | MessageType::HandshakeConfirm
+            | MessageType::HandshakeRetry
             | MessageType::Keepalive
             | MessageType::Rekey
             | MessageType::CircuitDestroy

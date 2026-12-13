@@ -1591,10 +1591,7 @@ impl Node {
             if r.record_type != RecordType::SignedContent || results.iter().any(|(s, _)| *s == r.signer) {
                 continue;
             }
-            let Ok(blob) = crate::dht::signed_record_decrypt(&key, &r.value) else {
-                continue;
-            };
-            if let Ok(plain) = crate::dht::content_address_get(handle, &blob) {
+            if let Ok(plain) = crate::dht::content_address_get(handle, &r.value) {
                 results.push((r.signer, plain));
             }
             if !results.is_empty() && search.is_idle() {
@@ -1725,7 +1722,7 @@ impl DhtSearch {
                 r.signer,
                 r.sequence,
                 r.record_type,
-                *blake3::hash(&r.value).as_bytes(),
+                tarnet_api::bundle::h("tarnet local record seen", &[&r.value]),
             );
             if self.seen.insert(id) {
                 return Some(rec);

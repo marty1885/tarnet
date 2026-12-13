@@ -71,7 +71,7 @@ mod audit_tests {
         OutboundCircuit::new(
             peer,
             7,
-            OnionLayers::new(vec![HopKey::derive(&[42; 32], &[0; 32])]),
+            OnionLayers::new(vec![HopKey::derive(crate::suite::SuitePolicy::default().preferred(), &[42; 32], &[0; 32])]),
             vec![peer],
             CircuitPhase::Ready,
         )
@@ -81,7 +81,7 @@ mod audit_tests {
     fn backward_cells_open_by_origin_and_replays_are_rejected() {
         let mut outbound = circuit(PeerId([1; 32]));
         let first = outbound.layers.hops[0].clone();
-        let last = HopKey::derive(&[43; 32], &[0; 32]);
+        let last = HopKey::derive(crate::suite::SuitePolicy::default().preferred(), &[43; 32], &[0; 32]);
         outbound.layers.push(last.clone());
         let decode = |encoded: Vec<u8>| -> [u8; CELL_SIZE] {
             CircuitRelayMsg::from_bytes(&WireMessage::decode(&encoded).unwrap().payload)
@@ -1344,7 +1344,7 @@ impl Node {
     /// Remember a CREATE's ephemeral key. Returns false if another circuit
     /// already used it: the CREATE looped, or was copied.
     async fn note_create_key(&self, eph_pk: &[u8], key: CircuitKey) -> bool {
-        let id = *blake3::hash(eph_pk).as_bytes();
+        let id = tarnet_api::bundle::h("tarnet local create key", &[eph_pk]);
         let mut seen = self.circuits.create_keys.lock().await;
         match seen.get(&id) {
             Some(k) => *k == key,
@@ -1516,7 +1516,7 @@ impl Node {
 
         // A resend of a CREATE already answered: the reply was lost. Answer
         // identically; fresh keys would not match.
-        let create_hash = *blake3::hash(&msg.encrypted_payload).as_bytes();
+        let create_hash = tarnet_api::bundle::h("tarnet local create resend", &[&msg.encrypted_payload]);
         let cached = self
             .circuits
             .created_replies
@@ -1644,16 +1644,36 @@ impl Node {
     /// We are a CREATE's destination: accept the key exchange, sign the
     /// handshake and become the circuit's endpoint.
     async fn answer_create(&self, key: CircuitKey, req: &CreateRequest, create_hash: [u8; 32]) -> Result<()> {
-        let algo = tarnet_api::types::KemAlgo::from_u8(req.kem_algo)
-            .map_err(|e| Error::Wire(format!("CircuitCreate unknown KEM algo: {}", e)))?;
-        let (shared, kem_ct) = kex_accept(algo, &req.eph_pk)?;
+        // An unknown or refused KEM gets DESTROY, like a refused pair, so
+        // the initiator can try another.
+        let Some(algo) = crate::suite::policy().accept_kem(req.kem_algo) else {
+            log::debug!("CREATE from {:?} uses KEM {:#04x}, which we refuse", key.from_peer, req.kem_algo);
+            self.refuse_create(&key.from_peer, key.circuit_id).await;
+            return Ok(());
+        };
+        // The initiator's pick for this layer; one we refuse gets DESTROY so
+        // it can try its next pair (`docs/spec/agility.md`, "Circuit hops").
+        let Some(suite) = req.suite(&crate::suite::policy()) else {
+            log::debug!(
+                "CREATE from {:?} picks hash {:#06x}, cipher {:#06x}, which we refuse",
+                key.from_peer,
+                req.hash,
+                req.cipher
+            );
+            self.refuse_create(&key.from_peer, key.circuit_id).await;
+            return Ok(());
+        };
+        let (shared, kem_ct) = kex_accept(algo, &req.eph_pk, suite.hash)?;
         let shared = Zeroizing::new(shared);
-        let transcript = req.transcript(&kem_ct);
-        let hop_keys = HopKey::derive(&shared, &transcript);
+        let reply_ext = tarnet_api::ext::Ext::new();
+        let raw = req.raw_transcript(&kem_ct, &reply_ext);
+        let transcript = crate::circuit::transcript_hash(crate::circuit::CREATE_TRANSCRIPT, &raw);
+        let hop_keys = HopKey::derive(suite, &shared, &transcript);
         let reply = CreatedReply {
-            sig: self.identity.sign(&created_signed_message(&transcript)),
+            sig: self.identity.sign(&created_signed_message(&raw)),
             signing_pk: self.identity.identity.signing.signing_pubkey_bytes(),
             kem_ct,
+            ext: reply_ext,
         };
 
         let reserved = self.circuits.pending_create_peers.lock().await;
@@ -2069,7 +2089,7 @@ impl Node {
         // arbitrary registered service, and any node hosting more than one
         // hidden service (which typically share intro points) would be
         // unreachable for all but one of them.
-        let (target_sid, _ext, sealed) = match parse_introduce_cell(payload) {
+        let cell = match parse_introduce_cell(payload) {
             Ok(v) => v,
             Err(e) => {
                 log::warn!("[B-INTRO] malformed INTRODUCE cell: {}", e);
@@ -2077,7 +2097,7 @@ impl Node {
             }
         };
 
-        self.forward_introduce(&target_sid, sealed).await;
+        self.forward_introduce(&cell.service_id, cell.hash, cell.cipher, cell.sealed).await;
 
         // Send IntroduceAck back to the client
         self.send_endpoint_relay_cell(from, circuit_id, RelayCellCommand::IntroduceAck, &[])
@@ -2086,9 +2106,13 @@ impl Node {
 
     /// As an intro point: pass a sealed INTRODUCE to the service registered
     /// for `target_sid`, on its circuit to us. Returns whether one was.
+    /// The service gets `hash || cipher || sealed`: the client's pick
+    /// travels with the seal it is bound into.
     pub(super) async fn forward_introduce(
         &self,
         target_sid: &tarnet_api::types::ServiceId,
+        hash: u16,
+        cipher: u16,
         sealed: &[u8],
     ) -> bool {
         let service = self
@@ -2103,11 +2127,15 @@ impl Node {
             log::warn!("No service {:?} registered at this intro point", target_sid);
             return false;
         };
+        let mut forwarded = Vec::with_capacity(4 + sealed.len());
+        forwarded.extend_from_slice(&hash.to_be_bytes());
+        forwarded.extend_from_slice(&cipher.to_be_bytes());
+        forwarded.extend_from_slice(sealed);
         self.send_endpoint_relay_cell(
             service.from_peer,
             service.circuit_id,
             RelayCellCommand::Introduce,
-            sealed,
+            &forwarded,
         )
         .await
         .is_ok()
@@ -2312,7 +2340,6 @@ impl Node {
         &self,
         circuit_id: u32,
         first_hop: PeerId,
-        kem_algo: tarnet_api::types::KemAlgo,
         waypoint: &PeerId,
         hints: &[PeerId],
     ) -> Result<(HopKey, [u8; 32])> {
@@ -2323,14 +2350,11 @@ impl Node {
             .await
             .lookup(waypoint)
             .map_or(2, |r| (r.cost as usize).clamp(1, 32));
+        let suite = self.hop_suite(waypoint).await;
+        let kem_algo = self.hop_kem(waypoint).await;
         for attempt in 1..=EXTEND_ATTEMPTS {
             let kex = KexOffer::new(kem_algo);
-            let request = CreateRequest {
-                kem_algo: kex.algo_byte(),
-                eph_pk: kex.pubkey_bytes(),
-                destination: *waypoint,
-                hints: hints.to_vec(),
-            };
+            let request = CreateRequest::new(suite, kex.algo_byte(), kex.pubkey_bytes(), *waypoint, hints.to_vec());
             let extend_cell = RelayCell {
                 command: RelayCellCommand::Extend,
                 stream_id: 0,
@@ -2360,7 +2384,7 @@ impl Node {
                         attempt
                     );
                 }
-                Ok(Ok(data)) => return Self::complete_hop(&kex, &request, &data),
+                Ok(Ok(data)) => return Self::complete_hop(suite, &kex, &request, &data),
                 Ok(Err(_)) => {
                     self.circuits.pending_extends.lock().await.remove(&circuit_id);
                     return Err(Error::Protocol("circuit extend channel dropped".into()));
@@ -2386,14 +2410,36 @@ impl Node {
     /// Check a CREATED (or EXTENDED) reply against our request and derive
     /// the new layer. Fails unless the destination itself answered.
     fn complete_hop(
+        suite: crate::suite::Choice,
         kex: &KexOffer,
         request: &CreateRequest,
         reply: &[u8],
     ) -> Result<(HopKey, [u8; 32])> {
         let reply = CreatedReply::from_bytes(reply)?;
         let transcript = reply.verify(request)?;
-        let shared = Zeroizing::new(kex.complete(&reply.kem_ct)?);
-        Ok((HopKey::derive(&shared, &transcript), transcript))
+        let shared = Zeroizing::new(kex.complete(&reply.kem_ct, suite.hash)?);
+        Ok((HopKey::derive(suite, &shared, &transcript), transcript))
+    }
+
+    /// The pair for a layer at `waypoint`: the best our policy accepts from
+    /// its signed hello, or our preferred pair when we have no hello (a
+    /// waypoint that refuses it answers DESTROY).
+    async fn hop_suite(&self, waypoint: &PeerId) -> crate::suite::Choice {
+        let policy = crate::suite::policy();
+        self.lookup_hello(waypoint)
+            .await
+            .and_then(|hello| policy.choose(&hello.offer))
+            .unwrap_or_else(|| policy.preferred())
+    }
+
+    /// The KEM for a CREATE to `waypoint`: our first choice among the KEMs
+    /// its hello record offers, or our preferred one without a record.
+    async fn hop_kem(&self, waypoint: &PeerId) -> tarnet_api::types::KemAlgo {
+        let policy = crate::suite::policy();
+        self.lookup_hello(waypoint)
+            .await
+            .and_then(|hello| policy.choose_kem(&hello.offer))
+            .unwrap_or_else(|| policy.preferred_kem())
     }
 
     /// Ask the circuit's last built hop to drop anything it started
@@ -2490,14 +2536,16 @@ impl Node {
         let mut hop_keys = Vec::with_capacity(waypoints.len());
 
         // --- First waypoint: a CREATE routed from our first hop ---
-        let kem_algo = self.identity.identity.kem_algo();
+        let kem_algo = self.hop_kem(&waypoints[0]).await;
         let kex = KexOffer::new(kem_algo);
-        let request = CreateRequest {
-            kem_algo: kex.algo_byte(),
-            eph_pk: kex.pubkey_bytes(),
-            destination: waypoints[0],
-            hints: self.waypoint_hints(&waypoints, 0, target_hints).await,
-        };
+        let suite = self.hop_suite(&waypoints[0]).await;
+        let request = CreateRequest::new(
+            suite,
+            kex.algo_byte(),
+            kex.pubkey_bytes(),
+            waypoints[0],
+            self.waypoint_hints(&waypoints, 0, target_hints).await,
+        );
         let create_payload = request.to_bytes();
 
         // Register pending extend before sending
@@ -2547,7 +2595,7 @@ impl Node {
             }
         };
 
-        let (first_layer, first_transcript) = Self::complete_hop(&kex, &request, &reply)?;
+        let (first_layer, first_transcript) = Self::complete_hop(suite, &kex, &request, &reply)?;
         hop_keys.push(first_layer);
         log::debug!("Circuit hop 1 ({:?}) established", waypoints[0]);
 
@@ -2579,7 +2627,7 @@ impl Node {
         for (i, waypoint) in waypoints.iter().enumerate().skip(1) {
             let hints = self.waypoint_hints(&waypoints, i, target_hints).await;
             let (hop, transcript) = self
-                .extend_step(circuit_id, first_hop, kem_algo, waypoint, &hints)
+                .extend_step(circuit_id, first_hop, waypoint, &hints)
                 .await?;
             let hops_built = {
                 let mut circuits = self.circuits.outbound.lock().await;
@@ -2975,7 +3023,8 @@ impl Node {
                         relay_peer_id,
                         kem_algo,
                         kem_pubkey,
-                    } => Some((*relay_peer_id, *kem_algo, kem_pubkey.clone())),
+                        offer,
+                    } => Some((*relay_peer_id, *kem_algo, kem_pubkey.clone(), offer.clone())),
                     _ => None,
                 })
                 .collect();

@@ -505,7 +505,7 @@ async fn hidden_service_across_a_scoped_chain() {
         .hidden_intro_peers(&sid)
         .await
         .into_iter()
-        .map(|p| (p, kp.identity.kem_algo() as u8, kp.identity.kem.kem_pubkey_bytes()))
+        .map(|p| (p, kp.identity.kem_algo() as u8, kp.identity.kem.kem_pubkey_bytes(), tarnet::suite::policy().offer()))
         .collect();
     assert!(!intro_points.is_empty());
 

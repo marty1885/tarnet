@@ -23,12 +23,13 @@ use crate::types::Result;
 /// Reserved label carrying the list of service names members offer (browse/enumerate).
 pub const CATALOG_LABEL: &str = "_catalog";
 
-/// BLAKE3 derive_key context for the closed-pool root identifier.
-const POOL_ROOT_CONTEXT: &str = "tarnet pool root v1";
+/// Label of the closed-pool root identifier.
+const POOL_ROOT_CONTEXT: &str = "tarnet pool root v2";
 
-/// Derive the pool root ServiceId for a closed pool from its shared key.
+/// Derive the pool root ServiceId for a closed pool from its shared key: a
+/// name every member computes alone, so `H`.
 pub fn closed_pool_root(key: &[u8; 32]) -> ServiceId {
-    ServiceId(crate::crypto::kdf(key, POOL_ROOT_CONTEXT))
+    ServiceId(tarnet_api::bundle::h(POOL_ROOT_CONTEXT, &[key]))
 }
 
 /// Derive the pool root for any pool kind.

@@ -809,8 +809,11 @@ async fn dispatch_request(
                 Err(e) => return err_response(request_id, &e.to_string()),
             };
             owned_or_refuse!(req.identity);
+            let Some(hash) = tarnet_api::suite::HashId::from_u16(req.hash) else {
+                return err_response(request_id, &format!("unknown hash {:#06x}", req.hash));
+            };
             match api
-                .identity_kem_decap(req.identity, &req.context, &req.ciphertext)
+                .identity_kem_decap(req.identity, hash, &req.context, &req.ciphertext)
                 .await
             {
                 Ok(secret) => ok_response(request_id, &encode_payload(&secret)),

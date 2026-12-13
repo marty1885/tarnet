@@ -9,13 +9,11 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::XChaCha20Poly1305;
 
-use rand::RngCore;
 use zeroize::Zeroizing;
 
-use crate::crypto::{kdf, mac_16};
+use crate::suite::{CipherOps as _, Choice, HashOps as _, SuitePolicy, ZERO_NONCE};
+use tarnet_api::ext::Ext;
 use crate::types::{Error, PeerId, Result};
 
 pub use crate::onion::{
@@ -32,9 +30,12 @@ pub const CELL_PAYLOAD_MAX: usize = CELL_BODY_SIZE - CELL_HEADER_SIZE;
 /// Set in a relay cell's length field when more cells of the same relay
 /// message follow.
 const LENGTH_MORE: u16 = 0x8000;
-/// Largest relay message carried across several cells. Bounds reassembly
-/// memory; a post-quantum EXTEND is ~1.3 KB.
-pub const RELAY_MESSAGE_MAX: usize = 16 * 1024;
+/// Largest relay message carried across several cells: the wire's message
+/// limit. Post-quantum fallbacks need more than 16 KiB (an HQC hop's
+/// EXTENDED is ~18 KB, SLH-DSA signatures 17-30 KB); bigger objects go on a
+/// stream. Reassembly memory stays bounded by
+/// [`MAX_PARTIAL_RELAY_MESSAGES`] per circuit.
+pub const RELAY_MESSAGE_MAX: usize = 65535;
 /// Payload bytes of the first cell of a multi-cell message (after
 /// total_len and msg_id).
 const FIRST_PIECE_MAX: usize = CELL_PAYLOAD_MAX - 2 - 4;
@@ -43,7 +44,22 @@ const CONTINUE_PIECE_MAX: usize = CELL_PAYLOAD_MAX - 1 - 4;
 /// Pieces in the largest relay message; a [`RelayCellCommand::Repair`]
 /// bitmap has a bit for each.
 const MAX_PIECES: usize = 1 + (RELAY_MESSAGE_MAX - FIRST_PIECE_MAX).div_ceil(CONTINUE_PIECE_MAX);
-const _: () = assert!(MAX_PIECES <= 64);
+const _: () = assert!(MAX_PIECES <= 256);
+
+/// Which pieces of a message a receiver holds: bit `i` (byte `i / 8`, most
+/// significant bit first) for piece `i`. 256 bits, one per possible index,
+/// so the encoding never has to grow.
+pub type PieceSet = [u8; 32];
+
+fn piece_set_has(set: &PieceSet, i: usize) -> bool {
+    i < 256 && set[i / 8] & (0x80 >> (i % 8)) != 0
+}
+
+fn piece_set_add(set: &mut PieceSet, i: usize) {
+    if i < 256 {
+        set[i / 8] |= 0x80 >> (i % 8);
+    }
+}
 
 // --- Flow control constants ---
 /// Initial congestion window. Must be > SENDME_INC so the sender can push
@@ -353,7 +369,7 @@ pub enum RelayCellCommand {
     CertData = 0x1A,
     /// The receiver of an incomplete multi-cell message names the pieces it
     /// has, and the sender resends the rest:
-    /// `stream_id(u16) || msg_id(4) || have(u64)`, bit `i` of `have` set for
+    /// `stream_id(u16) || msg_id(4) || have(32)`, bit `i` of `have` set for
     /// piece `i` held (0 = the first piece).
     Repair = 0x1B,
 }
@@ -554,12 +570,10 @@ impl RelayCell {
 /// A multi-cell message's id: a hash of what it carries. Retransmissions
 /// of one message share it; the receiver checks it on completion.
 fn message_id(command: RelayCellCommand, stream_id: u16, data: &[u8]) -> [u8; 4] {
-    let h = blake3::Hasher::new_derive_key("tarnet relay message id v1")
-        .update(&[command as u8])
-        .update(&stream_id.to_be_bytes())
-        .update(data)
-        .finalize();
-    h.as_bytes()[..4].try_into().unwrap()
+    // Both ends compute it alone, inside the end layer's integrity: `H`.
+    let mut id = [0u8; 4];
+    tarnet_api::bundle::h_into("tarnet relay message id v2", &[&[command as u8], &stream_id.to_be_bytes(), data], &mut id);
+    id
 }
 
 #[derive(Clone)]
@@ -594,12 +608,13 @@ impl PartialRelayMessage {
     }
 
     /// Bit `i` set for each piece `i` held.
-    fn have(&self) -> u64 {
-        let mut have = self.head.is_some() as u64;
+    fn have(&self) -> PieceSet {
+        let mut have = [0u8; 32];
+        if self.head.is_some() {
+            piece_set_add(&mut have, 0);
+        }
         for i in self.rest.keys() {
-            if (*i as usize) < 64 {
-                have |= 1 << i;
-            }
+            piece_set_add(&mut have, *i as usize);
         }
         have
     }
@@ -692,23 +707,23 @@ pub enum RepairStep {
     Ask(Vec<u8>),
 }
 
-/// A `Repair` payload: `stream_id(u16) || msg_id(4) || have(u64)`.
-pub fn repair_payload(slot: RelaySlot, have: u64) -> Vec<u8> {
-    let mut p = Vec::with_capacity(14);
+/// A `Repair` payload: `stream_id(u16) || msg_id(4) || have(32)`.
+pub fn repair_payload(slot: RelaySlot, have: PieceSet) -> Vec<u8> {
+    let mut p = Vec::with_capacity(38);
     p.extend_from_slice(&slot.0.to_be_bytes());
     p.extend_from_slice(&slot.1);
-    p.extend_from_slice(&have.to_be_bytes());
+    p.extend_from_slice(&have);
     p
 }
 
 /// Parse a `Repair` payload.
-pub fn parse_repair(data: &[u8]) -> Option<(RelaySlot, u64)> {
-    if data.len() != 14 {
+pub fn parse_repair(data: &[u8]) -> Option<(RelaySlot, PieceSet)> {
+    if data.len() != 38 {
         return None;
     }
     let stream_id = u16::from_be_bytes([data[0], data[1]]);
     let id = <[u8; 4]>::try_from(&data[2..6]).unwrap();
-    let have = u64::from_be_bytes(data[6..14].try_into().unwrap());
+    let have = <PieceSet>::try_from(&data[6..38]).unwrap();
     Some(((stream_id, id), have))
 }
 
@@ -957,7 +972,7 @@ impl<T: PartialEq + Copy> SentRelay<T> {
     }
 
     /// The pieces of message `slot` sent to `to` that `have` lacks.
-    pub fn missing(&mut self, to: T, slot: RelaySlot, have: u64, now: Instant) -> Vec<RelayPiece> {
+    pub fn missing(&mut self, to: T, slot: RelaySlot, have: PieceSet, now: Instant) -> Vec<RelayPiece> {
         let Some(m) = self.sent.iter_mut().find(|m| {
             m.slot == slot && m.to == to && now.saturating_duration_since(m.at) < SENT_RELAY_TTL
         }) else {
@@ -970,7 +985,7 @@ impl<T: PartialEq + Copy> SentRelay<T> {
         m.pieces
             .iter()
             .enumerate()
-            .filter(|(n, _)| have & (1 << n) == 0)
+            .filter(|(n, _)| !piece_set_has(&have, *n))
             .map(|(_, p)| p.clone())
             .collect()
     }
@@ -986,11 +1001,12 @@ fn pieces_slot(pieces: &[RelayPiece]) -> Option<RelaySlot> {
 }
 
 /// Compute a digest of DATA cell payload for SENDME authentication.
-/// This allows the receiver to prove it actually received the data.
-/// Uses a fixed key — not for secrecy, just for consistent hashing.
+/// This allows the receiver to prove it actually received the data. Both
+/// ends compute it alone: `H`.
 pub fn relay_cell_digest_for_sendme(payload: &[u8]) -> [u8; DIGEST_SIZE] {
-    let key = b"tarnet_sendme_digest_key________"; // 32 bytes
-    mac_16(key, &[payload])
+    let mut d = [0u8; DIGEST_SIZE];
+    tarnet_api::bundle::h_into("tarnet sendme digest v2", &[payload], &mut d);
+    d
 }
 
 /// State of a circuit being built or in use.
@@ -1310,26 +1326,53 @@ impl CongestionWindow {
 /// A request to create a circuit hop at `destination`: the payload of a
 /// routed CREATE, and of EXTEND.
 ///
-/// `version(u8) || flags(u8) || kem_algo(u8) || pk_len(u16) || eph_pk ||
-/// destination(32) || hint_count(u8) || hint_count × peer(32)`
+/// `version(u8) || hash(u16) || cipher(u16) || flags(u8) || kem_algo(u8) ||
+/// pk_len(u16) || eph_pk || destination(32) || hint_count(u8) ||
+/// hint_count × peer(32) || ext`
+///
+/// `hash` and `cipher` are the initiator's pick for the layer
+/// (`docs/spec/agility.md`); the destination answers DESTROY if it refuses
+/// them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateRequest {
+    pub hash: u16,
+    pub cipher: u16,
     pub kem_algo: u8,
     pub eph_pk: Vec<u8>,
     pub destination: PeerId,
     pub hints: Vec<PeerId>,
+    pub ext: Ext,
 }
 
+/// CREATE flags: bits 0–3 must be 0 until defined, 4–7 are ignored when
+/// unknown (`docs/spec/routing.md`, "Encoding rules").
+const FLAGS_MUST_KNOW: u8 = 0x0F;
+
 impl CreateRequest {
+    pub fn new(suite: Choice, kem_algo: u8, eph_pk: Vec<u8>, destination: PeerId, hints: Vec<PeerId>) -> Self {
+        Self {
+            hash: suite.hash.as_u16(),
+            cipher: suite.cipher.as_u16(),
+            kem_algo,
+            eph_pk,
+            destination,
+            hints,
+            ext: Ext::new(),
+        }
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::new();
         buf.push(CELL_CRYPTO_VERSION);
+        buf.extend_from_slice(&self.hash.to_be_bytes());
+        buf.extend_from_slice(&self.cipher.to_be_bytes());
         buf.push(0); // flags, none defined
         buf.push(self.kem_algo);
         buf.extend_from_slice(&(self.eph_pk.len() as u16).to_be_bytes());
         buf.extend_from_slice(&self.eph_pk);
         buf.extend_from_slice(self.destination.as_bytes());
         crate::codec::write_peers(&mut buf, &self.hints, crate::wire::MAX_HINTS);
+        self.ext.encode(&mut buf);
         buf
     }
 
@@ -1339,42 +1382,66 @@ impl CreateRequest {
         if version != CELL_CRYPTO_VERSION {
             return Err(Error::Wire(format!("unsupported cell crypto version {}", version)));
         }
+        let (hash, cipher) = (r.read_u16()?, r.read_u16()?);
         let flags = r.read_u8()?;
-        if flags != 0 {
+        if flags & FLAGS_MUST_KNOW != 0 {
             return Err(Error::Wire(format!("unknown CREATE flags {:#x}", flags)));
         }
         let kem_algo = r.read_u8()?;
         let pk_len = r.read_u16()? as usize;
         let eph_pk = r.read_bytes(pk_len)?;
         let destination = PeerId(r.read_array::<32>()?);
-        let hints = r.read_peers(crate::wire::MAX_HINTS, "CREATE hints")?;
+        let hints = r.read_peers(crate::wire::READ_PEERS_MAX, "CREATE hints")?;
+        let ext = r.read_ext(&[])?;
         r.finish()?;
         Ok(Self {
+            hash,
+            cipher,
             kem_algo,
             eph_pk,
             destination,
             hints,
+            ext,
         })
     }
 
-    /// Hash of the handshake, mixed into the hop's keys and signed by the
-    /// destination.
-    pub fn transcript(&self, kem_ct: &[u8]) -> [u8; 32] {
-        let mut h = blake3::Hasher::new_derive_key("tarnet circuit create transcript v1");
-        h.update(&[CELL_CRYPTO_VERSION, self.kem_algo]);
-        h.update(self.destination.as_bytes());
-        h.update(&(self.eph_pk.len() as u32).to_be_bytes());
-        h.update(&self.eph_pk);
-        h.update(&(kem_ct.len() as u32).to_be_bytes());
-        h.update(kem_ct);
-        *h.finalize().as_bytes()
+    /// The pair the initiator picked, if `policy` accepts it.
+    pub fn suite(&self, policy: &SuitePolicy) -> Option<Choice> {
+        policy.accept(self.hash, self.cipher)
+    }
+
+    /// The handshake's raw bytes: what CREATED signs and what the
+    /// transcript hash is taken over. The pair and both extension blocks are
+    /// in it, so a relay that rewrites any of them is caught.
+    pub fn raw_transcript(&self, kem_ct: &[u8], reply_ext: &Ext) -> Vec<u8> {
+        let ext = self.ext.to_bytes();
+        let reply_ext = reply_ext.to_bytes();
+        let mut raw = Vec::with_capacity(16 + 32 + 16 + self.eph_pk.len() + kem_ct.len() + ext.len() + reply_ext.len());
+        raw.push(CELL_CRYPTO_VERSION);
+        raw.extend_from_slice(&self.hash.to_be_bytes());
+        raw.extend_from_slice(&self.cipher.to_be_bytes());
+        raw.push(self.kem_algo);
+        raw.extend_from_slice(self.destination.as_bytes());
+        for field in [&self.eph_pk[..], kem_ct, &ext, &reply_ext] {
+            raw.extend_from_slice(&(field.len() as u32).to_be_bytes());
+            raw.extend_from_slice(field);
+        }
+        raw
     }
 }
 
-/// What the destination signs in CREATED.
-pub fn created_signed_message(transcript: &[u8; 32]) -> Vec<u8> {
-    let mut msg = b"tarnet circuit created v1".to_vec();
-    msg.extend_from_slice(transcript);
+/// Hash of a handshake's raw transcript: mixed into the hop's keys, chains
+/// the layer's rekeys, and is the binding client proofs sign. Under `H`, the
+/// identity layer's own frozen hash, not the layer's negotiated one: a proof
+/// or a key binding must not rest on a hash the policy may later refuse.
+pub fn transcript_hash(label: &str, raw: &[u8]) -> [u8; 32] {
+    tarnet_api::bundle::h(label, &[raw])
+}
+
+/// What the destination signs in CREATED: the raw transcript itself.
+pub fn created_signed_message(raw: &[u8]) -> Vec<u8> {
+    let mut msg = b"tarnet circuit created v2".to_vec();
+    msg.extend_from_slice(raw);
     msg
 }
 
@@ -1382,12 +1449,13 @@ pub fn created_signed_message(transcript: &[u8; 32]) -> Vec<u8> {
 /// EXTENDED (an empty EXTENDED means the step failed).
 ///
 /// `kem_ct_len(u16) || kem_ct || signing_pk_len(u16) || signing_pk ||
-/// sig_len(u16) || sig`
+/// sig_len(u16) || sig || ext`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatedReply {
     pub kem_ct: Vec<u8>,
     pub signing_pk: Vec<u8>,
     pub sig: Vec<u8>,
+    pub ext: Ext,
 }
 
 impl CreatedReply {
@@ -1397,29 +1465,35 @@ impl CreatedReply {
             buf.extend_from_slice(&(field.len() as u16).to_be_bytes());
             buf.extend_from_slice(field);
         }
+        self.ext.encode(&mut buf);
         buf
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         let mut r = crate::codec::Reader::new(data);
-        let mut field = || -> Result<Vec<u8>> {
+        let mut fields = Vec::with_capacity(3);
+        for _ in 0..3 {
             let len = r.read_u16()? as usize;
-            r.read_bytes(len)
-        };
-        let (kem_ct, signing_pk, sig) = (field()?, field()?, field()?);
+            fields.push(r.read_bytes(len)?);
+        }
+        let ext = r.read_ext(&[])?;
         r.finish()?;
+        let sig = fields.pop().unwrap();
+        let signing_pk = fields.pop().unwrap();
+        let kem_ct = fields.pop().unwrap();
         Ok(Self {
             kem_ct,
             signing_pk,
             sig,
+            ext,
         })
     }
 
     /// Check that `request.destination` itself answered: its signing key
-    /// hashes to the destination and signed this handshake. Returns the
-    /// transcript hash for key derivation.
+    /// hashes to the destination and signed this handshake's raw bytes.
+    /// Returns the transcript hash for key derivation.
     pub fn verify(&self, request: &CreateRequest) -> Result<[u8; 32]> {
-        let transcript = request.transcript(&self.kem_ct);
+        let raw = request.raw_transcript(&self.kem_ct, &self.ext);
         if !crate::identity::is_machine(&self.signing_pk) {
             return Err(Error::Crypto("CREATED from a non-machine".into()));
         }
@@ -1427,21 +1501,25 @@ impl CreatedReply {
             crate::identity::SignedBy::Peer(&request.destination),
             None,
             &self.signing_pk,
-            &created_signed_message(&transcript),
+            &created_signed_message(&raw),
             &self.sig,
         ) {
             return Err(Error::Crypto("CREATED not signed by the destination".into()));
         }
-        Ok(transcript)
+        Ok(transcript_hash(CREATE_TRANSCRIPT, &raw))
     }
 }
+
+/// Label of the CREATE transcript hash.
+pub const CREATE_TRANSCRIPT: &str = "tarnet circuit create transcript v2";
 
 // ---------------------------------------------------------------------------
 // STREAM_BEGIN / STREAM_END payload helpers
 // ---------------------------------------------------------------------------
 
-/// Build a STREAM_BEGIN relay cell payload.
-/// Format: `service_id(32) || mode(1) || port_len(2) || port || client_auth`.
+/// Build a STREAM_BEGIN relay cell payload. Format:
+/// `service_id(32) || mode(1) || port_len(u16) || port || auth_len(u16) ||
+/// client_auth || ext`.
 pub fn build_stream_begin_payload(
     service_id: &tarnet_api::types::ServiceId,
     mode: tarnet_api::service::PortMode,
@@ -1450,12 +1528,15 @@ pub fn build_stream_begin_payload(
 ) -> Vec<u8> {
     let port_bytes = port.as_bytes();
     let port_len = u16::try_from(port_bytes.len()).expect("port name too long");
-    let mut payload = Vec::with_capacity(35 + port_bytes.len() + client_auth.len());
+    let auth_len = u16::try_from(client_auth.len()).expect("client auth too long");
+    let mut payload = Vec::with_capacity(38 + port_bytes.len() + client_auth.len());
     payload.extend_from_slice(service_id.as_bytes());
     payload.push(mode as u8);
     payload.extend_from_slice(&port_len.to_be_bytes());
     payload.extend_from_slice(port_bytes);
+    payload.extend_from_slice(&auth_len.to_be_bytes());
     payload.extend_from_slice(client_auth);
+    Ext::new().encode(&mut payload);
     payload
 }
 
@@ -1469,19 +1550,16 @@ pub fn parse_stream_begin_payload(
     String,
     Vec<u8>,
 )> {
-    if data.len() < 35 {
-        return Err(Error::Wire("STREAM_BEGIN payload too short".into()));
-    }
-    let mut sid = [0u8; 32];
-    sid.copy_from_slice(&data[..32]);
-    let mode = port_mode_from_u8(data[32])?;
-    let port_len = u16::from_be_bytes([data[33], data[34]]) as usize;
-    if data.len() < 35 + port_len {
-        return Err(Error::Wire("STREAM_BEGIN port truncated".into()));
-    }
-    let port = String::from_utf8(data[35..35 + port_len].to_vec())
+    let mut r = crate::codec::Reader::new(data);
+    let sid = r.read_array::<32>()?;
+    let mode = port_mode_from_u8(r.read_u8()?)?;
+    let port_len = r.read_u16()? as usize;
+    let port = String::from_utf8(r.read_bytes(port_len)?)
         .map_err(|_| Error::Wire("STREAM_BEGIN port is not valid UTF-8".into()))?;
-    let client_auth = data[35 + port_len..].to_vec();
+    let auth_len = r.read_u16()? as usize;
+    let client_auth = r.read_bytes(auth_len)?;
+    r.read_ext(&[])?;
+    r.finish()?;
     Ok((tarnet_api::types::ServiceId(sid), mode, port, client_auth))
 }
 
@@ -1504,7 +1582,7 @@ fn client_auth_signed(
     mode: tarnet_api::service::PortMode,
     port: &str,
 ) -> Vec<u8> {
-    let mut msg = b"tarnet client auth v2".to_vec();
+    let mut msg = b"tarnet client auth v3".to_vec();
     msg.extend_from_slice(binding);
     msg.extend_from_slice(target.as_bytes());
     msg.push(mode as u8);
@@ -1515,8 +1593,10 @@ fn client_auth_signed(
 /// The client's proof of its SID for one connection:
 /// `bundle_len(u16) || bundle || sig_len(u16) || sig`, the signature over the
 /// circuit binding, the target SID, the mode and the port. `binding` is the
-/// destination's CREATED transcript (direct circuits) or the rendezvous
-/// transcript (hidden services), so the proof is good for this circuit only.
+/// destination's CREATED transcript hash (direct circuits) or the rendezvous
+/// transcript hash (hidden services), both under `H`
+/// ([`transcript_hash`]), so the proof is good for this circuit only and
+/// doesn't rest on a negotiated hash.
 pub fn build_client_auth(
     source: &crate::identity::Keypair,
     binding: &[u8; 32],
@@ -1585,6 +1665,7 @@ pub struct Introduction {
     /// the end-to-end key forward secrecy.
     pub client_kem_algo: u8,
     pub client_eph_pk: Vec<u8>,
+    pub ext: Ext,
 }
 
 impl Introduction {
@@ -1600,6 +1681,7 @@ impl Introduction {
         out.push(self.client_kem_algo);
         out.extend_from_slice(&(self.client_eph_pk.len() as u16).to_be_bytes());
         out.extend_from_slice(&self.client_eph_pk);
+        self.ext.encode(&mut out);
         out
     }
 
@@ -1616,10 +1698,11 @@ impl Introduction {
         let port_len = r.read_u16()? as usize;
         let port = String::from_utf8(r.read_bytes(port_len)?)
             .map_err(|_| Error::Wire("INTRODUCE port is not valid UTF-8".into()))?;
-        let rendezvous_hints = r.read_peers(crate::wire::MAX_HINTS, "INTRODUCE hints")?;
+        let rendezvous_hints = r.read_peers(crate::wire::READ_PEERS_MAX, "INTRODUCE hints")?;
         let client_kem_algo = r.read_u8()?;
         let pk_len = r.read_u16()? as usize;
         let client_eph_pk = r.read_bytes(pk_len)?;
+        let ext = r.read_ext(&[])?;
         r.finish()?;
         Ok(Self {
             rendezvous,
@@ -1629,101 +1712,108 @@ impl Introduction {
             port,
             client_kem_algo,
             client_eph_pk,
+            ext,
         })
     }
 }
 
-/// INTRODUCE's associated data: the service it is meant for and the KEM
-/// ciphertext it is sealed under, so a sealed introduction can't be moved to
-/// another service or ciphertext.
-fn introduce_aad(service_id: &tarnet_api::types::ServiceId, kem_ciphertext: &[u8]) -> Vec<u8> {
-    let mut aad = b"tarnet introduce v2".to_vec();
+/// INTRODUCE's associated data: the service it is meant for, the pair the
+/// client picked and the KEM ciphertext it is sealed under, so a sealed
+/// introduction can't be moved to another service or ciphertext, and an
+/// intro point that rewrites the pick breaks the seal.
+fn introduce_aad(service_id: &tarnet_api::types::ServiceId, suite: Choice, kem_ciphertext: &[u8]) -> Vec<u8> {
+    let mut aad = b"tarnet introduce v3".to_vec();
     aad.extend_from_slice(service_id.as_bytes());
+    aad.extend_from_slice(&suite.to_bytes());
     aad.extend_from_slice(kem_ciphertext);
     aad
 }
 
-/// Seal an [`Introduction`] to the service.
-/// Wire: `ct_len(u16) || kem_ciphertext || nonce(24) || AEAD(plaintext)`.
+/// Seal an [`Introduction`] to the service under the client's pick.
+/// Wire: `ct_len(u16) || kem_ciphertext || aead(plaintext)`. The key comes
+/// from this one KEM exchange and is used once, so the nonce is zero.
 pub fn build_introduce_payload(
     intro: &Introduction,
     kem_ciphertext: &[u8],
     shared_secret: &[u8; 32],
     service_id: &tarnet_api::types::ServiceId,
+    suite: Choice,
 ) -> Vec<u8> {
-    let enc_key = Zeroizing::new(kdf(shared_secret, "tarnet introduce enc"));
-    let mut nonce = [0u8; 24];
-    RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
-    let ciphertext = XChaCha20Poly1305::new((&*enc_key).into())
-        .encrypt(
-            (&nonce).into(),
-            Payload {
-                msg: &intro.to_plaintext(),
-                aad: &introduce_aad(service_id, kem_ciphertext),
-            },
-        )
-        .expect("AEAD encryption should not fail");
-    let mut payload = Vec::with_capacity(2 + kem_ciphertext.len() + 24 + ciphertext.len());
+    let enc_key = suite.hash.kdf("tarnet introduce v3 enc", &[shared_secret]);
+    let plain = Zeroizing::new(intro.to_plaintext());
+    let ciphertext = suite.cipher.seal(&enc_key, &ZERO_NONCE, &introduce_aad(service_id, suite, kem_ciphertext), &plain);
+    let mut payload = Vec::with_capacity(2 + kem_ciphertext.len() + ciphertext.len());
     payload.extend_from_slice(&(kem_ciphertext.len() as u16).to_be_bytes());
     payload.extend_from_slice(kem_ciphertext);
-    payload.extend_from_slice(&nonce);
     payload.extend_from_slice(&ciphertext);
     payload
 }
 
-/// Open a sealed INTRODUCE with the service's KEM keypair. Returns the
-/// introduction and the KEM secret it was sealed with.
+/// Open a sealed INTRODUCE with the service's KEM keypair, under the pair
+/// the cell names (already checked against the service's policy). Returns
+/// the introduction and the KEM secret it was sealed with.
 pub fn parse_introduce_payload(
     data: &[u8],
     service_kem: &crate::identity::KemKeypair,
     service_id: &tarnet_api::types::ServiceId,
+    suite: Choice,
 ) -> Result<(Introduction, [u8; 32])> {
     let ct_len = data
         .get(..2)
         .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
         .ok_or_else(|| Error::Wire("INTRODUCE payload too short".into()))?;
-    if data.len() < 2 + ct_len + 24 + 16 {
+    if data.len() < 2 + ct_len + 16 {
         return Err(Error::Wire("INTRODUCE payload truncated".into()));
     }
     let kem_ct = &data[2..2 + ct_len];
-    let nonce = &data[2 + ct_len..2 + ct_len + 24];
-    let sealed = &data[2 + ct_len + 24..];
+    let sealed = &data[2 + ct_len..];
     let shared = service_kem
-        .decapsulate(kem_ct)
+        .decapsulate(kem_ct, suite.hash)
         .map_err(|e| Error::Crypto(format!("INTRODUCE KEM decapsulate failed: {}", e)))?;
     let shared = Zeroizing::new(shared);
-    let enc_key = Zeroizing::new(kdf(&shared, "tarnet introduce enc"));
-    let plaintext = XChaCha20Poly1305::new((&*enc_key).into())
-        .decrypt(
-            nonce.into(),
-            Payload {
-                msg: sealed,
-                aad: &introduce_aad(service_id, kem_ct),
-            },
-        )
-        .map_err(|_| Error::Crypto("INTRODUCE AEAD decryption failed".into()))?;
+    let enc_key = suite.hash.kdf("tarnet introduce v3 enc", &[&*shared]);
+    let plaintext = Zeroizing::new(
+        suite
+            .cipher
+            .open(&enc_key, &ZERO_NONCE, &introduce_aad(service_id, suite, kem_ct), sealed)
+            .ok_or_else(|| Error::Crypto("INTRODUCE AEAD decryption failed".into()))?,
+    );
     Ok((Introduction::from_plaintext(&plaintext)?, *shared))
 }
 
 /// The INTRODUCE relay-cell payload: `service_id(32) || ext_len(u16) || ext
-/// || sealed`. The intro point reads the service id to pick the service's
-/// circuit; `ext` carries typed extensions (none defined yet; unknown ones
-/// are ignored), so proof-of-work can be added without a break.
+/// || hash(u16) || cipher(u16) || sealed`. The intro point reads the service
+/// id to pick the service's circuit; `ext` carries typed extensions for the
+/// intro point (none defined yet; unknown ones are ignored), so
+/// proof-of-work can be added without a break. `hash` and `cipher` are the
+/// client's pick from the service's intro record, bound by the seal's AAD.
 pub fn build_introduce_cell(
     service_id: &tarnet_api::types::ServiceId,
     ext: &[u8],
+    suite: Choice,
     sealed: &[u8],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(34 + ext.len() + sealed.len());
+    let mut out = Vec::with_capacity(38 + ext.len() + sealed.len());
     out.extend_from_slice(service_id.as_bytes());
     out.extend_from_slice(&(ext.len() as u16).to_be_bytes());
     out.extend_from_slice(ext);
+    out.extend_from_slice(&suite.to_bytes());
     out.extend_from_slice(sealed);
     out
 }
 
-/// Parse an INTRODUCE relay-cell payload: `(service_id, ext, sealed)`.
-pub fn parse_introduce_cell(data: &[u8]) -> Result<(tarnet_api::types::ServiceId, &[u8], &[u8])> {
+/// A parsed INTRODUCE cell. `hash` and `cipher` are raw ids: the service
+/// checks them against its own policy.
+pub struct IntroduceCell<'a> {
+    pub service_id: tarnet_api::types::ServiceId,
+    pub ext: &'a [u8],
+    pub hash: u16,
+    pub cipher: u16,
+    pub sealed: &'a [u8],
+}
+
+/// Parse an INTRODUCE relay-cell payload.
+pub fn parse_introduce_cell(data: &[u8]) -> Result<IntroduceCell<'_>> {
     let short = || Error::Wire("INTRODUCE cell too short".into());
     let sid: [u8; 32] = data.get(..32).ok_or_else(short)?.try_into().unwrap();
     let ext_len = data
@@ -1731,7 +1821,14 @@ pub fn parse_introduce_cell(data: &[u8]) -> Result<(tarnet_api::types::ServiceId
         .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
         .ok_or_else(short)?;
     let ext = data.get(34..34 + ext_len).ok_or_else(short)?;
-    Ok((tarnet_api::types::ServiceId(sid), ext, &data[34 + ext_len..]))
+    let pair = data.get(34 + ext_len..38 + ext_len).ok_or_else(short)?;
+    Ok(IntroduceCell {
+        service_id: tarnet_api::types::ServiceId(sid),
+        ext,
+        hash: u16::from_be_bytes([pair[0], pair[1]]),
+        cipher: u16::from_be_bytes([pair[2], pair[3]]),
+        sealed: &data[38 + ext_len..],
+    })
 }
 
 /// End-to-end keys of a rendezvous, in the client's orientation, and the
@@ -1739,26 +1836,25 @@ pub fn parse_introduce_cell(data: &[u8]) -> Result<(tarnet_api::types::ServiceId
 /// secret (authenticates the service) with the service's answer to the
 /// client's ephemeral key (forward secrecy).
 pub fn rendezvous_keys(
+    suite: Choice,
     static_secret: &[u8; 32],
     eph_secret: &[u8; 32],
     sealed: &[u8],
     kem_ct: &[u8],
 ) -> (HopKey, [u8; 16], [u8; 32]) {
-    let mut h = blake3::Hasher::new_derive_key("tarnet rendezvous transcript v1");
-    h.update(&(sealed.len() as u32).to_be_bytes());
-    h.update(sealed);
-    h.update(&(kem_ct.len() as u32).to_be_bytes());
-    h.update(kem_ct);
-    let transcript = *h.finalize().as_bytes();
-    let mut material = Zeroizing::new(Vec::with_capacity(96));
-    material.extend_from_slice(static_secret);
-    material.extend_from_slice(eph_secret);
-    material.extend_from_slice(&transcript);
-    let secret = Zeroizing::new(blake3::derive_key("tarnet rendezvous secret v1", &material));
-    let confirm_key = Zeroizing::new(blake3::derive_key("tarnet rendezvous confirm v1", &*secret));
+    // The transcript binds client proofs: `H`, with the pair in it.
+    let mut raw = Vec::with_capacity(12 + sealed.len() + kem_ct.len());
+    raw.extend_from_slice(&suite.to_bytes());
+    for field in [sealed, kem_ct] {
+        raw.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        raw.extend_from_slice(field);
+    }
+    let transcript = transcript_hash("tarnet rendezvous transcript v2", &raw);
+    let secret = suite.hash.kdf("tarnet rendezvous secret v2", &[static_secret, eph_secret, &transcript]);
+    let confirm_key = suite.hash.kdf("tarnet rendezvous confirm key v2", &[&*secret]);
     (
-        HopKey::derive(&secret, &transcript),
-        mac_16(&confirm_key, &[&transcript]),
+        HopKey::derive(suite, &secret, &transcript),
+        suite.hash.mac16(&confirm_key, "tarnet rendezvous confirm v2", &[&transcript]),
         transcript,
     )
 }
@@ -1767,27 +1863,37 @@ pub fn rendezvous_keys(
 // End-to-end layer rekey
 // ---------------------------------------------------------------------------
 
-/// Payload of `LayerRekey` and `LayerRekeyed`: `generation(u32) || kem`,
-/// the initiator's ephemeral KEM key or the responder's ciphertext. Sent
-/// sealed in the innermost layer, which authenticates both ends.
+/// Payload of `LayerRekey` and `LayerRekeyed`: `generation(u32) ||
+/// kem_algo(u8) || kem_len(u16) || kem || ext`, the initiator's ephemeral
+/// KEM key or the responder's ciphertext under KEM `kem_algo`. Sent sealed
+/// in the innermost layer, which authenticates both ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayerRekeyMsg {
     pub generation: u32,
+    pub kem_algo: u8,
     pub kem: Vec<u8>,
+    pub ext: Ext,
 }
 
 impl LayerRekeyMsg {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = self.generation.to_be_bytes().to_vec();
+        buf.push(self.kem_algo);
+        buf.extend_from_slice(&(self.kem.len() as u16).to_be_bytes());
         buf.extend_from_slice(&self.kem);
+        self.ext.encode(&mut buf);
         buf
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         let mut r = crate::codec::Reader::new(data);
         let generation = r.read_u32()?;
-        let kem = r.read_bytes(r.remaining())?;
-        Ok(Self { generation, kem })
+        let kem_algo = r.read_u8()?;
+        let len = r.read_u16()? as usize;
+        let kem = r.read_bytes(len)?;
+        let ext = r.read_ext(&[])?;
+        r.finish()?;
+        Ok(Self { generation, kem_algo, kem, ext })
     }
 }
 
@@ -1795,21 +1901,22 @@ impl LayerRekeyMsg {
 /// rekeys chain from. Chaining binds every generation to the circuit's
 /// original handshake.
 pub fn layer_rekey_keys(
+    suite: Choice,
     secret: &[u8; 32],
     chain: &[u8; 32],
     generation: u32,
     pk: &[u8],
     ct: &[u8],
 ) -> (HopKey, [u8; 32]) {
-    let mut h = blake3::Hasher::new_derive_key("tarnet layer rekey transcript v2");
-    h.update(chain);
-    h.update(&generation.to_be_bytes());
-    h.update(&(pk.len() as u32).to_be_bytes());
-    h.update(pk);
-    h.update(&(ct.len() as u32).to_be_bytes());
-    h.update(ct);
-    let transcript = *h.finalize().as_bytes();
-    (HopKey::derive(secret, &transcript), transcript)
+    let mut raw = Vec::with_capacity(48 + pk.len() + ct.len());
+    raw.extend_from_slice(chain);
+    raw.extend_from_slice(&generation.to_be_bytes());
+    for field in [pk, ct] {
+        raw.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        raw.extend_from_slice(field);
+    }
+    let transcript = transcript_hash("tarnet layer rekey transcript v3", &raw);
+    (HopKey::derive(suite, secret, &transcript), transcript)
 }
 
 /// A responder's answer to one generation, resent when REKEY is.
@@ -1877,8 +1984,9 @@ impl LayerRekeyState {
     /// time a generation is seen, the new keys in the initiator's
     /// orientation, to stage. `chain` is the hash to chain from when no
     /// rekey happened yet.
-    pub fn respond(&mut self, chain: [u8; 32], msg: &LayerRekeyMsg) -> Result<(Vec<u8>, Option<HopKey>)> {
-        let request = *blake3::hash(&msg.kem).as_bytes();
+    /// `suite` is the layer's pair; the new keys keep it.
+    pub fn respond(&mut self, suite: Choice, chain: [u8; 32], msg: &LayerRekeyMsg) -> Result<(Vec<u8>, Option<HopKey>)> {
+        let request = tarnet_api::bundle::h("tarnet local layer rekey request", &[&[msg.kem_algo], &msg.kem]);
         if let Some(reply) = &self.reply {
             if reply.generation == msg.generation {
                 if reply.request != request {
@@ -1886,7 +1994,9 @@ impl LayerRekeyState {
                 }
                 let answer = LayerRekeyMsg {
                     generation: msg.generation,
+                    kem_algo: msg.kem_algo,
                     kem: reply.ct.clone(),
+                    ext: Ext::new(),
                 };
                 return Ok((answer.to_bytes(), None));
             }
@@ -1897,11 +2007,11 @@ impl LayerRekeyState {
                 msg.generation, self.generation
             )));
         }
-        let (secret, ct) =
-            crate::key_exchange::kex_accept(tarnet_api::types::KemAlgo::MlKem1024P521, &msg.kem)?;
+        let algo = tarnet_api::types::KemAlgo::from_u8(msg.kem_algo).map_err(|e| Error::Protocol(e.into()))?;
+        let (secret, ct) = crate::key_exchange::kex_accept(algo, &msg.kem, suite.hash)?;
         let secret = Zeroizing::new(secret);
         let chain = self.chain.unwrap_or(chain);
-        let (keys, next) = layer_rekey_keys(&secret, &chain, msg.generation, &msg.kem, &ct);
+        let (keys, next) = layer_rekey_keys(suite, &secret, &chain, msg.generation, &msg.kem, &ct);
         self.generation = msg.generation;
         self.chain = Some(next);
         self.installed_at = Some(Instant::now());
@@ -1912,7 +2022,9 @@ impl LayerRekeyState {
         });
         let answer = LayerRekeyMsg {
             generation: msg.generation,
+            kem_algo: msg.kem_algo,
             kem: ct,
+            ext: Ext::new(),
         };
         Ok((answer.to_bytes(), Some(keys)))
     }
@@ -1923,20 +2035,20 @@ impl LayerRekeyState {
         let offer = self
             .offer
             .get_or_insert_with(|| {
-                std::sync::Arc::new(crate::key_exchange::KexOffer::new(
-                    tarnet_api::types::KemAlgo::MlKem1024P521,
-                ))
+                std::sync::Arc::new(crate::key_exchange::KexOffer::new(crate::suite::policy().preferred_kem()))
             })
             .clone();
         LayerRekeyMsg {
             generation: self.generation + 1,
+            kem_algo: offer.algo_byte(),
             kem: offer.pubkey_bytes(),
+            ext: Ext::new(),
         }
     }
 
     /// Initiator: finish the pending generation with the responder's answer.
     /// Returns the new keys to install with [`OnionLayers::rekey_last`].
-    pub fn complete(&mut self, chain: [u8; 32], answer: &LayerRekeyMsg) -> Result<HopKey> {
+    pub fn complete(&mut self, suite: Choice, chain: [u8; 32], answer: &LayerRekeyMsg) -> Result<HopKey> {
         let offer = self
             .offer
             .as_ref()
@@ -1944,10 +2056,13 @@ impl LayerRekeyState {
         if answer.generation != self.generation + 1 {
             return Err(Error::Protocol("stale layer rekey answer".into()));
         }
-        let secret = Zeroizing::new(offer.complete(&answer.kem)?);
+        if answer.kem_algo != offer.algo_byte() {
+            return Err(Error::Protocol("layer rekey answer under another KEM".into()));
+        }
+        let secret = Zeroizing::new(offer.complete(&answer.kem, suite.hash)?);
         let pk = offer.pubkey_bytes();
         let chain = self.chain.unwrap_or(chain);
-        let (keys, next) = layer_rekey_keys(&secret, &chain, answer.generation, &pk, &answer.kem);
+        let (keys, next) = layer_rekey_keys(suite, &secret, &chain, answer.generation, &pk, &answer.kem);
         self.generation = answer.generation;
         self.chain = Some(next);
         self.installed_at = Some(Instant::now());
@@ -2008,41 +2123,53 @@ pub fn parse_rendezvous_establish_payload(data: &[u8]) -> Result<[u8; 32]> {
     parse_rendezvous_cookie_payload(data, "RENDEZVOUS_ESTABLISH")
 }
 
-/// RENDEZVOUS_JOIN payload: cookie(32)
+/// RENDEZVOUS_JOIN payload: `cookie(32) || join_len(u16) || join || ext`.
 pub fn build_rendezvous_join_payload(cookie: &[u8; 32], join: &[u8]) -> Vec<u8> {
     let mut out = cookie.to_vec();
+    out.extend_from_slice(&u16::try_from(join.len()).expect("join too long").to_be_bytes());
     out.extend_from_slice(join);
+    Ext::new().encode(&mut out);
     out
 }
 
 /// Parse a RENDEZVOUS_JOIN payload: `(cookie, join)`.
 pub fn parse_rendezvous_join_payload(data: &[u8]) -> Result<([u8; 32], &[u8])> {
     let cookie = parse_rendezvous_cookie_payload(data, "RENDEZVOUS_JOIN")?;
-    Ok((cookie, &data[32..]))
+    let short = || Error::Wire("RENDEZVOUS_JOIN payload too short".into());
+    let len = data.get(32..34).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize).ok_or_else(short)?;
+    let join = data.get(34..34 + len).ok_or_else(short)?;
+    let (_, rest) = Ext::decode(&data[34 + len..], &[]).map_err(|e| Error::Wire(e.to_string()))?;
+    if !rest.is_empty() {
+        return Err(Error::Wire("trailing bytes after RENDEZVOUS_JOIN".into()));
+    }
+    Ok((cookie, join))
 }
 
 /// What a service signs to register at an intro point: bound to the intro
 /// point and to the circuit's handshake with it, so the signature can't be
-/// replayed elsewhere.
-pub fn intro_register_message(intro_point: &PeerId, transcript: &[u8; 32]) -> Vec<u8> {
-    let mut msg = b"tarnet intro register v1".to_vec();
+/// replayed elsewhere, and covering the registration's extensions.
+pub fn intro_register_message(intro_point: &PeerId, transcript: &[u8; 32], ext: &Ext) -> Vec<u8> {
+    let mut msg = b"tarnet intro register v2".to_vec();
     msg.extend_from_slice(intro_point.as_bytes());
     msg.extend_from_slice(transcript);
+    ext.encode(&mut msg);
     msg
 }
 
 /// INTRO_REGISTER payload:
-/// `service_id(32) || pk_len(u16) || signing_pk || sig_len(u16) || sig`.
+/// `service_id(32) || pk_len(u16) || signing_pk || sig_len(u16) || sig || ext`.
 pub fn build_intro_register_payload(
     service_id: &tarnet_api::types::ServiceId,
     signing_pk: &[u8],
     sig: &[u8],
+    ext: &Ext,
 ) -> Vec<u8> {
     let mut out = service_id.as_bytes().to_vec();
     for field in [signing_pk, sig] {
         out.extend_from_slice(&(field.len() as u16).to_be_bytes());
         out.extend_from_slice(field);
     }
+    ext.encode(&mut out);
     out
 }
 
@@ -2069,13 +2196,17 @@ pub fn verify_intro_register(
     };
     let pk = field()?;
     let sig = field()?;
+    let (ext, rest) = Ext::decode(&data[at..], &[]).map_err(|e| Error::Wire(e.to_string()))?;
+    if !rest.is_empty() {
+        return Err(Error::Wire("trailing bytes after INTRO_REGISTER".into()));
+    }
     let service_id = tarnet_api::types::ServiceId(sid);
     crate::identity::require_signed(
         certs,
         crate::identity::SignedBy::Service(&service_id),
         None,
         pk,
-        &intro_register_message(intro_point, transcript),
+        &intro_register_message(intro_point, transcript, &ext),
         sig,
         "INTRO_REGISTER not signed by the service",
     )?;
@@ -2127,6 +2258,44 @@ mod tests {
         let payload = build_stream_begin_payload(&sid, ReliableOrdered, "ssh", b"proof");
         let (s, m, p, auth) = parse_stream_begin_payload(&payload).unwrap();
         assert_eq!((s, m, p.as_str(), auth.as_slice()), (sid, ReliableOrdered, "ssh", &b"proof"[..]));
+        // Exact: trailing junk is refused.
+        let mut junk = payload.clone();
+        junk.push(0);
+        assert!(parse_stream_begin_payload(&junk).is_err());
+        // A later release's extension: ignored unless critical.
+        let ext_at = payload.len() - 1;
+        let with = |ty: u16| {
+            let mut e = Ext::new();
+            e.set(ty, vec![1, 2]);
+            let mut p = payload[..ext_at].to_vec();
+            e.encode(&mut p);
+            p
+        };
+        assert!(parse_stream_begin_payload(&with(0x0007)).is_ok());
+        assert!(parse_stream_begin_payload(&with(0x8007)).is_err());
+    }
+
+    #[test]
+    fn intro_register_signs_its_extensions_and_join_is_exact() {
+        let service = crate::identity::Keypair::generate_throwaway();
+        let sid = service.identity.service_id();
+        let intro = pid(4);
+        let mut ext = Ext::new();
+        ext.set(0x0003, b"later".to_vec());
+        let sig = service.sign(&intro_register_message(&intro, &[6; 32], &ext));
+        let pk = service.identity.signing.signing_pubkey_bytes();
+        let payload = build_intro_register_payload(&sid, &pk, &sig, &ext);
+        let certs = crate::identity::CertStore::new();
+        assert_eq!(verify_intro_register(&certs, &payload, &intro, &[6; 32]).unwrap(), sid);
+        // Stripping the extension breaks the signature.
+        let stripped = build_intro_register_payload(&sid, &pk, &sig, &Ext::new());
+        assert!(verify_intro_register(&certs, &stripped, &intro, &[6; 32]).is_err());
+
+        let join = build_rendezvous_join_payload(&[1; 32], b"sealed join");
+        assert_eq!(parse_rendezvous_join_payload(&join).unwrap(), ([1; 32], &b"sealed join"[..]));
+        let mut junk = join.clone();
+        junk.push(0);
+        assert!(parse_rendezvous_join_payload(&junk).is_err());
     }
 
     use super::*;
@@ -2319,32 +2488,41 @@ mod tests {
     }
 
     fn request(dest: PeerId, hints: Vec<PeerId>) -> CreateRequest {
-        CreateRequest {
-            kem_algo: 0x02,
-            eph_pk: vec![0xBB; 1216],
-            destination: dest,
-            hints,
-        }
+        CreateRequest::new(SuitePolicy::default().preferred(), 0x02, vec![0xBB; 1216], dest, hints)
     }
 
     #[test]
     fn create_request_roundtrip() {
-        let req = request(pid(7), vec![pid(1), pid(2), pid(3)]);
+        let mut req = request(pid(7), vec![pid(1), pid(2), pid(3)]);
+        req.ext.set(9, b"later".to_vec());
         let bytes = req.to_bytes();
         assert_eq!(CreateRequest::from_bytes(&bytes).unwrap(), req);
         assert!(CreateRequest::from_bytes(&bytes[..bytes.len() - 1]).is_err());
-        let mut other_version = bytes;
+        let mut other_version = bytes.clone();
         other_version[0] = CELL_CRYPTO_VERSION - 1;
         assert!(CreateRequest::from_bytes(&other_version).is_err());
+        // Flags: low bits refused until defined, high bits ignored.
+        let mut flags = bytes.clone();
+        flags[5] = 0x01;
+        assert!(CreateRequest::from_bytes(&flags).is_err());
+        flags[5] = 0x80;
+        assert!(CreateRequest::from_bytes(&flags).is_ok());
+        // The pair is checked against policy, not by the decoder.
+        let mut unknown = request(pid(7), vec![]);
+        unknown.cipher = 0x7777;
+        let parsed = CreateRequest::from_bytes(&unknown.to_bytes()).unwrap();
+        assert_eq!(parsed.suite(&SuitePolicy::default()), None);
     }
 
     fn answer(kp: &crate::identity::Keypair, req: &CreateRequest) -> CreatedReply {
         let kem_ct = vec![0xDD; 1120];
-        let sig = kp.sign(&created_signed_message(&req.transcript(&kem_ct)));
+        let ext = Ext::new();
+        let sig = kp.sign(&created_signed_message(&req.raw_transcript(&kem_ct, &ext)));
         CreatedReply {
             kem_ct,
             signing_pk: kp.identity.signing.signing_pubkey_bytes(),
             sig,
+            ext,
         }
     }
 
@@ -2355,7 +2533,18 @@ mod tests {
         let reply = answer(&dest, &req);
         let parsed = CreatedReply::from_bytes(&reply.to_bytes()).unwrap();
         assert_eq!(parsed, reply);
-        assert_eq!(parsed.verify(&req).unwrap(), req.transcript(&reply.kem_ct));
+        assert_eq!(
+            parsed.verify(&req).unwrap(),
+            transcript_hash(CREATE_TRANSCRIPT, &req.raw_transcript(&reply.kem_ct, &reply.ext))
+        );
+        // A relay rewriting the initiator's pick.
+        let mut repicked = req.clone();
+        repicked.cipher = crate::suite::CipherId::Serpent.as_u16();
+        assert!(reply.verify(&repicked).is_err());
+        // A relay adding an extension to the reply.
+        let mut extended = reply.clone();
+        extended.ext.set(3, vec![1]);
+        assert!(extended.verify(&req).is_err());
 
         // A relay on the way answering for the destination.
         let relay = crate::identity::Keypair::generate();
@@ -2491,7 +2680,7 @@ mod tests {
     #[test]
     fn repair_can_reach_the_hop_before_an_added_inner_layer() {
         let first_hop = pid(1);
-        let hop = HopKey::derive(&[3; 32], &[4; 32]);
+        let hop = HopKey::derive(SuitePolicy::default().preferred(), &[3; 32], &[4; 32]);
         let mut circuit = OutboundCircuit::new(
             first_hop, 7, OnionLayers::new(vec![hop.clone()]), vec![first_hop], CircuitState::Ready,
         );
@@ -2499,12 +2688,12 @@ mod tests {
         join.command = RelayCellCommand::RendezvousJoin;
         let pieces = join.pieces().unwrap();
         circuit.send_relay_message(&join).unwrap();
-        circuit.layers.push(HopKey::derive(&[5; 32], &[6; 32]));
+        circuit.layers.push(HopKey::derive(SuitePolicy::default().preferred(), &[5; 32], &[6; 32]));
 
         let repair = RelayCell {
             command: RelayCellCommand::Repair,
             stream_id: 0,
-            data: repair_payload(pieces_slot(&pieces).unwrap(), 1),
+            data: repair_payload(pieces_slot(&pieces).unwrap(), { let mut h = [0u8; 32]; h[0] = 0x80; h }),
         };
         let reply = seal_outward(&mut hop.backward.clone(), 0, &repair.to_cell());
         let (origin, decoded) = circuit.recv_relay_message(&reply).unwrap();
@@ -2535,7 +2724,9 @@ mod tests {
         let RepairStep::Ask(payload) = a.repair(&watcher, t0 + gap, gap, retry) else { panic!("should ask") };
         let (asked, have) = parse_repair(&payload).unwrap();
         assert_eq!(asked, slot);
-        assert_eq!(have, 0b101);
+        let mut expected = [0u8; 32];
+        expected[0] = 0b1010_0000; // pieces 0 and 2
+        assert_eq!(have, expected);
         // The next ask waits for the answer to cross the circuit.
         assert_eq!(a.repair(&watcher, t0 + gap, gap, retry), RepairStep::Wait(t0 + gap + retry));
 
@@ -2573,14 +2764,14 @@ mod tests {
         assert_eq!(asks, MAX_RELAY_REPAIRS as usize);
         let mut sent = SentRelay::<()>::default();
         sent.record((), &pieces, t0);
-        let answered = (0..100).filter(|_| !sent.missing((), slot, 0, t0).is_empty()).count();
+        let answered = (0..100).filter(|_| !sent.missing((), slot, [0; 32], t0).is_empty()).count();
         assert_eq!(answered, MAX_REPAIRS_ANSWERED);
         // Nothing is kept for a single-cell message, or past its lifetime.
         let (_, one) = pieces_of(10, 1);
         sent.record((), &one, t0);
         let mut fresh = SentRelay::<()>::default();
         fresh.record((), &pieces, t0);
-        assert!(fresh.missing((), slot, 0, t0 + SENT_RELAY_TTL).is_empty());
+        assert!(fresh.missing((), slot, [0; 32], t0 + SENT_RELAY_TTL).is_empty());
     }
 
     #[test]
@@ -2639,6 +2830,31 @@ mod tests {
         assert_eq!(a.partials.len(), MAX_PARTIAL_RELAY_MESSAGES);
         // A stray continuation alone starts a bounded partial too.
         assert!(a.order.len() == a.partials.len());
+    }
+
+    #[test]
+    fn largest_relay_message_reassembles_and_repairs_every_piece() {
+        let (cell, pieces) = pieces_of(RELAY_MESSAGE_MAX, 0);
+        assert_eq!(pieces.len(), MAX_PIECES);
+        assert!(pieces.len() > 64, "past the old 64-piece bitmap");
+        // Every piece but the first and the last two arrives.
+        let t0 = Instant::now();
+        let mut a = RelayAssembler::default();
+        let n = pieces.len();
+        for p in &pieces[1..n - 2] {
+            assert!(a.push_at(p.clone(), t0).is_none());
+        }
+        let have = a.partials.values().next().unwrap().have();
+        let mut sent = SentRelay::<()>::default();
+        sent.record((), &pieces, t0);
+        let resend = sent.missing((), pieces_slot(&pieces).unwrap(), have, t0);
+        assert_eq!(resend, vec![pieces[0].clone(), pieces[n - 2].clone(), pieces[n - 1].clone()]);
+        let mut out = None;
+        for p in resend {
+            out = a.push_at(p, t0);
+        }
+        assert_eq!(out.unwrap().data, cell.data);
+        assert!(a.is_empty());
     }
 
     #[test]

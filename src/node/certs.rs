@@ -372,7 +372,7 @@ impl Node {
         }
         let (_, sequence) = self.zone_signing_snapshot(&sid).await;
         let descriptor = crate::dht::VerifiedRecord::new_zone_key(kp, sequence, ttl);
-        match self.dht_publish_tns_batch(&sid, vec![descriptor]).await {
+        match self.dht_publish_tns_batch(&sid, descriptor).await {
             Ok(()) => self.note_cert_published(kp).await,
             Err(e) => log::debug!("publishing the certificate of {:?} failed: {}", sid, e),
         }

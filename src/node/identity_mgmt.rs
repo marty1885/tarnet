@@ -422,6 +422,8 @@ impl Node {
                 | capabilities::TUNNEL
                 | self.landmark_capabilities().await,
             signaling_secret: self.signaling_secret,
+            offer: crate::suite::policy().offer(),
+            ext: tarnet_api::ext::Ext::new(),
             transports,
             introducers,
             global_addresses: global_addrs,
@@ -545,27 +547,30 @@ impl Node {
     }
 
     /// Decapsulate a hybrid KEM ciphertext to `sid`'s static key. The secret
-    /// leaves only through a KDF bound to `context`.
+    /// leaves only through a KDF bound to `context`:
+    /// `hash("tarnet app kem v3", len(context)(u16) || context || ss)`, with
+    /// `hash` also combining the KEM's secrets. A hash our policy refuses is
+    /// refused.
     pub async fn identity_kem_decap(
         &self,
         sid: &tarnet_api::types::ServiceId,
+        hash: crate::suite::HashId,
         context: &[u8],
         ciphertext: &[u8],
     ) -> Result<[u8; 32]> {
+        use crate::suite::HashOps as _;
+        if !crate::suite::policy().hashes().contains(&hash) {
+            return Err(Error::Crypto(format!("hash {} is refused by policy", hash.name())));
+        }
+        let len = u16::try_from(context.len()).map_err(|_| Error::Protocol("KEM context too long".into()))?;
         let kp = self.identity_keypair(sid).await?;
         let ss = zeroize::Zeroizing::new(
             kp.identity
                 .kem
-                .decapsulate(ciphertext)
+                .decapsulate(ciphertext, hash)
                 .map_err(|e| Error::Crypto(e.into()))?,
         );
-        let len = u16::try_from(context.len()).map_err(|_| Error::Protocol("KEM context too long".into()))?;
-        Ok(blake3::Hasher::new_derive_key("tarnet app kem v2")
-            .update(&len.to_be_bytes())
-            .update(context)
-            .update(&*ss)
-            .finalize()
-            .into())
+        Ok(*hash.kdf("tarnet app kem v3", &[&len.to_be_bytes(), context, &*ss]))
     }
 
     /// `sid`'s static hybrid KEM public key.

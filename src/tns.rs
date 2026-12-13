@@ -11,8 +11,6 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::XChaCha20Poly1305;
 use futures_util::StreamExt;
 use rand::RngCore;
 
@@ -187,14 +185,11 @@ impl TnsCache {
         true
     }
 }
-/// Context string for record encryption key derivation.
-const TNS_RECORD_ENC_LABEL: &str = "tarnet tns record enc";
 /// Domain separator for the inner master signature that authenticates a record
 /// set to its namespace owner.
-const TNS_RECORD_DOMAIN: &[u8] = b"tarnet tns record v1";
+const TNS_RECORD_DOMAIN: &[u8] = b"tarnet tns record v2";
 /// Version byte for the authenticity bundle wire format.
-const TNS_BUNDLE_VERSION: u8 = 1;
-const TNS_TAG_SIZE: usize = 16;
+const TNS_BUNDLE_VERSION: u8 = 2;
 
 // Wire tags
 const TAG_IDENTITY: u8 = 0;
@@ -256,6 +251,7 @@ pub fn tns_record_to_bytes(record: &TnsRecord) -> Vec<u8> {
             relay_peer_id,
             kem_algo,
             kem_pubkey,
+            offer,
         } => {
             buf.push(TAG_INTRO_POINT);
             buf.extend_from_slice(relay_peer_id.as_bytes());
@@ -263,6 +259,7 @@ pub fn tns_record_to_bytes(record: &TnsRecord) -> Vec<u8> {
             let pk_len = kem_pubkey.len() as u16;
             buf.extend_from_slice(&pk_len.to_be_bytes());
             buf.extend_from_slice(kem_pubkey);
+            offer.encode(&mut buf);
         }
         TnsRecord::Peer {
             signing_algo,
@@ -352,13 +349,17 @@ pub fn tns_record_from_bytes(data: &[u8]) -> Result<(TnsRecord, usize)> {
                 return Err(Error::Wire("TNSIntroPoint: KEM pubkey truncated".into()));
             }
             let kem_pubkey = rest[35..35 + pk_len].to_vec();
+            let (offer, after) = tarnet_api::suite::Offer::decode(&rest[35 + pk_len..])
+                .map_err(|e| Error::Wire(format!("TNSIntroPoint: {e}")))?;
+            let offer_len = rest.len() - 35 - pk_len - after.len();
             Ok((
                 TnsRecord::IntroductionPoint {
                     relay_peer_id: PeerId(relay),
                     kem_algo,
                     kem_pubkey,
+                    offer,
                 },
-                1 + 32 + 1 + 2 + pk_len,
+                1 + 32 + 1 + 2 + pk_len + offer_len,
             ))
         }
         TAG_PEER => {
@@ -428,64 +429,73 @@ pub fn tns_record_from_bytes(data: &[u8]) -> Result<(TnsRecord, usize)> {
 
 // ── Record Set Serialization ──
 
-/// Serialize a record set: u16 count || record_1 || record_2 || ...
+/// Tag bit marking a record a reader must understand: a set holding a
+/// critical record of an unknown kind is refused rather than used without it.
+const TAG_CRITICAL: u8 = 0x80;
+
+/// Serialize a record set: `count(u16) || (tag(u8) || len(u16) || body)*`.
+///
+/// Each record is framed with its length, so a reader skips kinds it doesn't
+/// know (unless the tag is critical) and ignores bytes a newer writer
+/// appended to a body it does know. Adding a record kind or a field is then
+/// not a break for older resolvers.
 pub fn serialize_record_set(records: &[TnsRecord]) -> Vec<u8> {
     let mut buf = Vec::new();
     buf.extend_from_slice(&(records.len() as u16).to_be_bytes());
     for record in records {
-        buf.extend_from_slice(&tns_record_to_bytes(record));
+        let bytes = tns_record_to_bytes(record);
+        let (tag, body) = bytes.split_first().expect("a record has a tag");
+        buf.push(*tag);
+        buf.extend_from_slice(&u16::try_from(body.len()).expect("record body fits u16").to_be_bytes());
+        buf.extend_from_slice(body);
     }
     buf
 }
 
-/// Deserialize a record set.
+/// Deserialize a record set, skipping records of kinds this build doesn't
+/// know. A critical record of an unknown kind refuses the whole set.
 pub fn deserialize_record_set(data: &[u8]) -> Result<Vec<TnsRecord>> {
-    if data.len() < 2 {
-        return Err(Error::Wire("TNSrecord set: too short".into()));
-    }
-    let count = u16::from_be_bytes([data[0], data[1]]) as usize;
-    // Cap by the bytes present, not the claimed count (each record is >= 1 byte).
-    let mut records = Vec::with_capacity(count.min(data.len() - 2));
-    let mut offset = 2;
+    let mut r = crate::codec::Reader::new(data);
+    let count = r.read_u16()? as usize;
+    // Cap by the bytes present, not the claimed count (each record is >= 3 bytes).
+    let mut records = Vec::with_capacity(count.min(data.len() / 3));
     for _ in 0..count {
-        let (record, consumed) = tns_record_from_bytes(&data[offset..])?;
-        records.push(record);
-        offset += consumed;
+        let tag = r.read_u8()?;
+        let len = r.read_u16()? as usize;
+        let body = r.read_bytes(len)?;
+        let mut framed = Vec::with_capacity(1 + len);
+        framed.push(tag);
+        framed.extend_from_slice(&body);
+        match tns_record_from_bytes(&framed) {
+            // A newer writer may have appended fields: the frame says where
+            // the record ends.
+            Ok((record, consumed)) if consumed <= framed.len() => records.push(record),
+            Ok(_) => return Err(Error::Wire("TNS record overruns its frame".into())),
+            Err(_) if !is_known_tag(tag) && tag & TAG_CRITICAL == 0 => {}
+            Err(e) => return Err(e),
+        }
     }
-    if offset != data.len() {
-        return Err(Error::Wire("trailing bytes in TNS record set".into()));
-    }
+    r.finish()?;
     Ok(records)
+}
+
+fn is_known_tag(tag: u8) -> bool {
+    matches!(
+        tag,
+        TAG_IDENTITY | TAG_ZONE | TAG_CONTENT_REF | TAG_TEXT | TAG_ALIAS | TAG_INTRO_POINT | TAG_PEER | TAG_SERVICE | TAG_VHOST
+    )
 }
 
 // ── Key Derivation ──
 
-/// Legacy shared-namespace lookup used by closed resource pools.
-/// Published TNS labels use `label_lookup_keys` and blinded keys instead.
+/// Shared-namespace location used by closed resource pools: a name every
+/// member computes alone, so `H`. Published TNS labels use
+/// `label_lookup_keys` and blinded keys instead.
 pub fn tns_dht_key(zone: &ServiceId, label: &str) -> DhtId {
-    let mut out = [0u8; 64];
-    blake3::Hasher::new()
-        .update(zone.as_bytes())
-        .update(label.as_bytes())
-        .finalize_xof()
-        .fill(&mut out);
-    DhtId(out)
-}
-
-/// Derive a 256-bit key from a context string, zone public key, and label.
-fn derive_tns_key(context: &str, zone: &ServiceId, label: &str) -> [u8; 32] {
-    blake3::derive_key(context, &{
-        let mut buf = Vec::with_capacity(32 + label.len());
-        buf.extend_from_slice(zone.as_bytes());
-        buf.extend_from_slice(label.as_bytes());
-        buf
-    })
-}
-
-/// Legacy shared-namespace encryption key used by resource pools.
-/// Opaque TNS publications use independent lane-bound encryption keys.
-pub fn tns_encryption_key(zone: &ServiceId, label: &str) -> [u8; 32] {
-    derive_tns_key(TNS_RECORD_ENC_LABEL, zone, label)
+    DhtId(crate::dht::h64(
+        "tarnet pool location v1",
+        &[zone.as_bytes(), &(label.len() as u16).to_be_bytes(), label.as_bytes()],
+    ))
 }
 
 /// Independent lookup locations for a published label. The zone keys must
@@ -524,45 +534,61 @@ pub(crate) fn disposable_record_key() -> Keypair {
 // anyone who knows the name derives the same key. Authentication is the inner
 // master signature (see the bundle layer below).
 
-/// Seal plaintext under the name-derived key. Returns `nonce(24) || ct+tag`.
+const POOL_SALT_LEN: usize = 32;
+
+/// The key sealing one pool record under `suite`, from the name and a fresh
+/// salt: each seal has its own key, so the zero nonce is safe.
+fn pool_seal_key(suite: crate::suite::Choice, namespace: &ServiceId, label: &str, salt: &[u8]) -> zeroize::Zeroizing<[u8; 32]> {
+    use crate::suite::HashOps as _;
+    let name_key = suite.hash.kdf(
+        "tarnet pool encryption v1",
+        &[namespace.as_bytes(), &(label.len() as u16).to_be_bytes(), label.as_bytes()],
+    );
+    suite.hash.kdf("tarnet pool seal v1", &[&*name_key, salt])
+}
+
+fn pool_seal_aad(namespace: &ServiceId, label: &str, pair: &[u8]) -> Vec<u8> {
+    tns_dht_key(namespace, label).as_bytes().iter().chain(pair).copied().collect()
+}
+
+/// Seal plaintext under the name-derived key and the publisher's preferred
+/// pair. Returns `hash(u16) || cipher(u16) || salt(32) || aead`.
 pub(crate) fn seal(namespace: &ServiceId, label: &str, plaintext: &[u8]) -> Vec<u8> {
-    let enc_key = tns_encryption_key(namespace, label);
-    let mut nonce = [0u8; 24];
-    rand::rngs::OsRng.fill_bytes(&mut nonce);
-    let cipher = XChaCha20Poly1305::new((&enc_key).into());
-    let ciphertext = cipher
-        .encrypt(
-            (&nonce).into(),
-            Payload {
-                msg: plaintext,
-                aad: b"",
-            },
-        )
-        .expect("AEAD encryption should not fail");
-    let mut blob = Vec::with_capacity(24 + ciphertext.len());
-    blob.extend_from_slice(&nonce);
-    blob.extend_from_slice(&ciphertext);
+    seal_with(crate::suite::policy().preferred(), namespace, label, plaintext)
+}
+
+pub(crate) fn seal_with(suite: crate::suite::Choice, namespace: &ServiceId, label: &str, plaintext: &[u8]) -> Vec<u8> {
+    use crate::suite::CipherOps as _;
+    let pair = suite.to_bytes();
+    let mut salt = [0u8; POOL_SALT_LEN];
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    let key = pool_seal_key(suite, namespace, label, &salt);
+    let ct = suite
+        .cipher
+        .seal(&key, &crate::suite::ZERO_NONCE, &pool_seal_aad(namespace, label, &pair), plaintext);
+    let mut blob = Vec::with_capacity(4 + POOL_SALT_LEN + ct.len());
+    blob.extend_from_slice(&pair);
+    blob.extend_from_slice(&salt);
+    blob.extend_from_slice(&ct);
     blob
 }
 
-/// Reverse of [`seal`].
+/// Reverse of [`seal`]; refuses a pair our policy refuses.
 pub(crate) fn unseal(namespace: &ServiceId, label: &str, blob: &[u8]) -> Result<Vec<u8>> {
-    if blob.len() < 24 + TNS_TAG_SIZE {
-        return Err(Error::Wire("TNS blob too short for nonce+tag".into()));
-    }
-    let nonce = &blob[..24];
-    let ciphertext_with_tag = &blob[24..];
-    let enc_key = tns_encryption_key(namespace, label);
-    let cipher = XChaCha20Poly1305::new((&enc_key).into());
-    cipher
-        .decrypt(
-            nonce.into(),
-            Payload {
-                msg: ciphertext_with_tag,
-                aad: b"",
-            },
-        )
-        .map_err(|_| Error::Crypto("TNS AEAD decryption failed".into()))
+    use crate::suite::CipherOps as _;
+    let ((hash, cipher), rest) = crate::suite::Choice::decode_raw(blob)
+        .ok_or_else(|| Error::Wire("pool record too short".into()))?;
+    let suite = crate::suite::policy()
+        .accept(hash, cipher)
+        .ok_or_else(|| Error::Crypto(format!("pool record under hash {hash:#06x}, cipher {cipher:#06x}, which we refuse")))?;
+    let (salt, ct) = rest
+        .split_at_checked(POOL_SALT_LEN)
+        .ok_or_else(|| Error::Wire("pool record too short".into()))?;
+    let key = pool_seal_key(suite, namespace, label, salt);
+    suite
+        .cipher
+        .open(&key, &crate::suite::ZERO_NONCE, &pool_seal_aad(namespace, label, &blob[..4]), ct)
+        .ok_or_else(|| Error::Crypto("pool record AEAD decryption failed".into()))
 }
 
 // ── Authenticity layer (bundle) ──
@@ -575,20 +601,22 @@ pub(crate) fn unseal(namespace: &ServiceId, label: &str, blob: &[u8]) -> Result<
 
 /// Canonical message the master signature covers. Binds namespace + label +
 /// sequence so a record can't be replayed into another name or rolled within one.
-fn bundle_signable(namespace: &ServiceId, label: &str, sequence: u64, records_ser: &[u8]) -> Vec<u8> {
-    let mut m = Vec::with_capacity(TNS_RECORD_DOMAIN.len() + 32 + 2 + label.len() + 8 + records_ser.len());
+fn bundle_signable(namespace: &ServiceId, label: &str, sequence: u64, records_ser: &[u8], ext: &tarnet_api::ext::Ext) -> Vec<u8> {
+    let mut m = Vec::with_capacity(TNS_RECORD_DOMAIN.len() + 32 + 2 + label.len() + 8 + 4 + records_ser.len() + ext.encoded_len());
     m.extend_from_slice(TNS_RECORD_DOMAIN);
     m.extend_from_slice(namespace.as_bytes());
     m.extend_from_slice(&(label.len() as u16).to_be_bytes());
     m.extend_from_slice(label.as_bytes());
     m.extend_from_slice(&sequence.to_be_bytes());
+    m.extend_from_slice(&(records_ser.len() as u32).to_be_bytes());
     m.extend_from_slice(records_ser);
+    ext.encode(&mut m);
     m
 }
 
 /// Build the self-authenticating bundle (plaintext, before [`seal`]):
 /// `ver(1) || algo(1) || pk_len(2) || master_pubkey || seq(8) || recs_len(4) ||
-///  records || sig_len(2) || master_sig`.
+///  records || ext || sig_len(2) || master_sig`. The signature covers `ext`.
 pub(crate) fn build_bundle(
     owner: &Keypair,
     namespace: &ServiceId,
@@ -599,7 +627,8 @@ pub(crate) fn build_bundle(
     let records_ser = serialize_record_set(records);
     let pubkey = owner.identity.signing.signing_pubkey_bytes();
     let algo = owner.identity.signing_algo() as u8;
-    let sig = owner.identity.sign(&bundle_signable(namespace, label, sequence, &records_ser));
+    let ext = tarnet_api::ext::Ext::new();
+    let sig = owner.identity.sign(&bundle_signable(namespace, label, sequence, &records_ser, &ext));
 
     let mut b = Vec::with_capacity(1 + 1 + 2 + pubkey.len() + 8 + 4 + records_ser.len() + 2 + sig.len());
     b.push(TNS_BUNDLE_VERSION);
@@ -609,6 +638,7 @@ pub(crate) fn build_bundle(
     b.extend_from_slice(&sequence.to_be_bytes());
     b.extend_from_slice(&(records_ser.len() as u32).to_be_bytes());
     b.extend_from_slice(&records_ser);
+    ext.encode(&mut b);
     b.extend_from_slice(&(sig.len() as u16).to_be_bytes());
     b.extend_from_slice(&sig);
     b
@@ -656,14 +686,16 @@ pub(crate) fn open_bundle(
     }
     let records_ser = &plaintext[off..off + recs_len];
     off += recs_len;
-    let sig_len = u16::from_be_bytes([plaintext[off], plaintext[off + 1]]) as usize;
+    let (ext, rest) = tarnet_api::ext::Ext::decode(&plaintext[off..], &[]).ok()?;
+    off = plaintext.len() - rest.len();
+    let sig_len = u16::from_be_bytes(plaintext.get(off..off + 2)?.try_into().ok()?) as usize;
     off += 2;
-    if plaintext.len() < off + sig_len {
+    if plaintext.len() != off + sig_len {
         return None;
     }
     let sig = &plaintext[off..off + sig_len];
 
-    let signable = bundle_signable(namespace, label, sequence, records_ser);
+    let signable = bundle_signable(namespace, label, sequence, records_ser, &ext);
     // The author is whoever holds the key; owners are checked below.
     if !crate::identity::verify_signed(certs, crate::identity::SignedBy::AnyIdentity, Some(algo_byte), pubkey, &signable, sig) {
         return None;
@@ -999,6 +1031,11 @@ async fn fetch_zone_keys(node: &Node, zone: &ServiceId, deadline: Instant) -> Op
         if rec.record_type != RecordType::ZoneKey || ServiceId::from_signing_pubkey(&rec.signer_pubkey) != *zone {
             continue;
         }
+        // A certificate too large for the descriptor is in chunks: fetch
+        // them if we don't hold it. Inserting it checks its roots.
+        if let Some(Ok(pointer)) = crate::dht::CertPointer::parse(&rec.value) {
+            fetch_pointed_cert(node, zone, &pointer, deadline).await;
+        }
         // Records held here (ours, or stored before the certificate store
         // knew them) are checked again: that accepts the certificate.
         let certs = node.certs().clone();
@@ -1018,6 +1055,28 @@ async fn fetch_zone_keys(node: &Node, zone: &ServiceId, deadline: Instant) -> Op
         return Some(keys);
     }
     None
+}
+
+/// Fetch the chunks of a pointed-to certificate and accept it into the
+/// store. Each chunk is checked by its handle, the whole by `cert_id`, and
+/// the store checks the roots. Nothing is fetched if it's already held.
+async fn fetch_pointed_cert(node: &Node, zone: &ServiceId, pointer: &crate::dht::CertPointer, deadline: Instant) {
+    if node.certs().current(zone).is_some_and(|c| c.id() == pointer.cert_id) {
+        return;
+    }
+    let mut bytes = Vec::with_capacity(pointer.len as usize);
+    for handle in &pointer.chunks {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Some(chunk) = node.dht_get_content(handle, left).await else {
+            return;
+        };
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.len() != pointer.len as usize || tarnet_api::cert::cert_id(&bytes) != pointer.cert_id {
+        return;
+    }
+    let certs = node.certs().clone();
+    let _ = crate::cpu::offload(move || certs.insert(&bytes)).await;
 }
 
 /// Try to parse a label as a raw Crockford Base32-encoded ServiceId.
@@ -1253,7 +1312,7 @@ async fn publish_label_snapshot(
         tokio::task::spawn_blocking(move || -> Result<Vec<crate::dht::VerifiedRecord>> {
             let mut records = Vec::new();
             if descriptor {
-                records.push(crate::dht::VerifiedRecord::new_zone_key(&signer, sequence, ttl));
+                records.extend(crate::dht::VerifiedRecord::new_zone_key(&signer, sequence, ttl));
             }
             for lane in 0..publication::LANES {
                 records.push(publication::build(&signer, &label, lane, sequence, &set, ttl)?);
@@ -1288,7 +1347,7 @@ pub(crate) async fn refresh_zone_except(node: &Node, zone_keypair: &Keypair, ski
     let mut result = Ok(());
     if !node.cert_recently_published(zone_keypair).await {
         let descriptor = crate::dht::VerifiedRecord::new_zone_key(zone_keypair, sequence, node.record_ttl());
-        result = node.dht_publish_tns_batch(&sid, vec![descriptor]).await;
+        result = node.dht_publish_tns_batch(&sid, descriptor).await;
         if result.is_ok() {
             node.note_cert_published(zone_keypair).await;
         }
@@ -1434,12 +1493,13 @@ mod tests {
         let node = Node::new(Keypair::generate());
         let owner = Keypair::generate_light_identity();
         let sid = owner.identity.service_id();
-        let descriptor = crate::dht::VerifiedRecord::new_zone_key(
+        for descriptor in crate::dht::VerifiedRecord::new_zone_key(
             &owner,
             1,
             Duration::from_secs(publication::TTL as u64),
-        );
-        node.dht_publish(descriptor).await.unwrap();
+        ) {
+            node.dht_publish(descriptor).await.unwrap();
+        }
         let set = serialize_record_set(&[TnsRecord::Text("reachable".into())]);
         let only_lane = publication::build(&owner, "ssh", 3, 1, &set, Duration::from_secs(publication::TTL as u64)).unwrap();
         node.dht_publish(only_lane).await.unwrap();
@@ -1593,6 +1653,34 @@ mod tests {
         assert_eq!(deserialize_record_set(&encoded).unwrap(), records);
         encoded.push(0);
         assert!(deserialize_record_set(&encoded).is_err());
+    }
+
+    #[test]
+    fn record_sets_skip_unknown_kinds_and_appended_fields() {
+        let text = TnsRecord::Text("kept".into());
+        let mut set = serialize_record_set(&[text.clone(), text.clone()]);
+        // A newer writer: an unknown kind, and a known one with a field
+        // appended inside its frame.
+        set[1] = 4; // count 4
+        set.extend_from_slice(&[0x40, 0, 3, 1, 2, 3]);
+        let body = &tns_record_to_bytes(&text)[1..];
+        set.push(TAG_TEXT);
+        set.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+        set.extend_from_slice(body);
+        set.extend_from_slice(&[0xEE, 0xEE]);
+        assert_eq!(deserialize_record_set(&set).unwrap(), vec![text.clone(), text.clone(), text.clone()]);
+
+        // A critical unknown kind refuses the set; so does a frame that
+        // cuts a known record short.
+        let mut critical = serialize_record_set(&[text.clone()]);
+        critical[1] = 2;
+        critical.extend_from_slice(&[0xC0, 0, 0]);
+        assert!(deserialize_record_set(&critical).is_err());
+        let mut short = serialize_record_set(&[text.clone()]);
+        let cut = short.len() - 5 - 1; // frame one byte shorter, byte dropped
+        short[3..5].copy_from_slice(&(cut as u16).to_be_bytes());
+        short.pop();
+        assert!(deserialize_record_set(&short).is_err());
     }
 
     #[test]
@@ -1931,6 +2019,23 @@ mod tests {
         ))];
         let blob = seal(&zone, "www", &serialize_record_set(&records));
         assert!(unseal(&zone, "mail", &blob).is_err());
+    }
+
+    #[test]
+    fn pool_seal_names_its_pair() {
+        use crate::suite::{CipherId, Choice, HashId};
+        let zone = ServiceId([5; 32]);
+        for &hash in HashId::ALL {
+            for &cipher in CipherId::ALL {
+                let suite = Choice { hash, cipher };
+                let blob = seal_with(suite, &zone, "svc", b"members");
+                assert_eq!(&blob[..4], &suite.to_bytes());
+                assert_eq!(unseal(&zone, "svc", &blob).unwrap(), b"members");
+                let mut relabelled = blob.clone();
+                relabelled[3] ^= 1;
+                assert!(unseal(&zone, "svc", &relabelled).is_err());
+            }
+        }
     }
 
     #[test]
@@ -3079,7 +3184,8 @@ mod tests {
                 &kp,
                 1_000_000,
                 Duration::from_secs(ZONE_ROOT_TTL as u64),
-            );
+            )
+            .remove(0);
             node.dht_store_insert_local_for_test(old.into_inner()).await;
 
             publish(&node, &kp, "www", &[TnsRecord::Text("new".into())]).await.unwrap();
@@ -3102,6 +3208,7 @@ mod tests {
                 relay_peer_id: PeerId([0x33; 32]),
                 kem_algo: 0,
                 kem_pubkey: vec![1, 2, 3],
+                offer: crate::suite::SuitePolicy::default().offer(),
             };
             publish(&node, &kp, "intro", &[stale_intro]).await.unwrap();
             publish(&node, &kp, "blog", &[TnsRecord::Text("kept".into())]).await.unwrap();

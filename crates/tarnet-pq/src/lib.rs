@@ -57,6 +57,47 @@ pub fn mlkem1024_encapsulate(ek: &[u8], m: &[u8; 32]) -> Option<(Vec<u8>, Zeroiz
 }
 
 // ---------------------------------------------------------------------------
+// HQC-256 (draft FIPS 207)
+// ---------------------------------------------------------------------------
+
+pub const HQC256_EK_LEN: usize = hqc_kem::hqc256::PUBLIC_KEY_SIZE;
+pub const HQC256_CT_LEN: usize = hqc_kem::hqc256::CIPHERTEXT_SIZE;
+
+/// An HQC-256 decapsulation key.
+#[derive(Clone)]
+pub struct Hqc256Dk(Box<hqc_kem::hqc256::DecapsulationKey>);
+
+impl Hqc256Dk {
+    /// Key generation from a 32-byte seed (expanded with SHAKE256 inside).
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        Self(Box::new(hqc_kem::hqc256::generate_key_deterministic(seed).1))
+    }
+
+    /// The encapsulation key, encoded (7237 bytes).
+    pub fn encapsulation_key(&self) -> Vec<u8> {
+        self.0.encapsulation_key().as_ref().to_vec()
+    }
+
+    /// Decapsulate a 14421-byte ciphertext. `None` if it has the wrong
+    /// length; a well-formed but wrong ciphertext gives an unrelated secret
+    /// (implicit rejection).
+    pub fn decapsulate(&self, ct: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
+        let ct = hqc_kem::hqc256::Ciphertext::try_from(ct).ok()?;
+        let ss = self.0.decapsulate(&ct);
+        Some(Zeroizing::new(ss.as_ref().try_into().ok()?))
+    }
+}
+
+/// Encapsulate to an encoded HQC-256 key with the random message `m` and
+/// salt. Returns `(ciphertext, shared_secret)`, or `None` for a key of the
+/// wrong length.
+pub fn hqc256_encapsulate(ek: &[u8], m: &[u8; 32], salt: &[u8; 16]) -> Option<(Vec<u8>, Zeroizing<[u8; 32]>)> {
+    let ek = hqc_kem::hqc256::EncapsulationKey::try_from(ek).ok()?;
+    let (ct, ss) = ek.encapsulate_deterministic(m, salt).ok()?;
+    Some((ct.as_ref().to_vec(), Zeroizing::new(ss.as_ref().try_into().ok()?)))
+}
+
+// ---------------------------------------------------------------------------
 // ML-DSA
 // ---------------------------------------------------------------------------
 

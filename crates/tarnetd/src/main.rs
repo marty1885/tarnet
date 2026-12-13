@@ -157,6 +157,19 @@ async fn daemon() {
         eprintln!("Invalid identity defaults: {error}");
         std::process::exit(1);
     });
+    let suite_policy = tarnet::suite::SuitePolicy::refusing(&cfg.crypto.refuse).unwrap_or_else(|error| {
+        eprintln!("Invalid [crypto] section: {error}");
+        std::process::exit(1);
+    });
+    if !cfg.crypto.refuse.is_empty() {
+        log::warn!(
+            "crypto policy: refusing {:?}; hashes {:?}, ciphers {:?}",
+            cfg.crypto.refuse,
+            suite_policy.hashes(),
+            suite_policy.ciphers()
+        );
+    }
+    tarnet::suite::set_policy(suite_policy);
     let opts = config::resolve(&data_dir, &config_dir, cfg, cli);
 
     let identity = load_or_generate_identity(&opts.identity_path);

@@ -457,6 +457,8 @@ pub struct IdentityVerifyReq {
 #[derive(Serialize, Deserialize)]
 pub struct IdentityKemDecapReq {
     pub identity: ServiceId,
+    /// A hash registry id (`crate::suite::HashId`).
+    pub hash: u16,
     #[serde(with = "serde_bytes")]
     pub context: Vec<u8>,
     #[serde(with = "serde_bytes")]

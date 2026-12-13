@@ -1,5 +1,3 @@
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::XChaCha20Poly1305;
 use rand::RngCore;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
@@ -7,12 +5,14 @@ use std::time::Duration;
 
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::crypto::{kdf, Ratchet};
+use crate::crypto::Ratchet;
+use tarnet_api::ext::Ext;
+use crate::suite::{counter_nonce, CipherId, CipherOps as _, Choice, HashId, HashOps as _, SuitePolicy, ZERO_NONCE};
 use crate::identity::{self, peer_id_from_signing_pubkey, KemKeypair, Keypair};
 use crate::transport::Transport;
 use crate::types::{Error, PeerId, Result};
 use crate::wire::{
-    HandshakeAuth, HandshakeConfirmMsg, HandshakeHello, HandshakeResponse, MessageType, RekeyMsg,
+    HandshakeAuth, HandshakeConfirmMsg, HandshakeHello, HandshakeResponse, HandshakeRetry, MessageType, RekeyMsg,
     WireMessage,
     HEADER_SIZE,
     MAX_PAYLOAD, WIRE_VERSION_MAX, WIRE_VERSION_MIN,
@@ -97,6 +97,10 @@ pub const REKEY_MAX_AGE: Duration = Duration::from_secs(3600);
 /// the base keys with fresh KEM-derived ones.
 #[derive(Zeroize, ZeroizeOnDrop)]
 struct LinkCrypto {
+    /// The hash and cipher the handshake chose; every key and frame of the
+    /// link uses them.
+    #[zeroize(skip)]
+    suite: Choice,
     send: Ratchet,
     recv: Ratchet,
     /// Previous recv key, retained across a rekey so in-flight frames the peer
@@ -142,15 +146,19 @@ struct LinkCrypto {
     /// Hash of the handshake transcript, bound into every rekey.
     #[zeroize(skip)]
     transcript: [u8; 32],
+    /// `nonce_i || nonce_r` of the handshake: names the link in rekey
+    /// signatures (which cover raw bytes, never a digest).
+    #[zeroize(skip)]
+    link_nonces: [u8; 64],
     /// When the current keys were installed (local monotonic clock).
     #[zeroize(skip)]
     installed_at: std::time::Instant,
 }
 
 impl LinkCrypto {
-    fn directional(shared_secret: &[u8; 32], is_initiator: bool) -> ([u8; 32], [u8; 32]) {
-        let i2r = kdf(shared_secret, "tarnet link i2r_enc");
-        let r2i = kdf(shared_secret, "tarnet link r2i_enc");
+    fn directional(hash: HashId, shared_secret: &[u8; 32], is_initiator: bool) -> ([u8; 32], [u8; 32]) {
+        let i2r = *hash.kdf("tarnet link i2r_enc", &[shared_secret]);
+        let r2i = *hash.kdf("tarnet link r2i_enc", &[shared_secret]);
         if is_initiator {
             (i2r, r2i)
         } else {
@@ -160,11 +168,12 @@ impl LinkCrypto {
 
     /// Derive session keys from shared secret. Initiator and responder derive
     /// complementary key pairs (initiator's send = responder's recv).
-    fn derive(shared_secret: &[u8; 32], is_initiator: bool) -> Self {
-        let (send, recv) = Self::directional(shared_secret, is_initiator);
+    fn derive(suite: Choice, shared_secret: &[u8; 32], is_initiator: bool) -> Self {
+        let (send, recv) = Self::directional(suite.hash, shared_secret, is_initiator);
         Self {
-            send: Ratchet::new(send),
-            recv: Ratchet::new(recv),
+            suite,
+            send: Ratchet::new(suite.hash, send),
+            recv: Ratchet::new(suite.hash, recv),
             prev_recv: None,
             send_seq: 0,
             recv_window: 0,
@@ -179,14 +188,18 @@ impl LinkCrypto {
             epoch: 0,
             chain_secret: *shared_secret,
             transcript: [0; 32],
+            link_nonces: [0; 64],
             installed_at: std::time::Instant::now(),
         }
     }
 
-    /// Record the handshake's session secret and transcript for rekeys.
-    fn with_chain(mut self, session: &[u8; 32], transcript: [u8; 32]) -> Self {
+    /// Record the handshake's session secret, transcript and nonces for
+    /// rekeys.
+    fn with_chain(mut self, session: &[u8; 32], transcript: [u8; 32], nonce_i: &[u8; 32], nonce_r: &[u8; 32]) -> Self {
         self.chain_secret = *session;
         self.transcript = transcript;
+        self.link_nonces[..32].copy_from_slice(nonce_i);
+        self.link_nonces[32..].copy_from_slice(nonce_r);
         self
     }
 
@@ -194,22 +207,19 @@ impl LinkCrypto {
     /// KEM secret, and a hash binding the handshake transcript, the target
     /// epoch and the exchanged key and ciphertext.
     fn rekey_secret(&self, epoch: u64, kem_ss: &[u8; 32], kem_pk: &[u8], kem_ct: &[u8]) -> Zeroizing<[u8; 32]> {
-        let binding = blake3::Hasher::new_derive_key("tarnet link v2 rekey binding")
-            .update(&self.transcript)
-            .update(&epoch.to_be_bytes())
-            .update(&(kem_pk.len() as u32).to_be_bytes())
-            .update(kem_pk)
-            .update(&(kem_ct.len() as u32).to_be_bytes())
-            .update(kem_ct)
-            .finalize();
-        Zeroizing::new(
-            blake3::Hasher::new_derive_key("tarnet link v2 rekey")
-                .update(&self.chain_secret)
-                .update(kem_ss)
-                .update(binding.as_bytes())
-                .finalize()
-                .into(),
-        )
+        let hash = self.suite.hash;
+        let binding = hash.hash(
+            "tarnet link v3 rekey binding",
+            &[
+                &self.transcript,
+                &epoch.to_be_bytes(),
+                &(kem_pk.len() as u32).to_be_bytes(),
+                kem_pk,
+                &(kem_ct.len() as u32).to_be_bytes(),
+                kem_ct,
+            ],
+        );
+        hash.kdf("tarnet link v3 rekey", &[&self.chain_secret, kem_ss, &binding])
     }
 
     /// Install freshly-rekeyed session keys derived from `new_shared`.
@@ -220,17 +230,17 @@ impl LinkCrypto {
     /// most one previous epoch is ever live. The send key flips immediately; the
     /// peer tolerates the overlap symmetrically via its own retained previous key.
     fn install_rekey(&mut self, new_shared: &[u8; 32], is_initiator: bool) {
-        let (send, recv) = Self::directional(new_shared, is_initiator);
+        let (send, recv) = Self::directional(self.suite.hash, new_shared, is_initiator);
         self.install_keys(send, recv, *new_shared);
     }
 
     fn install_keys(&mut self, send: [u8; 32], recv: [u8; 32], chain: [u8; 32]) {
-        let old_recv = std::mem::replace(&mut self.recv, Ratchet::new(recv));
+        let old_recv = std::mem::replace(&mut self.recv, Ratchet::new(self.suite.hash, recv));
         self.prev_recv = Some(old_recv);
         self.prev_recv_window = self.recv_window;
         self.prev_recv_bitmap = self.recv_bitmap;
 
-        self.send = Ratchet::new(send);
+        self.send = Ratchet::new(self.suite.hash, send);
         self.chain_secret = chain;
         self.send_seq = 0;
         self.recv_window = 0;
@@ -243,7 +253,7 @@ impl LinkCrypto {
     /// initiator proves it has them (see `pending_recv`). A newer request
     /// replaces an unconfirmed older one.
     fn stage_rekey(&mut self, new_shared: &[u8; 32], is_initiator: bool, tag: [u8; 32]) {
-        let (send, recv) = Self::directional(new_shared, is_initiator);
+        let (send, recv) = Self::directional(self.suite.hash, new_shared, is_initiator);
         self.clear_pending();
         self.pending_send = Some(send);
         self.pending_recv = Some(recv);
@@ -270,14 +280,10 @@ impl LinkCrypto {
             || self.installed_at.elapsed() >= REKEY_MAX_AGE
     }
 
-    /// Frame nonce: 16 zero bytes followed by the frame's `seq`. Safe because
-    /// a `(key, seq)` pair never repeats: each direction has its own key, and
-    /// `seq` restarts at 0 only when [`install_keys`] installs a fresh key.
-    fn frame_nonce(seq: u64) -> [u8; 24] {
-        let mut nonce = [0u8; 24];
-        nonce[16..].copy_from_slice(&seq.to_be_bytes());
-        nonce
-    }
+    // Frame nonce: `counter_nonce(seq)`, 4 zero bytes then `seq`. Safe
+    // because a `(key, seq)` pair never repeats: each direction has its own
+    // key, and `seq` restarts at 0 only when [`install_keys`] installs a fresh
+    // key.
 
     /// Wire: `seq(8) || ciphertext || tag(16)`, with `seq` as associated data.
     fn encrypt(&mut self, plaintext: &[u8]) -> Vec<u8> {
@@ -286,16 +292,7 @@ impl LinkCrypto {
         let seq_bytes = seq.to_be_bytes();
 
         let key = Zeroizing::new(self.send.send_key(seq));
-        let cipher = XChaCha20Poly1305::new((&*key).into());
-        let ciphertext = cipher
-            .encrypt(
-                (&Self::frame_nonce(seq)).into(),
-                Payload {
-                    msg: plaintext,
-                    aad: &seq_bytes,
-                },
-            )
-            .expect("AEAD encryption should not fail");
+        let ciphertext = self.suite.cipher.seal(&key, &counter_nonce(seq), &seq_bytes, plaintext);
 
         let mut out = Vec::with_capacity(SEQ_SIZE + ciphertext.len());
         out.extend_from_slice(&seq_bytes);
@@ -305,7 +302,7 @@ impl LinkCrypto {
 
     /// AEAD-open `data` with the key `ratchet` gives its seq, returning
     /// (payload, seq). Changes nothing; the caller commits on success.
-    fn aead_open(ratchet: &Ratchet, data: &[u8]) -> Result<(Vec<u8>, u64)> {
+    fn aead_open(cipher: CipherId, ratchet: &Ratchet, data: &[u8]) -> Result<(Vec<u8>, u64)> {
         let seq_bytes: [u8; SEQ_SIZE] = data[..SEQ_SIZE].try_into().unwrap();
         let seq = u64::from_be_bytes(seq_bytes);
         let key = Zeroizing::new(
@@ -313,16 +310,9 @@ impl LinkCrypto {
                 .recv_candidate(seq)
                 .ok_or_else(|| Error::Crypto("frame outside the key's epochs".into()))?,
         );
-        let cipher = XChaCha20Poly1305::new((&*key).into());
         let plaintext = cipher
-            .decrypt(
-                (&Self::frame_nonce(seq)).into(),
-                Payload {
-                    msg: &data[SEQ_SIZE..],
-                    aad: &seq_bytes,
-                },
-            )
-            .map_err(|_| Error::Crypto("AEAD decryption failed".into()))?;
+            .open(&key, &counter_nonce(seq), &seq_bytes, &data[SEQ_SIZE..])
+            .ok_or_else(|| Error::Crypto("AEAD decryption failed".into()))?;
         Ok((plaintext, seq))
     }
 
@@ -332,7 +322,7 @@ impl LinkCrypto {
         }
 
         // Try the current recv key first.
-        match Self::aead_open(&self.recv, data) {
+        match Self::aead_open(self.suite.cipher, &self.recv, data) {
             Ok((plaintext, seq)) => {
                 Self::check_replay_at(&mut self.recv_window, &mut self.recv_bitmap, seq)?;
                 self.recv.commit(seq);
@@ -345,8 +335,8 @@ impl LinkCrypto {
                 // The initiator's first frame under keys we staged for its
                 // rekey: that confirms it installed them, so switch over.
                 if let Some(pending) = self.pending_recv {
-                    let staged = Ratchet::new(pending);
-                    if let Ok((plaintext, seq)) = Self::aead_open(&staged, data) {
+                    let staged = Ratchet::new(self.suite.hash, pending);
+                    if let Ok((plaintext, seq)) = Self::aead_open(self.suite.cipher, &staged, data) {
                         let send = self.pending_send.take().expect("staged with recv");
                         let chain = self.pending_chain.take().expect("staged with recv");
                         self.pending_recv = None;
@@ -360,7 +350,7 @@ impl LinkCrypto {
                 // During a rekey overlap, the peer may still be sending under
                 // the old key. Fall back to it before declaring failure.
                 if let Some(prev) = self.prev_recv.as_mut() {
-                    if let Ok((plaintext, seq)) = Self::aead_open(prev, data) {
+                    if let Ok((plaintext, seq)) = Self::aead_open(self.suite.cipher, prev, data) {
                         Self::check_replay_at(
                             &mut self.prev_recv_window,
                             &mut self.prev_recv_bitmap,
@@ -554,118 +544,125 @@ impl RekeyBudget {
     }
 }
 
+/// Identifies a rekey request among retransmits. Local only (never sent),
+/// so it uses `H` rather than the link's hash.
 fn rekey_tag(kem_pubkey: &[u8]) -> [u8; 32] {
-    blake3::derive_key("tarnet rekey request", kem_pubkey)
+    tarnet_api::bundle::h("tarnet rekey request", &[kem_pubkey])
 }
 
-/// Compute key confirmation hash via BLAKE3 derive_key (directional).
-fn compute_confirm_hash(shared_secret: &[u8; 32], is_initiator: bool) -> [u8; 32] {
-    let context = if is_initiator {
-        "tarnet link confirm initiator"
-    } else {
-        "tarnet link confirm responder"
-    };
-    blake3::derive_key(context, shared_secret)
+/// The responder's key confirmation (message 4).
+fn compute_confirm_hash(hash: HashId, session: &[u8; 32]) -> [u8; 32] {
+    hash.hash("tarnet link v3 confirm", &[session])
 }
 
-/// Keys and first transcript hash of a v2 link handshake (see
+fn len32(x: &[u8]) -> [u8; 4] {
+    (x.len() as u32).to_be_bytes()
+}
+
+/// Keys and first transcript hash of a v3 link handshake (see
 /// `docs/spec/identity.md`, "Link"). `th1` covers the initiator's hello and
-/// the responder's version, nonce and KEM ciphertext; the two handshake keys
+/// the responder's message up to its sealed part; the two handshake keys
 /// seal the identities, each used once.
 struct HandshakeKeys {
+    suite: Choice,
+    m1: Vec<u8>,
+    m2: Vec<u8>,
     th1: [u8; 32],
     responder: Zeroizing<[u8; 32]>,
     initiator: Zeroizing<[u8; 32]>,
 }
 
 impl HandshakeKeys {
-    fn new(ss: &[u8; 32], hello: &[u8], resp: &HandshakeResponse) -> Self {
-        let header = resp.header_bytes();
-        let th1: [u8; 32] = blake3::Hasher::new_derive_key("tarnet link v2 th1")
-            .update(&(hello.len() as u32).to_be_bytes())
-            .update(hello)
-            .update(&(header.len() as u32).to_be_bytes())
-            .update(&header)
-            .finalize()
-            .into();
-        let key = |label: &str| {
-            Zeroizing::new(
-                blake3::Hasher::new_derive_key(label)
-                    .update(ss)
-                    .update(&th1)
-                    .finalize()
-                    .into(),
-            )
-        };
+    fn new(suite: Choice, ss: &[u8; 32], hello: &[u8], resp: &HandshakeResponse) -> Self {
+        let m2 = resp.header_bytes();
+        let h = suite.hash;
+        let th1 = h.hash("tarnet link v3 th1", &[&len32(hello), hello, &len32(&m2), &m2]);
         Self {
+            suite,
+            m1: hello.to_vec(),
             th1,
-            responder: key("tarnet link v2 handshake responder"),
-            initiator: key("tarnet link v2 handshake initiator"),
+            responder: h.kdf("tarnet link v3 handshake responder", &[ss, &th1]),
+            initiator: h.kdf("tarnet link v3 handshake initiator", &[ss, &th1]),
+            m2,
         }
+    }
+
+    /// What the responder signs: the messages themselves, never a digest
+    /// under the hash being negotiated.
+    fn responder_signed(&self, r: &Sealed) -> Vec<u8> {
+        let mut msg = b"tarnet link responder v3".to_vec();
+        for part in [&self.m1[..], &self.m2, &r.bundle, &r.ext] {
+            msg.extend_from_slice(&len32(part));
+            msg.extend_from_slice(part);
+        }
+        msg
+    }
+
+    fn initiator_signed(&self, r: &Sealed, i: &Sealed) -> Vec<u8> {
+        let mut msg = b"tarnet link initiator v3".to_vec();
+        for part in [&self.m1[..], &self.m2, &r.bundle, &r.ext, &r.sig, &i.bundle, &i.ext] {
+            msg.extend_from_slice(&len32(part));
+            msg.extend_from_slice(part);
+        }
+        msg
+    }
+
+    /// Next transcript hash: the previous one, then a side's bundle and
+    /// signature.
+    fn step(&self, label: &str, prev: &[u8; 32], bundle: &[u8], sig: &[u8]) -> [u8; 32] {
+        self.suite.hash.hash(label, &[prev, &len32(bundle), bundle, &len32(sig), sig])
+    }
+
+    /// The link's session secret, from the KEM secret and the whole
+    /// transcript.
+    fn session(&self, ss: &[u8; 32], th3: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+        self.suite.hash.kdf("tarnet link v3 session", &[ss, th3])
+    }
+
+    /// Encrypt a side's `bundle || signature || ext` under its single-use
+    /// handshake key.
+    fn seal(&self, key: &[u8; 32], th: &[u8; 32], side: &Sealed) -> Vec<u8> {
+        let mut plain = Zeroizing::new(Vec::with_capacity(4 + side.bundle.len() + side.sig.len() + side.ext.len()));
+        plain.extend_from_slice(&(side.bundle.len() as u16).to_be_bytes());
+        plain.extend_from_slice(&side.bundle);
+        plain.extend_from_slice(&(side.sig.len() as u16).to_be_bytes());
+        plain.extend_from_slice(&side.sig);
+        plain.extend_from_slice(&side.ext);
+        self.suite.cipher.seal(key, &ZERO_NONCE, th, &plain)
+    }
+
+    fn open(&self, key: &[u8; 32], th: &[u8; 32], sealed: &[u8]) -> Result<Sealed> {
+        let plain = Zeroizing::new(
+            self.suite
+                .cipher
+                .open(key, &ZERO_NONCE, th, sealed)
+                .ok_or_else(|| Error::Crypto("handshake identity failed to decrypt".into()))?,
+        );
+        let mut r = crate::codec::Reader::new(&plain);
+        let len = r.read_u16()? as usize;
+        let bundle = r.read_bytes(len)?;
+        let len = r.read_u16()? as usize;
+        let sig = r.read_bytes(len)?;
+        let start = r.pos;
+        r.read_ext(&[])?;
+        let ext = plain[start..r.pos].to_vec();
+        r.finish()?;
+        Ok(Sealed { bundle, sig, ext })
     }
 }
 
-/// Next transcript hash: the previous one, then a side's bundle and signature.
-fn transcript_step(label: &str, prev: &[u8; 32], bundle: &[u8], sig: &[u8]) -> [u8; 32] {
-    blake3::Hasher::new_derive_key(label)
-        .update(prev)
-        .update(&(bundle.len() as u32).to_be_bytes())
-        .update(bundle)
-        .update(&(sig.len() as u32).to_be_bytes())
-        .update(sig)
-        .finalize()
-        .into()
+/// One side's sealed identity: its bundle, its signature, and its
+/// extension block (encoded; the signature covers it).
+struct Sealed {
+    bundle: Vec<u8>,
+    sig: Vec<u8>,
+    ext: Vec<u8>,
 }
 
-fn signed_message(label: &[u8], th: &[u8; 32], bundle: &[u8]) -> Vec<u8> {
-    let mut msg = label.to_vec();
-    msg.extend_from_slice(th);
-    msg.extend_from_slice(blake3::hash(bundle).as_bytes());
-    msg
-}
-
-fn responder_signed(th1: &[u8; 32], bundle: &[u8]) -> Vec<u8> {
-    signed_message(b"tarnet link responder v2", th1, bundle)
-}
-
-fn initiator_signed(th2: &[u8; 32], bundle: &[u8]) -> Vec<u8> {
-    signed_message(b"tarnet link initiator v2", th2, bundle)
-}
-
-/// The link's session secret, from the KEM secret and the whole transcript.
-fn session_secret(ss: &[u8; 32], th3: &[u8; 32]) -> Zeroizing<[u8; 32]> {
-    Zeroizing::new(
-        blake3::Hasher::new_derive_key("tarnet link v2 session")
-            .update(ss)
-            .update(th3)
-            .finalize()
-            .into(),
-    )
-}
-
-/// Encrypt a side's `bundle || signature` under its single-use handshake key.
-fn seal_identity(key: &[u8; 32], th: &[u8; 32], bundle: &[u8], sig: &[u8]) -> Vec<u8> {
-    let mut plain = Zeroizing::new(Vec::with_capacity(4 + bundle.len() + sig.len()));
-    plain.extend_from_slice(&(bundle.len() as u16).to_be_bytes());
-    plain.extend_from_slice(bundle);
-    plain.extend_from_slice(&(sig.len() as u16).to_be_bytes());
-    plain.extend_from_slice(sig);
-    XChaCha20Poly1305::new(key.into())
-        .encrypt((&[0u8; 24]).into(), Payload { msg: &plain, aad: th })
-        .expect("AEAD encryption should not fail")
-}
-
-fn open_identity(key: &[u8; 32], th: &[u8; 32], sealed: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
-    let plain = XChaCha20Poly1305::new(key.into())
-        .decrypt((&[0u8; 24]).into(), Payload { msg: sealed, aad: th })
-        .map_err(|_| Error::Crypto("handshake identity failed to decrypt".into()))?;
-    let mut r = crate::codec::Reader::new(&plain);
-    let len = r.read_u16()? as usize;
-    let bundle = r.read_bytes(len)?;
-    let len = r.read_u16()? as usize;
-    let sig = r.read_bytes(len)?;
-    r.finish()?;
-    Ok((bundle, sig))
+impl Sealed {
+    fn ours(bundle: Vec<u8>) -> Self {
+        Self { bundle, sig: Vec::new(), ext: Ext::new().to_bytes() }
+    }
 }
 
 /// A peer's handshake identity: a machine bundle (nodes are machines) whose
@@ -784,8 +781,11 @@ async fn with_handshake_deadline<T>(
 const HS_RTO_LOSSY: Duration = Duration::from_millis(500);
 const HS_RTO_RELIABLE: Duration = Duration::from_secs(1);
 const HS_RTO_MAX: Duration = Duration::from_secs(4);
-/// Handshake frames are well under this.
-const HS_BUF: usize = 8192;
+/// Room for any wire message. Handshake messages are received before a
+/// version is agreed, so this is what every later release can rely on: the
+/// post-quantum fallbacks (an HQC ciphertext with an SLH-DSA machine
+/// signature) reach about 36 KB.
+const HS_BUF: usize = crate::wire::HEADER_SIZE + MAX_PAYLOAD;
 
 /// Lockstep handshake I/O that survives loss, duplication and reordering.
 ///
@@ -872,10 +872,15 @@ impl<'a> HandshakeIo<'a> {
 
     /// Wait for the next handshake message of type `want`.
     async fn expect(&mut self, want: MessageType) -> Result<WireMessage> {
+        self.expect_any(&[want]).await
+    }
+
+    /// Wait for the next handshake message of any type in `want`.
+    async fn expect_any(&mut self, want: &[MessageType]) -> Result<WireMessage> {
         loop {
             let raw = self.recv_raw().await?;
             match WireMessage::decode(&raw) {
-                Ok(w) if w.msg_type == want => {
+                Ok(w) if want.contains(&w.msg_type) => {
                     self.last_received = raw;
                     return Ok(w);
                 }
@@ -892,7 +897,10 @@ impl<'a> HandshakeIo<'a> {
 fn is_handshake_type(t: MessageType) -> bool {
     matches!(
         t,
-        MessageType::HandshakeHello | MessageType::HandshakeAuth | MessageType::HandshakeConfirm
+        MessageType::HandshakeHello
+            | MessageType::HandshakeAuth
+            | MessageType::HandshakeConfirm
+            | MessageType::HandshakeRetry
     )
 }
 
@@ -975,9 +983,19 @@ impl PeerLink {
         identity: &Keypair,
         expected_peer: Option<PeerId>,
     ) -> Result<Self> {
+        Self::initiator_with(transport, identity, expected_peer, crate::suite::policy()).await
+    }
+
+    /// [`initiator`](Self::initiator) under a given hash and cipher policy.
+    pub(crate) async fn initiator_with(
+        transport: Box<dyn Transport>,
+        identity: &Keypair,
+        expected_peer: Option<PeerId>,
+        policy: SuitePolicy,
+    ) -> Result<Self> {
         let deadline = handshake_deadline(transport.as_ref());
         let progress = HandshakeProgress::new(std::time::Instant::now().into());
-        let inner = Self::initiator_inner(transport, identity, expected_peer, progress.clone());
+        let inner = Self::initiator_inner(transport, identity, expected_peer, policy, progress.clone());
         with_handshake_deadline(deadline, progress, inner).await
     }
 
@@ -985,40 +1003,82 @@ impl PeerLink {
         transport: Box<dyn Transport>,
         identity: &Keypair,
         expected_peer: Option<PeerId>,
+        policy: SuitePolicy,
         progress: HandshakeProgress,
     ) -> Result<Self> {
-        let eph_kem = crate::cpu::offload(|| KemKeypair::generate_ephemeral(KemAlgo::MlKem1024P521)).await;
-        let mut nonce = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
-        let hello = HandshakeHello {
-            min_version: WIRE_VERSION_MIN,
-            max_version: WIRE_VERSION_MAX,
-            nonce,
-            eph_kem_pubkey: eph_kem.kem_pubkey_bytes(),
-        };
-        let hello_bytes = hello.to_bytes();
         let mut io = HandshakeIo::new(transport.as_ref(), true, progress);
-        io.send(hello.to_wire().encode()).await?;
-
-        let wire = io.expect(MessageType::HandshakeAuth).await?;
+        // The key share is under our preferred KEM. A responder that doesn't
+        // accept it answers HandshakeRetry naming one from our offer, once.
+        let mut kem = policy.preferred_kem();
+        let mut retried_from: Option<KemAlgo> = None;
+        let (wire, eph_kem, hello_bytes, nonce) = loop {
+            let eph_kem = crate::cpu::offload(move || KemKeypair::generate_ephemeral(kem)).await;
+            let mut nonce = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut nonce);
+            let mut ext = Ext::new();
+            if let Some(from) = retried_from {
+                ext.set(crate::wire::HELLO_EXT_RETRIED_FROM, vec![from.as_u8()]);
+            }
+            let hello = HandshakeHello {
+                min_version: WIRE_VERSION_MIN,
+                max_version: WIRE_VERSION_MAX,
+                offer: policy.offer(),
+                nonce,
+                kem_algo: kem.as_u8(),
+                eph_kem_pubkey: eph_kem.kem_pubkey_bytes(),
+                ext,
+            };
+            let hello_bytes = hello.to_bytes();
+            io.send(hello.to_wire().encode()).await?;
+            let wire = loop {
+                let wire = io.expect_any(&[MessageType::HandshakeAuth, MessageType::HandshakeRetry]).await?;
+                if wire.msg_type == MessageType::HandshakeRetry && retried_from.is_some() {
+                    // A copy of the retry we already followed; anything else
+                    // is a second retry, which the protocol doesn't allow.
+                    if HandshakeRetry::from_bytes(&wire.payload)?.kem_algo == kem.as_u8() {
+                        io.resend().await?;
+                        continue;
+                    }
+                    return Err(Error::Wire("responder asked for a second KEM retry".into()));
+                }
+                break wire;
+            };
+            if wire.msg_type == MessageType::HandshakeRetry {
+                let asked = HandshakeRetry::from_bytes(&wire.payload)?.kem_algo;
+                let next = policy
+                    .accept_kem(asked)
+                    .filter(|k| *k != kem)
+                    .ok_or_else(|| Error::Wire(format!("responder asked for KEM {asked:#04x}, outside our offer")))?;
+                retried_from = Some(kem);
+                kem = next;
+                continue;
+            }
+            break (wire, eph_kem, hello_bytes, nonce);
+        };
         let resp = HandshakeResponse::from_bytes(&wire.payload)?;
         let negotiated_version =
             negotiate_version(WIRE_VERSION_MIN, WIRE_VERSION_MAX, resp.min_version, resp.max_version)?;
         if resp.version != negotiated_version {
             return Err(Error::Wire("responder chose a version outside the negotiation".into()));
         }
+        // The choice must come from our own offer: anything else is a
+        // responder ignoring the rules or an attacker, and is refused.
+        let suite = policy
+            .accept(resp.hash, resp.cipher)
+            .ok_or_else(|| Error::Wire(format!("responder chose hash {:#06x}, cipher {:#06x}, outside our offer", resp.hash, resp.cipher)))?;
         let ct = resp.kem_ciphertext.clone();
         let ss = Zeroizing::new(
-            crate::cpu::offload(move || eph_kem.decapsulate(&ct))
+            crate::cpu::offload(move || eph_kem.decapsulate(&ct, suite.hash))
                 .await
                 .map_err(|e| Error::Crypto(format!("handshake KEM decapsulate failed: {e}")))?,
         );
-        let hs = HandshakeKeys::new(&ss, &hello_bytes, &resp);
-        let (bundle_r, sig_r) = open_identity(&hs.responder, &hs.th1, &resp.sealed)?;
+        let hs = HandshakeKeys::new(suite, &ss, &hello_bytes, &resp);
+        let r = hs.open(&hs.responder, &hs.th1, &resp.sealed)?;
         let remote_signing_algo = {
-            let (b, s, m) = (bundle_r.clone(), sig_r.clone(), responder_signed(&hs.th1, &bundle_r));
+            let (b, s, m) = (r.bundle.clone(), r.sig.clone(), hs.responder_signed(&r));
             crate::cpu::offload(move || check_peer(&b, &s, &m)).await?
         };
+        let bundle_r = r.bundle.clone();
         let remote_peer = peer_id_from_signing_pubkey(&bundle_r);
         if let Some(expected) = expected_peer {
             if remote_peer != expected {
@@ -1029,17 +1089,17 @@ impl PeerLink {
             }
         }
 
-        let th2 = transcript_step("tarnet link v2 th2", &hs.th1, &bundle_r, &sig_r);
-        let bundle_i = identity.identity.signing.signing_pubkey_bytes();
-        let sig_i = {
-            let (id, m) = (identity.clone(), initiator_signed(&th2, &bundle_i));
+        let th2 = hs.step("tarnet link v3 th2", &hs.th1, &r.bundle, &r.sig);
+        let mut i = Sealed::ours(identity.identity.signing.signing_pubkey_bytes());
+        i.sig = {
+            let (id, m) = (identity.clone(), hs.initiator_signed(&r, &i));
             crate::cpu::offload(move || id.sign(&m)).await
         };
-        let sealed = seal_identity(&hs.initiator, &th2, &bundle_i, &sig_i);
+        let sealed = hs.seal(&hs.initiator, &th2, &i);
         io.send(HandshakeAuth { sealed }.to_wire().encode()).await?;
-        let th3 = transcript_step("tarnet link v2 th3", &th2, &bundle_i, &sig_i);
-        let session = session_secret(&ss, &th3);
-        let crypto = LinkCrypto::derive(&session, true).with_chain(&session, th3);
+        let th3 = hs.step("tarnet link v3 th3", &th2, &i.bundle, &i.sig);
+        let session = hs.session(&ss, &th3);
+        let crypto = LinkCrypto::derive(suite, &session, true).with_chain(&session, th3, &nonce, &resp.nonce);
 
         // Receive and verify the responder's confirm. Any frame that decrypts
         // under the session keys proves the responder holds them just as well
@@ -1047,7 +1107,7 @@ impl PeerLink {
         // the handshake — the confirm may have been lost or overtaken.
         let mut crypto = crypto;
         let mut early_frames = std::collections::VecDeque::new();
-        let expected_peer_confirm = compute_confirm_hash(&session, false);
+        let expected_peer_confirm = compute_confirm_hash(suite.hash, &session);
         loop {
             let raw = io.recv_raw().await?;
             if raw.len() >= SEQ_SIZE + TAG_SIZE {
@@ -1075,9 +1135,11 @@ impl PeerLink {
         }
 
         log::info!(
-            "Link established (initiator) with {:?}, wire v{}",
+            "Link established (initiator) with {:?}, wire v{}, {}/{}",
             remote_peer,
-            negotiated_version
+            negotiated_version,
+            suite.hash,
+            suite.cipher,
         );
         transport.authenticated(remote_peer);
         let transport_name = transport.name();
@@ -1098,7 +1160,7 @@ impl PeerLink {
             remote_signing_algo,
             remote_signing_pubkey: bundle_r,
             is_initiator: true,
-            rekey_kem_algo: KemAlgo::MlKem1024P521,
+            rekey_kem_algo: kem,
             pending_rekey: tokio::sync::Mutex::new(None),
             rekey_reply: tokio::sync::Mutex::new(None),
             rekey_budget: std::sync::Mutex::new(RekeyBudget::new()),
@@ -1119,26 +1181,74 @@ impl PeerLink {
 
     /// Perform handshake as the responder (the side that called accept).
     pub async fn responder(transport: Box<dyn Transport>, identity: &Keypair) -> Result<Self> {
+        Self::responder_with(transport, identity, crate::suite::policy()).await
+    }
+
+    /// [`responder`](Self::responder) under a given hash and cipher policy.
+    pub(crate) async fn responder_with(
+        transport: Box<dyn Transport>,
+        identity: &Keypair,
+        policy: SuitePolicy,
+    ) -> Result<Self> {
         let deadline = handshake_deadline(transport.as_ref());
         let progress = HandshakeProgress::new(std::time::Instant::now().into());
-        let inner = Self::responder_inner(transport, identity, progress.clone());
+        let inner = Self::responder_inner(transport, identity, policy, progress.clone());
         with_handshake_deadline(deadline, progress, inner).await
     }
 
     async fn responder_inner(
         transport: Box<dyn Transport>,
         identity: &Keypair,
+        policy: SuitePolicy,
         progress: HandshakeProgress,
     ) -> Result<Self> {
         let mut io = HandshakeIo::new(transport.as_ref(), false, progress);
-        let wire = io.expect(MessageType::HandshakeHello).await?;
-        let hello = HandshakeHello::from_bytes(&wire.payload)?;
-        let hello_bytes = wire.payload;
+        // `retry`: the share KEM we turned down and the one we asked for.
+        let mut retry: Option<(u8, KemAlgo)> = None;
+        let (hello, hello_bytes, kem) = loop {
+            let wire = io.expect(MessageType::HandshakeHello).await?;
+            let hello = HandshakeHello::from_bytes(&wire.payload)?;
+            if !hello.offer.kems.contains(&hello.kem_algo) {
+                return Err(Error::Wire("Hello's key share is outside its own offer".into()));
+            }
+            let retried_from = hello.retried_from()?;
+            match (retry, retried_from) {
+                // A copy of the Hello we already answered with a retry.
+                (Some((refused, _)), None) if hello.kem_algo == refused => {
+                    io.resend().await?;
+                    continue;
+                }
+                // The Hello after our retry: it must name the share we
+                // turned down and use the KEM we asked for, and that KEM
+                // must be our first choice from its (now authenticated)
+                // offer. Anything else is a forged or rewritten retry.
+                (Some((refused, asked)), Some(from)) => {
+                    if from != refused || hello.kem_algo != asked.as_u8() || policy.choose_kem(&hello.offer) != Some(asked) {
+                        return Err(Error::Wire("Hello doesn't follow our KEM retry".into()));
+                    }
+                    break (hello, wire.payload, asked);
+                }
+                (None, Some(_)) => return Err(Error::Wire("Hello follows a KEM retry we never sent".into())),
+                (Some(_), None) => return Err(Error::Wire("second Hello without the retry it follows".into())),
+                (None, None) => {}
+            }
+            if let Some(kem) = policy.accept_kem(hello.kem_algo) {
+                break (hello, wire.payload, kem);
+            }
+            let asked = policy
+                .choose_kem(&hello.offer)
+                .ok_or_else(|| Error::Wire("initiator offers no KEM we accept".into()))?;
+            retry = Some((hello.kem_algo, asked));
+            io.send(HandshakeRetry::new(asked.as_u8()).to_wire().encode()).await?;
+        };
         let negotiated_version =
             negotiate_version(WIRE_VERSION_MIN, WIRE_VERSION_MAX, hello.min_version, hello.max_version)?;
+        let suite = policy
+            .choose(&hello.offer)
+            .ok_or_else(|| Error::Wire("initiator offers no hash or no cipher we accept".into()))?;
 
         let pk = hello.eph_kem_pubkey.clone();
-        let (ss, kem_ciphertext) = crate::cpu::offload(move || KemKeypair::encapsulate_to(&pk, KemAlgo::MlKem1024P521))
+        let (ss, kem_ciphertext) = crate::cpu::offload(move || KemKeypair::encapsulate_to(&pk, kem, suite.hash))
             .await
             .map_err(|e| Error::Crypto(format!("handshake KEM encapsulate failed: {e}")))?;
         let ss = Zeroizing::new(ss);
@@ -1148,35 +1258,38 @@ impl PeerLink {
             version: negotiated_version,
             min_version: WIRE_VERSION_MIN,
             max_version: WIRE_VERSION_MAX,
+            hash: suite.hash.as_u16(),
+            cipher: suite.cipher.as_u16(),
             nonce,
             kem_ciphertext,
             sealed: Vec::new(),
         };
-        let hs = HandshakeKeys::new(&ss, &hello_bytes, &resp);
-        let bundle_r = identity.identity.signing.signing_pubkey_bytes();
-        let sig_r = {
-            let (id, m) = (identity.clone(), responder_signed(&hs.th1, &bundle_r));
+        let hs = HandshakeKeys::new(suite, &ss, &hello_bytes, &resp);
+        let mut r = Sealed::ours(identity.identity.signing.signing_pubkey_bytes());
+        r.sig = {
+            let (id, m) = (identity.clone(), hs.responder_signed(&r));
             crate::cpu::offload(move || id.sign(&m)).await
         };
-        resp.sealed = seal_identity(&hs.responder, &hs.th1, &bundle_r, &sig_r);
+        resp.sealed = hs.seal(&hs.responder, &hs.th1, &r);
         io.send(resp.to_wire().encode()).await?;
 
         let wire = io.expect(MessageType::HandshakeAuth).await?;
         let auth_frame = std::mem::take(&mut io.last_received);
         let auth = HandshakeAuth::from_bytes(&wire.payload)?;
-        let th2 = transcript_step("tarnet link v2 th2", &hs.th1, &bundle_r, &sig_r);
-        let (bundle_i, sig_i) = open_identity(&hs.initiator, &th2, &auth.sealed)?;
+        let th2 = hs.step("tarnet link v3 th2", &hs.th1, &r.bundle, &r.sig);
+        let i = hs.open(&hs.initiator, &th2, &auth.sealed)?;
         let remote_signing_algo = {
-            let (b, s, m) = (bundle_i.clone(), sig_i.clone(), initiator_signed(&th2, &bundle_i));
+            let (b, s, m) = (i.bundle.clone(), i.sig.clone(), hs.initiator_signed(&r, &i));
             crate::cpu::offload(move || check_peer(&b, &s, &m)).await?
         };
-        let remote_peer = peer_id_from_signing_pubkey(&bundle_i);
-        let th3 = transcript_step("tarnet link v2 th3", &th2, &bundle_i, &sig_i);
-        let session = session_secret(&ss, &th3);
-        let crypto = LinkCrypto::derive(&session, false).with_chain(&session, th3);
+        let remote_peer = peer_id_from_signing_pubkey(&i.bundle);
+        let th3 = hs.step("tarnet link v3 th3", &th2, &i.bundle, &i.sig);
+        let bundle_i = i.bundle;
+        let session = hs.session(&ss, &th3);
+        let crypto = LinkCrypto::derive(suite, &session, false).with_chain(&session, th3, &hello.nonce, &nonce);
 
         let our_confirm = HandshakeConfirmMsg {
-            confirm_hash: compute_confirm_hash(&session, false),
+            confirm_hash: compute_confirm_hash(suite.hash, &session),
         }
         .to_wire()
         .encode();
@@ -1184,9 +1297,11 @@ impl PeerLink {
         let handshake_tail = Some((auth_frame, our_confirm));
 
         log::info!(
-            "Link established (responder) with {:?}, wire v{}",
+            "Link established (responder) with {:?}, wire v{}, {}/{}",
             remote_peer,
-            negotiated_version
+            negotiated_version,
+            suite.hash,
+            suite.cipher,
         );
         transport.authenticated(remote_peer);
         let transport_name = transport.name();
@@ -1207,7 +1322,7 @@ impl PeerLink {
             remote_signing_algo,
             remote_signing_pubkey: bundle_i,
             is_initiator: false,
-            rekey_kem_algo: KemAlgo::MlKem1024P521,
+            rekey_kem_algo: kem,
             pending_rekey: tokio::sync::Mutex::new(None),
             rekey_reply: tokio::sync::Mutex::new(None),
             rekey_budget: std::sync::Mutex::new(RekeyBudget::new()),
@@ -1892,6 +2007,11 @@ impl PeerLink {
     }
 
     /// Negotiated wire protocol version for this link.
+    /// The hash and cipher this link runs on.
+    pub async fn suite(&self) -> Choice {
+        self.crypto.lock().await.suite
+    }
+
     pub fn negotiated_version(&self) -> u8 {
         self.negotiated_version
     }
@@ -1995,11 +2115,11 @@ impl PeerLink {
         let eph_kem = crate::cpu::offload(move || KemKeypair::generate_ephemeral(algo)).await;
         let (epoch, transcript) = {
             let c = self.crypto.lock().await;
-            (c.epoch + 1, c.transcript)
+            (c.epoch + 1, c.link_nonces)
         };
         let mut rekey_msg = RekeyMsg {
             epoch,
-            kem_algo: self.rekey_kem_algo as u8,
+            kem_algo: self.rekey_kem_algo.as_u8(),
             kem_pubkey: eph_kem.kem_pubkey_bytes(),
             kem_ciphertext: Vec::new(),
             signature: Vec::new(),
@@ -2035,7 +2155,10 @@ impl PeerLink {
         // already link-authenticated by AEAD; this binds it to the peer's
         // long-term identity and to this link's handshake, so an attacker
         // holding only session keys can't take the rekey over.)
-        let transcript = self.crypto.lock().await.transcript;
+        let (transcript, link_hash) = {
+            let c = self.crypto.lock().await;
+            (c.link_nonces, c.suite.hash)
+        };
         if !peer_rekey.kem_pubkey.is_empty() {
             // A request we haven't answered costs real work: budget it
             // before the signature check, which costs some too.
@@ -2060,8 +2183,9 @@ impl PeerLink {
         if !valid {
             return Err(Error::Crypto("rekey signature invalid".into()));
         }
-        KemAlgo::from_u8(peer_rekey.kem_algo)
-            .map_err(|e| Error::Crypto(format!("unknown rekey KEM algo: {}", e)))?;
+        if peer_rekey.kem_algo != self.rekey_kem_algo.as_u8() {
+            return Err(Error::Crypto(format!("rekey under KEM {:#04x}, not the link's", peer_rekey.kem_algo)));
+        }
 
         if !peer_rekey.kem_pubkey.is_empty() {
             let tag = rekey_tag(&peer_rekey.kem_pubkey);
@@ -2087,14 +2211,14 @@ impl PeerLink {
             }
 
             let (pk, algo) = (peer_rekey.kem_pubkey.clone(), self.rekey_kem_algo);
-            let (kem_ss, kem_ct) = crate::cpu::offload(move || KemKeypair::encapsulate_to(&pk, algo))
+            let (kem_ss, kem_ct) = crate::cpu::offload(move || KemKeypair::encapsulate_to(&pk, algo, link_hash))
                 .await
                 .map_err(|e| Error::Crypto(format!("rekey KEM encapsulate failed: {}", e)))?;
             let kem_ss = Zeroizing::new(kem_ss);
 
             let mut reply = RekeyMsg {
                 epoch: peer_rekey.epoch,
-                kem_algo: self.rekey_kem_algo as u8,
+                kem_algo: self.rekey_kem_algo.as_u8(),
                 kem_pubkey: Vec::new(),
                 kem_ciphertext: kem_ct,
                 signature: Vec::new(),
@@ -2133,7 +2257,7 @@ impl PeerLink {
             // the same epoch while we are still installing this reply.
             let ct = peer_rekey.kem_ciphertext.clone();
             let (pending, kem_ss) = crate::cpu::offload(move || {
-                let ss = pending.eph_kem.decapsulate(&ct);
+                let ss = pending.eph_kem.decapsulate(&ct, link_hash);
                 (pending, ss)
             })
             .await;
@@ -2304,8 +2428,8 @@ mod tests {
     #[test]
     fn crypto_roundtrip() {
         let shared = [42u8; 32];
-        let mut initiator = LinkCrypto::derive(&shared, true);
-        let mut responder = LinkCrypto::derive(&shared, false);
+        let mut initiator = LinkCrypto::derive(SuitePolicy::default().preferred(), &shared, true);
+        let mut responder = LinkCrypto::derive(SuitePolicy::default().preferred(), &shared, false);
 
         let plaintext = b"hello tarnet link layer";
         let encrypted = initiator.encrypt(plaintext);
@@ -2320,8 +2444,8 @@ mod tests {
     #[test]
     fn crypto_tamper_detected() {
         let shared = [42u8; 32];
-        let mut initiator = LinkCrypto::derive(&shared, true);
-        let mut responder = LinkCrypto::derive(&shared, false);
+        let mut initiator = LinkCrypto::derive(SuitePolicy::default().preferred(), &shared, true);
+        let mut responder = LinkCrypto::derive(SuitePolicy::default().preferred(), &shared, false);
 
         let mut encrypted = initiator.encrypt(b"data");
         // Flip a ciphertext byte (after seq)
@@ -2332,8 +2456,8 @@ mod tests {
     #[test]
     fn replay_detection() {
         let shared = [42u8; 32];
-        let mut initiator = LinkCrypto::derive(&shared, true);
-        let mut responder = LinkCrypto::derive(&shared, false);
+        let mut initiator = LinkCrypto::derive(SuitePolicy::default().preferred(), &shared, true);
+        let mut responder = LinkCrypto::derive(SuitePolicy::default().preferred(), &shared, false);
 
         let enc1 = initiator.encrypt(b"msg1");
         let enc2 = initiator.encrypt(b"msg2");
@@ -2349,8 +2473,8 @@ mod tests {
     #[test]
     fn out_of_order_within_window() {
         let shared = [42u8; 32];
-        let mut initiator = LinkCrypto::derive(&shared, true);
-        let mut responder = LinkCrypto::derive(&shared, false);
+        let mut initiator = LinkCrypto::derive(SuitePolicy::default().preferred(), &shared, true);
+        let mut responder = LinkCrypto::derive(SuitePolicy::default().preferred(), &shared, false);
 
         let enc0 = initiator.encrypt(b"msg0");
         let enc1 = initiator.encrypt(b"msg1");
@@ -2365,7 +2489,7 @@ mod tests {
     #[test]
     fn sequence_counter_increments() {
         let shared = [42u8; 32];
-        let mut crypto = LinkCrypto::derive(&shared, true);
+        let mut crypto = LinkCrypto::derive(SuitePolicy::default().preferred(), &shared, true);
         assert_eq!(crypto.send_count(), 0);
         crypto.encrypt(b"msg1");
         assert_eq!(crypto.send_count(), 1);
@@ -2376,8 +2500,8 @@ mod tests {
     #[test]
     fn rekey_basic_roundtrip() {
         let shared = [42u8; 32];
-        let mut init = LinkCrypto::derive(&shared, true);
-        let mut resp = LinkCrypto::derive(&shared, false);
+        let mut init = LinkCrypto::derive(SuitePolicy::default().preferred(), &shared, true);
+        let mut resp = LinkCrypto::derive(SuitePolicy::default().preferred(), &shared, false);
 
         let d = init.encrypt(b"pre-rekey");
         assert_eq!(resp.decrypt(&d).unwrap(), b"pre-rekey");
@@ -2400,8 +2524,8 @@ mod tests {
         // old key until it gets the response. Those in-flight frames must still
         // decrypt via the responder's retained previous key.
         let shared = [7u8; 32];
-        let mut init = LinkCrypto::derive(&shared, true);
-        let mut resp = LinkCrypto::derive(&shared, false);
+        let mut init = LinkCrypto::derive(SuitePolicy::default().preferred(), &shared, true);
+        let mut resp = LinkCrypto::derive(SuitePolicy::default().preferred(), &shared, false);
 
         let d = init.encrypt(b"old-i2r");
         assert_eq!(resp.decrypt(&d).unwrap(), b"old-i2r");
@@ -2432,8 +2556,8 @@ mod tests {
         // decrypts), and is only rotated out at the next rekey — no indefinite
         // acceptance window across more than one epoch.
         let shared = [3u8; 32];
-        let mut init = LinkCrypto::derive(&shared, true);
-        let mut resp = LinkCrypto::derive(&shared, false);
+        let mut init = LinkCrypto::derive(SuitePolicy::default().preferred(), &shared, true);
+        let mut resp = LinkCrypto::derive(SuitePolicy::default().preferred(), &shared, false);
 
         let old_frame = init.encrypt(b"under-old"); // epoch 0, OLD key
         let new_shared = [5u8; 32];
@@ -2454,7 +2578,7 @@ mod tests {
         let newer_shared = [7u8; 32];
         resp.install_rekey(&newer_shared, false);
         init.install_rekey(&newer_shared, true);
-        let mut epoch0 = LinkCrypto::derive(&shared, true);
+        let mut epoch0 = LinkCrypto::derive(SuitePolicy::default().preferred(), &shared, true);
         let epoch0_frame = epoch0.encrypt(b"ancient");
         assert!(resp.decrypt(&epoch0_frame).is_err());
     }
@@ -2462,8 +2586,8 @@ mod tests {
     #[test]
     fn staged_rekey_switches_on_first_new_key_frame() {
         let shared = [11u8; 32];
-        let mut init = LinkCrypto::derive(&shared, true);
-        let mut resp = LinkCrypto::derive(&shared, false);
+        let mut init = LinkCrypto::derive(SuitePolicy::default().preferred(), &shared, true);
+        let mut resp = LinkCrypto::derive(SuitePolicy::default().preferred(), &shared, false);
         let new_shared = [12u8; 32];
 
         // Responder answers and stages; it keeps sending under the old key,
@@ -2492,8 +2616,8 @@ mod tests {
     #[test]
     fn restaged_rekey_replaces_unconfirmed_one() {
         let shared = [13u8; 32];
-        let mut init = LinkCrypto::derive(&shared, true);
-        let mut resp = LinkCrypto::derive(&shared, false);
+        let mut init = LinkCrypto::derive(SuitePolicy::default().preferred(), &shared, true);
+        let mut resp = LinkCrypto::derive(SuitePolicy::default().preferred(), &shared, false);
         resp.stage_rekey(&[14u8; 32], false, [1u8; 32]);
         resp.stage_rekey(&[15u8; 32], false, [2u8; 32]);
         init.install_rekey(&[15u8; 32], true);
@@ -2595,8 +2719,8 @@ mod tests {
     #[test]
     fn frame_seq_is_authenticated() {
         let shared = [42u8; 32];
-        let mut initiator = LinkCrypto::derive(&shared, true);
-        let mut responder = LinkCrypto::derive(&shared, false);
+        let mut initiator = LinkCrypto::derive(SuitePolicy::default().preferred(), &shared, true);
+        let mut responder = LinkCrypto::derive(SuitePolicy::default().preferred(), &shared, false);
         initiator.encrypt(b"first");
         let mut frame = initiator.encrypt(b"second");
         assert_eq!(&frame[..SEQ_SIZE], &1u64.to_be_bytes(), "seq travels in clear");
@@ -2976,6 +3100,99 @@ mod tests {
         bytes
     }
 
+    fn hello_with(kem: u8, kems: Vec<u8>, pk: Vec<u8>, retried_from: Option<u8>) -> HandshakeHello {
+        let mut offer = SuitePolicy::default().offer();
+        offer.kems = kems;
+        let mut ext = Ext::new();
+        if let Some(from) = retried_from {
+            ext.set(crate::wire::HELLO_EXT_RETRIED_FROM, vec![from]);
+        }
+        HandshakeHello {
+            min_version: WIRE_VERSION_MIN,
+            max_version: WIRE_VERSION_MAX,
+            offer,
+            nonce: [7; 32],
+            kem_algo: kem,
+            eph_kem_pubkey: pk,
+            ext,
+        }
+    }
+
+    async fn next_message(t: &LossyMem) -> WireMessage {
+        let mut buf = vec![0u8; HS_BUF];
+        let n = tokio::time::timeout(Duration::from_secs(5), t.recv(&mut buf)).await.unwrap().unwrap();
+        WireMessage::decode(&buf[..n]).unwrap()
+    }
+
+    /// Run a responder, feed it `hellos`, and return what it sent back and
+    /// how it ended (`None`: still waiting).
+    async fn responder_given(hellos: &[HandshakeHello]) -> (Vec<MessageType>, Option<Result<PeerLink>>) {
+        let (a, b) = lossy_pair(&[], &[]);
+        let identity = Keypair::generate();
+        let task = tokio::spawn(async move { PeerLink::responder(Box::new(a), &identity).await });
+        let mut replies = Vec::new();
+        for hello in hellos {
+            b.send(&hello.to_wire().encode()).await.unwrap();
+            let mut buf = vec![0u8; HS_BUF];
+            if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(5), b.recv(&mut buf)).await {
+                replies.push(WireMessage::decode(&buf[..n]).unwrap().msg_type);
+            }
+        }
+        let ended = tokio::time::timeout(Duration::from_millis(500), task).await.ok().map(|r| r.unwrap());
+        (replies, ended)
+    }
+
+    #[tokio::test]
+    async fn responder_asks_once_for_a_kem_it_accepts() {
+        const UNKNOWN: u8 = 0x77;
+        let ours = KemAlgo::MlKem1024P521.as_u8();
+        let pk = KemKeypair::generate_ephemeral(KemAlgo::MlKem1024P521).kem_pubkey_bytes();
+        let first = hello_with(UNKNOWN, vec![UNKNOWN, ours], pk.clone(), None);
+
+        // A share under a KEM we don't take, from an offer listing ours:
+        // retry naming ours; a copy of that Hello gets the retry again; the
+        // Hello that follows it properly gets the responder's Auth.
+        let followed = hello_with(ours, vec![UNKNOWN, ours], pk.clone(), Some(UNKNOWN));
+        let (replies, ended) = responder_given(&[first.clone(), first.clone(), followed]).await;
+        use MessageType::{HandshakeAuth as Auth, HandshakeRetry as Retry};
+        assert_eq!(replies, [Retry, Retry, Auth]);
+        assert!(ended.is_none(), "waits for the initiator's Auth");
+
+        let refused = |r: Option<Result<PeerLink>>, why: &str| match r {
+            Some(Err(Error::Wire(e))) => assert!(e.contains(why), "{e}"),
+            other => panic!("expected refusal ({why}), got {:?}", other.map(|r| r.map(|_| ()))),
+        };
+        // The Hello after a retry must name the share it replaces.
+        let wrong_from = hello_with(ours, vec![UNKNOWN, ours], pk.clone(), Some(0x55));
+        let (replies, ended) = responder_given(&[first.clone(), wrong_from]).await;
+        assert_eq!(replies, [Retry]);
+        refused(ended, "doesn't follow");
+        // A Hello claiming a retry we never sent: a forged retry.
+        let (_, ended) = responder_given(&[hello_with(ours, vec![UNKNOWN, ours], pk.clone(), Some(UNKNOWN))]).await;
+        refused(ended, "never sent");
+        // No KEM in common, and a share outside the sender's own offer.
+        let (_, ended) = responder_given(&[hello_with(UNKNOWN, vec![UNKNOWN], pk.clone(), None)]).await;
+        refused(ended, "no KEM we accept");
+        let (_, ended) = responder_given(&[hello_with(ours, vec![UNKNOWN], pk, None)]).await;
+        refused(ended, "outside its own offer");
+    }
+
+    #[tokio::test]
+    async fn initiator_refuses_a_retry_outside_its_offer() {
+        for asked in [KemAlgo::MlKem1024P521.as_u8(), 0x77] {
+            let (a, b) = lossy_pair(&[], &[]);
+            let identity = Keypair::generate();
+            let task = tokio::spawn(async move { PeerLink::initiator(Box::new(a), &identity, None).await });
+            let hello = next_message(&b).await;
+            assert_eq!(hello.msg_type, MessageType::HandshakeHello);
+            b.send(&HandshakeRetry::new(asked).to_wire().encode()).await.unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+            // Asking for the KEM the share already uses, or one we never
+            // offered, can only be a broken or hostile responder.
+            assert!(matches!(result, Err(Error::Wire(ref e)) if e.contains("outside our offer")), "{asked:#04x}");
+        }
+    }
+
     #[tokio::test]
     async fn handshake_rejects_invalid_p521_in_both_roles() {
         for first_byte in [0x00, 0x02] {
@@ -2986,8 +3203,11 @@ mod tests {
             let hello = HandshakeHello {
                 min_version: WIRE_VERSION_MIN,
                 max_version: WIRE_VERSION_MAX,
+                offer: SuitePolicy::default().offer(),
                 nonce: [42; 32],
+                kem_algo: KemAlgo::MlKem1024P521.as_u8(),
                 eph_kem_pubkey: low_order(eph.kem_pubkey_bytes(), first_byte),
+                ext: Ext::new(),
             };
             b.send(&hello.to_wire().encode()).await.unwrap();
             let result = tokio::time::timeout(Duration::from_secs(2), PeerLink::responder(Box::new(a), &identity))
@@ -2997,11 +3217,13 @@ mod tests {
 
             // Initiator: the responder's ciphertext.
             let (a, b) = lossy_pair(&[], &[]);
-            let (_, ct) = KemKeypair::encapsulate_to(&eph.kem_pubkey_bytes(), KemAlgo::MlKem1024P521).unwrap();
+            let (_, ct) = KemKeypair::encapsulate_to(&eph.kem_pubkey_bytes(), KemAlgo::MlKem1024P521, HashId::Blake3).unwrap();
             let resp = HandshakeResponse {
                 version: WIRE_VERSION_MAX,
                 min_version: WIRE_VERSION_MIN,
                 max_version: WIRE_VERSION_MAX,
+                hash: 1,
+                cipher: 1,
                 nonce: [7; 32],
                 kem_ciphertext: low_order(ct, first_byte),
                 sealed: vec![0; 64],
@@ -3090,7 +3312,7 @@ mod tests {
 
     #[test]
     fn rekey_is_due_by_age_and_chains_secrets() {
-        let mut c = LinkCrypto::derive(&[1; 32], true).with_chain(&[1; 32], [2; 32]);
+        let mut c = LinkCrypto::derive(SuitePolicy::default().preferred(), &[1; 32], true).with_chain(&[1; 32], [2; 32], &[0; 32], &[0; 32]);
         assert!(!c.should_rekey());
         c.installed_at = std::time::Instant::now() - REKEY_MAX_AGE;
         assert!(c.should_rekey());
@@ -3099,7 +3321,7 @@ mod tests {
         let a = *c.rekey_secret(1, &[9; 32], b"pk", b"ct");
         assert_ne!(a, *c.rekey_secret(2, &[9; 32], b"pk", b"ct"));
         assert_ne!(a, *c.rekey_secret(1, &[9; 32], b"pk", b"cu"));
-        let other = LinkCrypto::derive(&[3; 32], true).with_chain(&[3; 32], [2; 32]);
+        let other = LinkCrypto::derive(SuitePolicy::default().preferred(), &[3; 32], true).with_chain(&[3; 32], [2; 32], &[0; 32], &[0; 32]);
         assert_ne!(a, *other.rekey_secret(1, &[9; 32], b"pk", b"ct"));
         c.install_rekey(&a, true);
         assert!(!c.should_rekey());
@@ -3263,17 +3485,188 @@ mod tests {
     }
 
     #[test]
-    fn confirm_hash_deterministic_and_directional() {
+    fn confirm_hash_depends_on_hash_and_session() {
         let secret = [99u8; 32];
-        let h_init = compute_confirm_hash(&secret, true);
-        let h_init2 = compute_confirm_hash(&secret, true);
-        assert_eq!(h_init, h_init2);
+        let h = compute_confirm_hash(HashId::Blake3, &secret);
+        assert_eq!(h, compute_confirm_hash(HashId::Blake3, &secret));
+        assert_ne!(h, compute_confirm_hash(HashId::Shake256, &secret));
+        assert_ne!(h, compute_confirm_hash(HashId::Blake3, &[0u8; 32]));
+    }
 
-        let h_resp = compute_confirm_hash(&secret, false);
-        // Initiator and responder confirm hashes must differ
-        assert_ne!(h_init, h_resp);
+    fn policy(refuse: &[&str]) -> SuitePolicy {
+        SuitePolicy::refusing(&refuse.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+    }
 
-        let h3 = compute_confirm_hash(&[0u8; 32], true);
-        assert_ne!(h_init, h3);
+    /// Links come up on every pair a policy can leave, both ends agree on
+    /// the responder's pick from the initiator's offer, and traffic flows.
+    #[tokio::test]
+    async fn handshake_negotiates_every_policy_pair() {
+        let cases: &[(&[&str], &[&str], Choice)] = &[
+            (&[], &[], Choice { hash: HashId::Blake3, cipher: CipherId::ChaCha }),
+            (&["blake3"], &[], Choice { hash: HashId::Shake256, cipher: CipherId::ChaCha }),
+            (&[], &["chacha"], Choice { hash: HashId::Blake3, cipher: CipherId::Aes }),
+            (&["chacha", "aes"], &[], Choice { hash: HashId::Blake3, cipher: CipherId::Serpent }),
+            (&["blake3", "chacha"], &["aes"], Choice { hash: HashId::Shake256, cipher: CipherId::Serpent }),
+        ];
+        for (refuse_i, refuse_r, expected) in cases {
+            let (a, b) = lossy_pair(&[], &[]);
+            let (ia, ib) = (Keypair::generate(), Keypair::generate());
+            let (la, lb) = tokio::join!(
+                PeerLink::initiator_with(Box::new(a), &ia, None, policy(refuse_i)),
+                PeerLink::responder_with(Box::new(b), &ib, policy(refuse_r)),
+            );
+            let (la, lb) = (la.unwrap(), lb.unwrap());
+            assert_eq!(la.suite().await, *expected, "{refuse_i:?} / {refuse_r:?}");
+            assert_eq!(lb.suite().await, *expected, "{refuse_i:?} / {refuse_r:?}");
+            assert_both_ways(&la, &lb).await;
+        }
+    }
+
+    /// KEMs: the initiator's share is used when the responder takes it;
+    /// otherwise one retry moves both to the responder's first choice from
+    /// the initiator's offer. Every handshake message fits `HS_BUF`, HQC's
+    /// included.
+    #[tokio::test]
+    async fn handshake_negotiates_the_kem_with_at_most_one_retry() {
+        use KemAlgo::{Hqc256P521 as Hqc, MlKem1024P521 as MlKem};
+        let ranked = |kems: Vec<KemAlgo>| SuitePolicy::default().with_kems(kems).unwrap();
+        let cases = [
+            // (initiator, responder, agreed KEM, retried)
+            (ranked(vec![MlKem, Hqc]), ranked(vec![MlKem, Hqc]), MlKem, false),
+            (ranked(vec![Hqc, MlKem]), ranked(vec![MlKem, Hqc]), Hqc, false),
+            (ranked(vec![MlKem, Hqc]), ranked(vec![Hqc]), Hqc, true),
+            (ranked(vec![Hqc, MlKem]), ranked(vec![MlKem]), MlKem, true),
+        ];
+        for (pi, pr, expected, retried) in cases {
+            let (a, b) = lossy_pair(&[], &[]);
+            let (log_a, log_b) = (SentLog::of(&a), SentLog::of(&b));
+            let (ia, ib) = (Keypair::generate(), Keypair::generate());
+            let (la, lb) = tokio::join!(
+                PeerLink::initiator_with(Box::new(a), &ia, None, pi.clone()),
+                PeerLink::responder_with(Box::new(b), &ib, pr.clone()),
+            );
+            let (la, lb) = (la.unwrap(), lb.unwrap());
+            assert_eq!((la.rekey_kem_algo, lb.rekey_kem_algo), (expected, expected), "{pi:?} / {pr:?}");
+            let hellos = log_a.count();
+            assert_eq!(hellos, if retried { 3 } else { 2 }, "Hello(s) + Auth from the initiator");
+            let biggest = log_a.sizes.lock().unwrap().iter().chain(log_b.sizes.lock().unwrap().iter()).copied().max().unwrap();
+            assert!(biggest <= HS_BUF, "{expected}: a {biggest}-byte handshake message exceeds HS_BUF {HS_BUF}");
+            assert_both_ways(&la, &lb).await;
+        }
+        // No KEM in common.
+        let (a, b) = lossy_pair(&[], &[]);
+        let (ia, ib) = (Keypair::generate(), Keypair::generate());
+        let (r, _) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(5), PeerLink::responder_with(Box::new(b), &ib, ranked(vec![MlKem]))),
+            tokio::time::timeout(Duration::from_secs(1), PeerLink::initiator_with(Box::new(a), &ia, None, ranked(vec![Hqc]))),
+        );
+        let err = r.expect("responder must refuse at once").err().expect("no common KEM");
+        assert!(matches!(err, Error::Wire(ref e) if e.contains("no KEM we accept")), "{err:?}");
+    }
+
+    /// Policies with no hash (or no cipher) in common: the responder refuses.
+    #[tokio::test]
+    async fn handshake_fails_without_a_common_pair() {
+        for (refuse_i, refuse_r) in [(&["blake3"][..], &["shake256"][..]), (&["chacha", "aes"], &["serpent"])] {
+            let (a, b) = lossy_pair(&[], &[]);
+            let (ia, ib) = (Keypair::generate(), Keypair::generate());
+            let (r, _) = tokio::join!(
+                tokio::time::timeout(Duration::from_secs(5), PeerLink::responder_with(Box::new(b), &ib, policy(refuse_r))),
+                tokio::time::timeout(Duration::from_secs(1), PeerLink::initiator_with(Box::new(a), &ia, None, policy(refuse_i))),
+            );
+            let err = r.expect("responder must refuse at once").err().expect("no common pair");
+            assert!(matches!(err, Error::Wire(ref e) if e.contains("we accept")), "{err:?}");
+        }
+    }
+
+    /// Forward frames between two transports, letting `edit` rewrite the
+    /// first frame from `from_i` (the initiator's hello).
+    async fn relay(i_side: LossyMem, r_side: LossyMem, edit: impl Fn(Vec<u8>) -> Vec<u8>) {
+        let mut first = true;
+        let (mut b1, mut b2) = (vec![0u8; 70000], vec![0u8; 70000]);
+        loop {
+            tokio::select! {
+                n = i_side.recv(&mut b1) => {
+                    let Ok(n) = n else { break };
+                    let mut f = b1[..n].to_vec();
+                    if first {
+                        f = edit(f);
+                        first = false;
+                    }
+                    let _ = r_side.send(&f).await;
+                }
+                n = r_side.recv(&mut b2) => {
+                    let Ok(n) = n else { break };
+                    let _ = i_side.send(&b2[..n]).await;
+                }
+            }
+        }
+    }
+
+    /// A man in the middle can't narrow the offer: the transcript and the
+    /// responder's signature cover the hello it received, so the initiator
+    /// sees the change and refuses even though both ends would accept the
+    /// pair left.
+    #[tokio::test]
+    async fn handshake_refuses_an_offer_narrowed_in_flight() {
+        let (a, mid_i) = lossy_pair(&[], &[]);
+        let (mid_r, b) = lossy_pair(&[], &[]);
+        let (ia, ib) = (Keypair::generate(), Keypair::generate());
+        let mitm = tokio::spawn(relay(mid_i, mid_r, |frame| {
+            let w = WireMessage::decode(&frame).unwrap();
+            let mut hello = HandshakeHello::from_bytes(&w.payload).unwrap();
+            hello.offer.hashes.retain(|h| *h != HashId::Blake3.as_u16());
+            hello.offer.ciphers.retain(|c| *c != CipherId::ChaCha.as_u16());
+            hello.to_wire().encode()
+        }));
+        let (li, lr) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(5), PeerLink::initiator_with(Box::new(a), &ia, None, SuitePolicy::default())),
+            tokio::time::timeout(Duration::from_secs(5), PeerLink::responder_with(Box::new(b), &ib, SuitePolicy::default())),
+        );
+        mitm.abort();
+        // Refused by the transcript (the sealed identity won't open) before
+        // the signature is even checked; either way it never comes up.
+        let err = li.expect("initiator must not hang").err().expect("narrowed offer must fail");
+        assert!(matches!(err, Error::Crypto(_)), "{err:?}");
+        assert!(!matches!(lr, Ok(Ok(_))), "responder must not complete either");
+
+        // The same relay passing the hello through untouched: link comes up.
+        let (a, mid_i) = lossy_pair(&[], &[]);
+        let (mid_r, b) = lossy_pair(&[], &[]);
+        let mitm = tokio::spawn(relay(mid_i, mid_r, |frame| frame));
+        let (li, lr) = tokio::join!(
+            PeerLink::initiator_with(Box::new(a), &ia, None, SuitePolicy::default()),
+            PeerLink::responder_with(Box::new(b), &ib, SuitePolicy::default()),
+        );
+        assert_both_ways(&li.unwrap(), &lr.unwrap()).await;
+        mitm.abort();
+    }
+
+    /// The initiator refuses a choice outside its own offer.
+    #[tokio::test]
+    async fn initiator_refuses_a_choice_outside_its_offer() {
+        let (a, b) = lossy_pair(&[], &[]);
+        let identity = Keypair::generate();
+        let init = tokio::spawn({
+            let identity = identity.clone();
+            async move { PeerLink::initiator_with(Box::new(a), &identity, None, policy(&["blake3"])).await }
+        });
+        let mut buf = vec![0u8; 70000];
+        let n = b.recv(&mut buf).await.unwrap();
+        let hello = HandshakeHello::from_bytes(&WireMessage::decode(&buf[..n]).unwrap().payload).unwrap();
+        let (_, ct) = KemKeypair::encapsulate_to(&hello.eph_kem_pubkey, KemAlgo::MlKem1024P521, HashId::Blake3).unwrap();
+        let resp = HandshakeResponse {
+            version: WIRE_VERSION_MAX,
+            min_version: WIRE_VERSION_MIN,
+            max_version: WIRE_VERSION_MAX,
+            hash: HashId::Blake3.as_u16(),
+            cipher: CipherId::ChaCha.as_u16(),
+            nonce: [7; 32],
+            kem_ciphertext: ct,
+            sealed: vec![0; 64],
+        };
+        b.send(&resp.to_wire().encode()).await.unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(2), init).await.unwrap().unwrap().err().unwrap();
+        assert!(matches!(err, Error::Wire(ref e) if e.contains("outside our offer")), "{err:?}");
     }
 }

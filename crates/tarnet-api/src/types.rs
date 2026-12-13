@@ -99,29 +99,51 @@ impl fmt::Display for SigningAlgo {
     }
 }
 
-/// KEM algorithm. Every KEM is ML-KEM-1024 (FIPS 203) + ECDH P-521,
-/// combined; the byte stays on the wire for future versions, and each
-/// version accepts exactly one value (no negotiation).
+/// KEM algorithm (`docs/spec/agility.md`, "KEM registry"). Negotiated like
+/// hashes and ciphers: offers list the ids a node accepts, and every message
+/// carrying a KEM key or ciphertext names its id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum KemAlgo {
+    /// ML-KEM-1024 (FIPS 203) + ECDH P-521, combined.
     MlKem1024P521 = 0x04,
+    /// HQC-256 (draft FIPS 207, code-based) + ECDH P-521, combined. The
+    /// fallback for a lattice break.
+    Hqc256P521 = 0x05,
 }
 
 impl KemAlgo {
+    /// Every KEM this build implements.
+    pub const ALL: &'static [KemAlgo] = &[KemAlgo::MlKem1024P521, KemAlgo::Hqc256P521];
+
     pub fn from_u8(v: u8) -> Result<Self, &'static str> {
         match v {
             0x04 => Ok(Self::MlKem1024P521),
+            0x05 => Ok(Self::Hqc256P521),
             _ => Err("unknown KEM algorithm"),
         }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Config and display name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::MlKem1024P521 => "mlkem1024_p521",
+            Self::Hqc256P521 => "hqc256_p521",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|k| k.name() == name)
     }
 }
 
 impl fmt::Display for KemAlgo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MlKem1024P521 => write!(f, "mlkem1024_p521"),
-        }
+        f.write_str(self.name())
     }
 }
 

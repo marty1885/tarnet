@@ -96,6 +96,13 @@ landmark = "auto"
 # default_roots = ["ml-dsa-87", "slh-dsa-shake-256s"]
 # default_signing = ["ml-dsa-65"]
 
+[crypto]
+# Hashes, ciphers and KEMs to stop trusting, e.g. after news of a break.
+# Links, circuits and stored objects using them are refused. Refusing every
+# hash, every cipher or every KEM is an error. Names: blake3, shake256,
+# chacha, aes, serpent, mlkem1024_p521, hqc256_p521.
+# refuse = []
+
 [bootstrap]
 # Bootstrap peer transport URIs (repeatable)
 # Supports: tcp://host:port, ws://host/path, wss://host/path

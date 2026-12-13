@@ -1418,6 +1418,7 @@ mod tests {
                 relay_peer_id: PeerId([0xCC; 32]),
                 kem_algo: 0x01,
                 kem_pubkey: vec![0; 32],
+                offer: Default::default(),
             },
             TnsRecord::Text("hello".to_string()),
         ];

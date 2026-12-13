@@ -8,14 +8,14 @@ use tarnet::identity::{verify_with_pubkey, KemKeypair, Keypair, SignedBy};
 fn audit_hybrid_kem_rejects_low_order_classical_component() {
     let key = KemKeypair::generate_ephemeral(KemAlgo::MlKem1024P521);
     let mut public = key.kem_pubkey_bytes();
-    let (_, mut ciphertext) = KemKeypair::encapsulate_to(&public, KemAlgo::MlKem1024P521).unwrap();
+    let (_, mut ciphertext) = KemKeypair::encapsulate_to(&public, KemAlgo::MlKem1024P521, tarnet::suite::HashId::Shake256).unwrap();
     for first_byte in [0, 1] {
         public[..32].fill(0);
         public[0] = first_byte;
         ciphertext[..32].fill(0);
         ciphertext[0] = first_byte;
-        assert!(KemKeypair::encapsulate_to(&public, KemAlgo::MlKem1024P521).is_err());
-        assert!(key.decapsulate(&ciphertext).is_err());
+        assert!(KemKeypair::encapsulate_to(&public, KemAlgo::MlKem1024P521, tarnet::suite::HashId::Shake256).is_err());
+        assert!(key.decapsulate(&ciphertext, tarnet::suite::HashId::Shake256).is_err());
     }
 }
 
@@ -24,16 +24,16 @@ fn audit_kem_rejects_truncated_and_extended_inputs() {
     for algo in [KemAlgo::MlKem1024P521] {
         let key = KemKeypair::generate_ephemeral(algo);
         let public = key.kem_pubkey_bytes();
-        let (_, ciphertext) = KemKeypair::encapsulate_to(&public, algo).unwrap();
+        let (_, ciphertext) = KemKeypair::encapsulate_to(&public, algo, tarnet::suite::HashId::Shake256).unwrap();
         let mut extended_public = public.clone();
         extended_public.push(0);
         let mut extended_ciphertext = ciphertext.clone();
         extended_ciphertext.push(0);
         for malformed in [&public[..public.len() - 1], &extended_public] {
-            assert!(KemKeypair::encapsulate_to(malformed, algo).is_err());
+            assert!(KemKeypair::encapsulate_to(malformed, algo, tarnet::suite::HashId::Shake256).is_err());
         }
         for malformed in [&ciphertext[..ciphertext.len() - 1], &extended_ciphertext] {
-            assert!(key.decapsulate(malformed).is_err());
+            assert!(key.decapsulate(malformed, tarnet::suite::HashId::Shake256).is_err());
         }
     }
 }
@@ -66,7 +66,7 @@ fn audit_invalid_p521_keys_and_signatures_are_rejected() {
 #[test]
 fn audit_expired_zone_root_can_be_replayed_to_fresh_store() {
     let owner = Keypair::generate_throwaway();
-    let original = VerifiedRecord::new_zone_key(&owner, 1, Duration::from_secs(1));
+    let original = VerifiedRecord::new_zone_key(&owner, 1, Duration::from_secs(1)).remove(0);
     let mut replay = original.into_inner();
     // The relay replaces the unsigned remaining TTL, after the original expired.
     replay.expires = Instant::now() + Duration::from_secs(24 * 3600);
@@ -86,14 +86,11 @@ fn audit_content_dictionary_guess_recovers_handle() {
 }
 
 #[test]
-fn audit_storage_node_can_decrypt_hello_wrapper() {
+fn audit_storage_node_can_read_hello() {
+    // Hellos are public by design; v13 dropped the obfuscation wrapper.
     let owner = Keypair::generate();
     let record = VerifiedRecord::new_hello(&owner, b"transport addresses", 1, Duration::from_secs(60));
-    let stored = record.record();
-    assert_eq!(
-        tarnet::dht::signed_record_decrypt(&stored.key, &stored.value).unwrap(),
-        b"transport addresses"
-    );
+    assert_eq!(record.record().value, b"transport addresses");
 }
 
 #[test]

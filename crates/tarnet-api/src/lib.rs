@@ -3,6 +3,8 @@ pub mod cert;
 pub mod error;
 pub mod ipc;
 pub mod service;
+pub mod suite;
+pub mod ext;
 pub mod types;
 
 pub use error::{ApiError, ApiResult};

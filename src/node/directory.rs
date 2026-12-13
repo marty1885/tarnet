@@ -209,8 +209,8 @@ fn crowded_wait(
     if other_seen.is_some_and(|seen| seen + Duration::from_secs(1) < since) {
         return Some(hysteresis);
     }
-    let tie = |p: &PeerId| blake3::hash(&[b"tarnet landmark tie".as_slice(), p.as_bytes()].concat());
-    (tie(other).as_bytes() < tie(me).as_bytes()).then(|| hysteresis * 2)
+    let tie = |p: &PeerId| tarnet_api::bundle::h("tarnet landmark tie v2", &[p.as_bytes()]);
+    (tie(other) < tie(me)).then(|| hysteresis * 2)
 }
 
 impl Node {

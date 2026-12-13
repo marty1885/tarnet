@@ -4,16 +4,21 @@
 //! ```text
 //! cell   = region(496) || trailer(16)
 //! region = body(480) || tag(16)          encrypted by every layer
-//! tag    = MAC(mac_key, inner || body)
+//! end    = cipher.aead(key, nonce = counter, aad = inner, body) = body' || tag
 //! ```
 //!
-//! Each layer has an outer and an inner trailer value, `inner = AES(prp, outer)`.
+//! Each layer has an outer and an inner trailer value, `inner = prp(p, outer)`.
 //! A cell moving inward (forward) arrives with the outer value and leaves with
 //! the inner one; outward (backward) the other way. Every layer XORs a
-//! XChaCha20 keystream over the region with the inner value as nonce, so
-//! relays see unrelated trailers. The layer where a cell is sealed or opened
-//! (the end layer) uses a different nonce space from layers it passes
-//! through, and its inner value is a plain counter: 8 zero bytes then a u64.
+//! keystream over the region with the inner value as nonce, so relays see
+//! unrelated trailers. The layer where a cell is sealed or opened (the end
+//! layer) uses keys of its own, separate from the pass-through ones, and its
+//! inner value is a plain counter: 8 zero bytes then a u64.
+//!
+//! Wire v13: every primitive comes from the layer's hash and cipher pair
+//! (`docs/spec/agility.md`): the pass-through keystream is `cipher.stream`,
+//! the trailer permutation `cipher.prp`, the end layer `cipher.aead`, every
+//! key `hash`.
 //! End-layer keys run under the symmetric epoch ratchet (counter >> 16), so
 //! a long-lived circuit forgets the keys of cells it has finished with; the
 //! pass-through keys and the trailer permutation stay fixed for the circuit.
@@ -21,14 +26,12 @@
 use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
-use aes::Aes256;
-use chacha20::cipher::{KeyIvInit, StreamCipher};
-use chacha20::XChaCha20;
-use subtle::ConstantTimeEq;
+use std::sync::Arc;
+
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::crypto::{mac_16, Ratchet};
+use crate::crypto::Ratchet;
+use crate::suite::{counter_nonce, CipherOps as _, Choice, HashOps as _, Prp};
 
 /// Full cell size on the wire.
 pub const CELL_SIZE: usize = 512;
@@ -52,39 +55,45 @@ const RECENT_TRAILERS: usize = 2048;
 /// be in flight.
 const PREV_KEEP: Duration = Duration::from_secs(120);
 
-/// Nonce suffix of the layer where a cell is sealed or opened.
-const END: u8 = 1;
-/// Nonce suffix of a layer a cell passes through.
-const THROUGH: u8 = 0;
-
 /// Keys of one direction of one onion layer. Each direction has one sealer
 /// and one opener, so the end ratchet advances the same way at both.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct LayerKeys {
+    /// The layer's hash and cipher.
+    #[zeroize(skip)]
+    suite: Choice,
     /// Pass-through keystream.
     stream: [u8; 32],
-    prp: [u8; 32],
+    /// Trailer permutation, prepared once (the ChaCha one costs 8
+    /// keystream calls to key).
+    #[zeroize(skip)]
+    prp: Arc<Prp>,
     /// Base of the end-layer keystream and MAC keys.
     end: Ratchet,
 }
 
-/// One epoch's end-layer keys.
+/// One epoch's end-layer key: the cipher's AEAD seals the body and writes
+/// the tag, so cell integrity rests on the cipher alone.
 #[derive(Zeroize, ZeroizeOnDrop)]
 struct EndKeys {
-    stream: [u8; 32],
-    mac: [u8; 32],
+    #[zeroize(skip)]
+    suite: Choice,
+    aead: [u8; 32],
 }
 
 impl EndKeys {
-    fn of(epoch_key: &[u8; 32]) -> Self {
-        Self {
-            stream: blake3::derive_key("tarnet onion v2 end stream", epoch_key),
-            mac: blake3::derive_key("tarnet onion v2 end mac", epoch_key),
-        }
+    fn of(suite: Choice, epoch_key: &[u8; 32]) -> Self {
+        Self { suite, aead: *suite.hash.kdf("tarnet onion v4 end aead", &[epoch_key]) }
     }
 
-    fn tag(&self, inner: &[u8; 16], body: &[u8]) -> [u8; 16] {
-        mac_16(&self.mac, &[inner, body])
+    /// `body || tag`. The nonce is the counter, unique under an epoch key;
+    /// the inner trailer is the associated data.
+    fn seal(&self, counter: u64, inner: &[u8; 16], body: &[u8]) -> Vec<u8> {
+        self.suite.cipher.seal(&self.aead, &counter_nonce(counter), inner, body)
+    }
+
+    fn open(&self, counter: u64, inner: &[u8; 16], region: &[u8]) -> Option<Vec<u8>> {
+        self.suite.cipher.open(&self.aead, &counter_nonce(counter), inner, region)
     }
 }
 
@@ -95,48 +104,46 @@ impl std::fmt::Debug for LayerKeys {
 }
 
 impl LayerKeys {
-    fn derive(secret: &[u8; 32], transcript: &[u8; 32], dir: &str) -> Self {
-        let mut material = Zeroizing::new([0u8; 64]);
-        material[..32].copy_from_slice(secret);
-        material[32..].copy_from_slice(transcript);
-        let key = |what: &str| {
-            blake3::derive_key(&format!("tarnet onion v2 {} {}", dir, what), &*material)
-        };
+    fn derive(suite: Choice, secret: &[u8; 32], transcript: &[u8; 32], dir: &str) -> Self {
+        let key = |what: &str| suite.hash.kdf(&format!("tarnet onion v3 {dir} {what}"), &[secret, transcript]);
         Self {
-            stream: key("stream"),
-            prp: key("prp"),
-            end: Ratchet::new(key("end")),
+            suite,
+            stream: *key("stream"),
+            prp: Arc::new(suite.cipher.prp(&key("prp"))),
+            end: Ratchet::new(suite.hash, *key("end")),
         }
     }
 
+    /// The layer's hash and cipher.
+    pub fn suite(&self) -> Choice {
+        self.suite
+    }
+
     fn inner_of(&self, outer: &[u8; 16]) -> [u8; 16] {
-        let mut block = (*outer).into();
-        Aes256::new((&self.prp).into()).encrypt_block(&mut block);
-        block.into()
+        let mut block = *outer;
+        self.prp.encrypt(&mut block);
+        block
     }
 
     fn outer_of(&self, inner: &[u8; 16]) -> [u8; 16] {
-        let mut block = (*inner).into();
-        Aes256::new((&self.prp).into()).decrypt_block(&mut block);
-        block.into()
+        let mut block = *inner;
+        self.prp.decrypt(&mut block);
+        block
     }
 
     /// The pass-through keystream.
     fn xor_through(&self, inner: &[u8; 16], region: &mut [u8]) {
-        xor_stream(&self.stream, inner, THROUGH, region);
+        self.suite.cipher.apply_stream(&self.stream, inner, region);
     }
 
     /// Seal `body` at this layer with `counter`: the end layer of a cell.
     /// Counters must grow; older epochs' keys are forgotten. Returns the
     /// region and this layer's outer trailer.
     fn seal(&mut self, counter: u64, body: &[u8; CELL_BODY_SIZE]) -> ([u8; CELL_REGION_SIZE], [u8; 16]) {
-        let keys = EndKeys::of(&Zeroizing::new(self.end.send_key(counter)));
+        let keys = EndKeys::of(self.suite, &Zeroizing::new(self.end.send_key(counter)));
         let inner = counter_trailer(counter);
-        let mut region = [0u8; CELL_REGION_SIZE];
-        region[..CELL_BODY_SIZE].copy_from_slice(body);
-        let tag = keys.tag(&inner, body);
-        region[CELL_BODY_SIZE..].copy_from_slice(&tag);
-        xor_stream(&keys.stream, &inner, END, &mut region);
+        let sealed = keys.seal(counter, &inner, body);
+        let region: [u8; CELL_REGION_SIZE] = sealed.as_slice().try_into().expect("AEAD adds a 16-byte tag");
         (region, self.outer_of(&inner))
     }
 
@@ -145,26 +152,15 @@ impl LayerKeys {
     /// with [`Self::commit`] once it is accepted as fresh.
     fn open(&self, inner: &[u8; 16], region: &[u8]) -> Option<(u64, [u8; CELL_BODY_SIZE])> {
         let counter = trailer_counter(inner)?;
-        let keys = EndKeys::of(&Zeroizing::new(self.end.recv_candidate(counter)?));
-        let mut plain = Zeroizing::new([0u8; CELL_REGION_SIZE]);
-        plain.copy_from_slice(region);
-        xor_stream(&keys.stream, inner, END, &mut plain[..]);
-        let body: [u8; CELL_BODY_SIZE] = plain[..CELL_BODY_SIZE].try_into().unwrap();
-        let expected = keys.tag(inner, &body);
-        bool::from(expected.ct_eq(&plain[CELL_BODY_SIZE..])).then_some((counter, body))
+        let keys = EndKeys::of(self.suite, &Zeroizing::new(self.end.recv_candidate(counter)?));
+        let plain = Zeroizing::new(keys.open(counter, inner, region)?);
+        Some((counter, plain.as_slice().try_into().ok()?))
     }
 
     /// An opened cell with `counter` was accepted: ratchet to its epoch.
     fn commit(&mut self, counter: u64) {
         self.end.commit(counter);
     }
-}
-
-fn xor_stream(key: &[u8; 32], inner: &[u8; 16], suffix: u8, region: &mut [u8]) {
-    let mut nonce = [0u8; 24];
-    nonce[..16].copy_from_slice(inner);
-    nonce[16] = suffix;
-    XChaCha20::new(key.into(), (&nonce).into()).apply_keystream(region);
 }
 
 fn counter_trailer(counter: u64) -> [u8; 16] {
@@ -197,12 +193,17 @@ pub struct HopKey {
 
 impl HopKey {
     /// Derive a layer's keys from a key-exchange secret and the hash of the
-    /// handshake transcript.
-    pub fn derive(secret: &[u8; 32], transcript: &[u8; 32]) -> Self {
+    /// handshake transcript, under the layer's hash and cipher.
+    pub fn derive(suite: Choice, secret: &[u8; 32], transcript: &[u8; 32]) -> Self {
         Self {
-            forward: LayerKeys::derive(secret, transcript, "forward"),
-            backward: LayerKeys::derive(secret, transcript, "backward"),
+            forward: LayerKeys::derive(suite, secret, transcript, "forward"),
+            backward: LayerKeys::derive(suite, secret, transcript, "backward"),
         }
+    }
+
+    /// The layer's hash and cipher.
+    pub fn suite(&self) -> Choice {
+        self.forward.suite
     }
 
     /// The same layer seen from the other end (end-to-end layers).
@@ -512,6 +513,11 @@ impl OnionLayers {
         }
     }
 
+    /// The innermost layer's hash and cipher.
+    pub fn last_suite(&self) -> Option<Choice> {
+        self.hops.last().map(HopKey::suite)
+    }
+
     pub fn len(&self) -> usize {
         self.hops.len()
     }
@@ -627,7 +633,12 @@ mod tests {
     use super::*;
 
     fn hop(n: u8) -> HopKey {
-        HopKey::derive(&[n; 32], &[n.wrapping_add(100); 32])
+        // Hops take turns through the pairs, so every test mixes ciphers.
+        let suite = Choice {
+            hash: crate::suite::HashId::ALL[n as usize % 2],
+            cipher: crate::suite::CipherId::ALL[n as usize % 3],
+        };
+        HopKey::derive(suite, &[n; 32], &[n.wrapping_add(100); 32])
     }
 
     fn body(text: &[u8]) -> [u8; CELL_BODY_SIZE] {

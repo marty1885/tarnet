@@ -1,15 +1,18 @@
 use crate::types::{Error, PeerId, RecordType, Result, ScopedAddress, TransportType};
 
-/// Minimum supported version. Version 11 adds full route dump chunk indices.
-pub const WIRE_VERSION_MIN: u8 = 12;
+/// Minimum supported version. Version 13 negotiates hashes and ciphers and
+/// adds extension blocks (`docs/spec/agility.md`).
+pub const WIRE_VERSION_MIN: u8 = 13;
 /// Maximum (current) wire protocol version this node supports.
-pub const WIRE_VERSION_MAX: u8 = 12;
+pub const WIRE_VERSION_MAX: u8 = 13;
 /// Current wire version used in outgoing messages.
 pub const WIRE_VERSION: u8 = WIRE_VERSION_MAX;
 pub const HEADER_SIZE: usize = 5;
 pub const MAX_PAYLOAD: usize = 65535;
 
 use crate::codec::Reader;
+use crate::suite::Offer;
+use tarnet_api::ext::Ext;
 
 macro_rules! enum_with_u16 {
     ($(#[$meta:meta])* $vis:vis enum $name:ident { $($variant:ident = $val:expr),* $(,)? }) => {
@@ -51,6 +54,7 @@ enum_with_u16! {
         HandshakeConfirm = 0x0003,
         Rekey = 0x0004,
         Keepalive = 0x0005,
+        HandshakeRetry = 0x0006,
         // Routing (0x01xx)
         RouteUpdate = 0x0110,
         RouteDigest = 0x0111,
@@ -129,8 +133,12 @@ impl WireMessage {
         if data.len() < HEADER_SIZE {
             return Err(Error::Wire("message too short for header".into()));
         }
+        // The header's version is informational: the Hello's range and the
+        // link's negotiated version decide what a message means. Any version
+        // from our minimum up is accepted, so a later release can raise its
+        // own without today's nodes dropping its Hellos or tunnel messages.
         let ver = data[0];
-        if ver < WIRE_VERSION_MIN || ver > WIRE_VERSION_MAX {
+        if ver < WIRE_VERSION_MIN {
             return Err(Error::Wire(format!(
                 "unsupported version: {} (supported {}-{})",
                 ver, WIRE_VERSION_MIN, WIRE_VERSION_MAX,
@@ -154,70 +162,144 @@ impl WireMessage {
 
 // ── Specific message payload structs ──
 
-/// HandshakeHello, initiator → responder (link handshake v2, see
-/// `docs/spec/identity.md`): `min_version(u8) || max_version(u8) ||
-/// nonce(32) || eph_kem_pk_len(u16) || eph_kem_pk`. The KEM key is the hybrid
-/// one; no identity travels in the clear.
+/// HandshakeHello, initiator → responder (link handshake v3, see
+/// `docs/spec/identity.md`): `min_version(u8) || max_version(u8) || offer ||
+/// nonce(32) || kem(u8) || eph_kem_pk_len(u16) || eph_kem_pk || ext`.
+/// `offer` lists the hashes, ciphers and KEMs the initiator accepts
+/// (`docs/spec/agility.md`); `kem` names the KEM of the key share. No
+/// identity travels in the clear.
+///
+/// Extension [`HELLO_EXT_RETRIED_FROM`] (one byte) marks a Hello sent after a
+/// [`HandshakeRetry`]: the KEM of the share the responder turned down.
 #[derive(Debug, Clone)]
 pub struct HandshakeHello {
     pub min_version: u8,
     pub max_version: u8,
+    pub offer: Offer,
     pub nonce: [u8; 32],
+    pub kem_algo: u8,
     pub eph_kem_pubkey: Vec<u8>,
+    pub ext: Ext,
 }
+
+/// Hello extension: the KEM of the share a [`HandshakeRetry`] turned down.
+pub const HELLO_EXT_RETRIED_FROM: u16 = 0x0001;
 
 impl HandshakeHello {
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(2 + 32 + 2 + self.eph_kem_pubkey.len());
+        let mut buf = Vec::with_capacity(2 + self.offer.encoded_len() + 32 + 3 + self.eph_kem_pubkey.len());
         buf.push(self.min_version);
         buf.push(self.max_version);
+        self.offer.encode(&mut buf);
         buf.extend_from_slice(&self.nonce);
+        buf.push(self.kem_algo);
         buf.extend_from_slice(&(self.eph_kem_pubkey.len() as u16).to_be_bytes());
         buf.extend_from_slice(&self.eph_kem_pubkey);
+        self.ext.encode(&mut buf);
         buf
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         let mut r = Reader::new(data);
         let (min_version, max_version) = (r.read_u8()?, r.read_u8()?);
+        let offer = r.read_offer()?;
         let nonce = r.read_array::<32>()?;
+        let kem_algo = r.read_u8()?;
         let len = r.read_u16()? as usize;
         let eph_kem_pubkey = r.read_bytes(len)?;
+        let ext = r.read_ext(&[HELLO_EXT_RETRIED_FROM])?;
         r.finish()?;
         Ok(Self {
             min_version,
             max_version,
+            offer,
             nonce,
+            kem_algo,
             eph_kem_pubkey,
+            ext,
         })
     }
 
     pub fn to_wire(&self) -> WireMessage {
         WireMessage::new(MessageType::HandshakeHello, self.to_bytes())
     }
+
+    /// The KEM a [`HandshakeRetry`] turned down, if this Hello follows one.
+    pub fn retried_from(&self) -> Result<Option<u8>> {
+        match self.ext.get(HELLO_EXT_RETRIED_FROM) {
+            None => Ok(None),
+            Some([k]) => Ok(Some(*k)),
+            Some(_) => Err(Error::Wire("retried-from extension must be one byte".into())),
+        }
+    }
+}
+
+/// HandshakeRetry, responder → initiator: `kem(u8) || ext`. It travels
+/// before a link version is agreed, so the extension block is its only room
+/// to grow. The responder doesn't
+/// accept the KEM of the Hello's key share and asks for a share under `kem`,
+/// its first choice among the KEMs the initiator offered. Unauthenticated:
+/// the next Hello names the KEM it replaces, and the responder refuses that
+/// Hello if it would have accepted the original share, so a forged retry
+/// only fails the handshake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandshakeRetry {
+    pub kem_algo: u8,
+    pub ext: Ext,
+}
+
+impl HandshakeRetry {
+    pub fn new(kem_algo: u8) -> Self {
+        Self { kem_algo, ext: Ext::new() }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![self.kem_algo];
+        self.ext.encode(&mut buf);
+        buf
+    }
+
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(data);
+        let kem_algo = r.read_u8()?;
+        let ext = r.read_ext(&[])?;
+        r.finish()?;
+        Ok(Self { kem_algo, ext })
+    }
+
+    pub fn to_wire(&self) -> WireMessage {
+        WireMessage::new(MessageType::HandshakeRetry, self.to_bytes())
+    }
 }
 
 /// The responder's HandshakeAuth: `version(u8) || min_version(u8) ||
-/// max_version(u8) || nonce(32) || ct_len(u16) || kem_ct || sealed_len(u16)
-/// || sealed`, where `sealed` is the responder's bundle and signature
-/// encrypted under the handshake key.
+/// max_version(u8) || hash(u16) || cipher(u16) || nonce(32) || ct_len(u16) ||
+/// kem_ct || sealed_len(u16) || sealed`, where `hash` and `cipher` are the
+/// responder's choice from the offer and `sealed` is its bundle and
+/// signature encrypted under the handshake key.
 #[derive(Debug, Clone)]
 pub struct HandshakeResponse {
     pub version: u8,
     pub min_version: u8,
     pub max_version: u8,
+    /// Raw ids: the initiator checks them against its own offer.
+    pub hash: u16,
+    pub cipher: u16,
     pub nonce: [u8; 32],
     pub kem_ciphertext: Vec<u8>,
     pub sealed: Vec<u8>,
 }
 
 impl HandshakeResponse {
-    /// Everything before `sealed`: what the first transcript hash covers.
+    /// Everything before `sealed`: `m2`, what the first transcript hash and
+    /// both signatures cover.
     pub fn header_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(3 + 32 + 2 + self.kem_ciphertext.len());
+        let mut buf = Vec::with_capacity(3 + 4 + 32 + 2 + self.kem_ciphertext.len());
         buf.push(self.version);
         buf.push(self.min_version);
         buf.push(self.max_version);
+        buf.extend_from_slice(&self.hash.to_be_bytes());
+        buf.extend_from_slice(&self.cipher.to_be_bytes());
         buf.extend_from_slice(&self.nonce);
         buf.extend_from_slice(&(self.kem_ciphertext.len() as u16).to_be_bytes());
         buf.extend_from_slice(&self.kem_ciphertext);
@@ -235,6 +317,7 @@ impl HandshakeResponse {
         let mut r = Reader::new(data);
         let version = r.read_u8()?;
         let (min_version, max_version) = (r.read_u8()?, r.read_u8()?);
+        let (hash, cipher) = (r.read_u16()?, r.read_u16()?);
         let nonce = r.read_array::<32>()?;
         let len = r.read_u16()? as usize;
         let kem_ciphertext = r.read_bytes(len)?;
@@ -245,6 +328,8 @@ impl HandshakeResponse {
             version,
             min_version,
             max_version,
+            hash,
+            cipher,
             nonce,
             kem_ciphertext,
             sealed,
@@ -256,7 +341,7 @@ impl HandshakeResponse {
     }
 }
 
-/// HandshakeConfirm: BLAKE2b(shared_secret || "confirm") — 32 bytes
+/// HandshakeConfirm: `hash("tarnet link v3 confirm", session)`, 32 bytes.
 #[derive(Debug, Clone)]
 pub struct HandshakeConfirmMsg {
     pub confirm_hash: [u8; 32],
@@ -295,12 +380,13 @@ pub struct RekeyMsg {
 
 impl RekeyMsg {
     /// Bytes covered by the signature: a domain label, the link's handshake
-    /// transcript, the epoch, kem_algo, and the KEM pubkey and ciphertext,
-    /// each length-prefixed (a request's key and a reply's ciphertext with
-    /// the same bytes sign differently).
-    pub fn signable_bytes(&self, transcript: &[u8; 32]) -> Vec<u8> {
-        let mut buf = b"tarnet link rekey v2".to_vec();
-        buf.extend_from_slice(transcript);
+    /// nonces (`nonce_i || nonce_r`, raw, so no negotiated hash is trusted),
+    /// the epoch, kem_algo, and the KEM pubkey and ciphertext, each
+    /// length-prefixed (a request's key and a reply's ciphertext with the
+    /// same bytes sign differently).
+    pub fn signable_bytes(&self, link_nonces: &[u8; 64]) -> Vec<u8> {
+        let mut buf = b"tarnet link rekey v3".to_vec();
+        buf.extend_from_slice(link_nonces);
         buf.extend_from_slice(&self.epoch.to_be_bytes());
         buf.push(self.kem_algo);
         for field in [&self.kem_pubkey, &self.kem_ciphertext] {
@@ -558,8 +644,7 @@ impl RouteDigestMsg {
         let mut result = Self::of(entries);
         let mut input = result.digest.to_vec();
         input.push(degree);
-        let key = blake3::derive_key("tarnet route digest degree v1", &input);
-        result.digest.copy_from_slice(&key[..16]);
+        tarnet_api::bundle::h_into("tarnet route digest degree v2", &[&input], &mut result.digest);
         result
     }
 
@@ -572,9 +657,10 @@ impl RouteDigestMsg {
             e.write(&mut buf);
             count += 1;
         }
-        let key = blake3::derive_key("tarnet route digest v1", &buf);
+        let mut digest = [0u8; 16];
+        tarnet_api::bundle::h_into("tarnet route digest v2", &[&buf], &mut digest);
         Self {
-            digest: key[..16].try_into().unwrap(),
+            digest,
             count: count.min(u16::MAX as usize) as u16,
         }
     }
@@ -724,7 +810,7 @@ impl SampleResultMsg {
         let sample = match r.read_u8()? {
             0 => {
                 let peer = PeerId(r.read_array::<32>()?);
-                let path = r.read_peers(SAMPLE_PATH_MAX, "SampleResult path")?;
+                let path = r.read_peers(READ_PEERS_MAX, "SampleResult path")?;
                 let addr_len = r.read_u16()? as usize;
                 let address = if addr_len == 0 {
                     None
@@ -747,6 +833,13 @@ impl SampleResultMsg {
 
 // ── Addresses and the directory ──
 
+/// Longest peer list (path, hints) a reader accepts. Writers keep to the
+/// tighter per-list limits below; readers allow this much so a later
+/// release can lengthen paths without today's nodes refusing its messages.
+pub const READ_PEERS_MAX: usize = 32;
+/// Most address-record entries a reader accepts (writers: [`ADDRESS_ENTRIES_MAX`]).
+pub const READ_ADDRESS_ENTRIES_MAX: usize = 8;
+
 /// Most entries (nearest landmarks) in an address record.
 pub const ADDRESS_ENTRIES_MAX: usize = 3;
 /// Most nodes in an address path (`PATH_MAX`).
@@ -767,15 +860,16 @@ pub struct AddressEntry {
 
 /// A node's signed address:
 /// `peer(32) || seq(u32) || ttl_secs(u32) || count(u8) ||
-/// count × (landmark(32) || path_len(u8) || path(32 × path_len)) ||
+/// count × (landmark(32) || path_len(u8) || path(32 × path_len)) || ext ||
 /// signer_algo(u8) || pk_len(u16) || signer_pubkey || sig_len(u16) || signature`,
-/// signed over `"tarnet address v2"` and the body except its mutable TTL.
+/// signed over `"tarnet address v3"` and the body except its mutable TTL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddressRecord {
     pub peer: PeerId,
     pub seq: u32,
     pub ttl_secs: u32,
     pub entries: Vec<AddressEntry>,
+    pub ext: Ext,
     pub signer_algo: u8,
     pub signer_pubkey: Vec<u8>,
     pub signature: Vec<u8>,
@@ -792,6 +886,7 @@ impl AddressRecord {
             buf.extend_from_slice(e.landmark.as_bytes());
             write_peers(&mut buf, &e.path, PATH_MAX);
         }
+        self.ext.encode(&mut buf);
         buf
     }
 
@@ -807,6 +902,7 @@ impl AddressRecord {
             seq,
             ttl_secs,
             entries,
+            ext: Ext::new(),
             signer_algo: keypair.identity.signing_algo() as u8,
             signer_pubkey: keypair.identity.signing.signing_pubkey_bytes(),
             signature: Vec::new(),
@@ -818,9 +914,9 @@ impl AddressRecord {
     /// The bytes the signature covers.
     pub fn signed_bytes(&self) -> Vec<u8> {
         let body = self.body();
-        let mut msg = b"tarnet address v2".to_vec();
+        let mut msg = b"tarnet address v3".to_vec();
         msg.extend_from_slice(&body[..36]); // peer and sequence
-        msg.extend_from_slice(&body[40..]); // entries; remaining TTL is mutable
+        msg.extend_from_slice(&body[40..]); // entries and ext; remaining TTL is mutable
         msg
     }
 
@@ -861,15 +957,16 @@ impl AddressRecord {
         let seq = r.read_u32()?;
         let ttl_secs = r.read_u32()?;
         let count = r.read_u8()? as usize;
-        if count > ADDRESS_ENTRIES_MAX {
+        if count > READ_ADDRESS_ENTRIES_MAX {
             return Err(Error::Wire(format!("address record has {} entries", count)));
         }
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
             let landmark = PeerId(r.read_array::<32>()?);
-            let path = r.read_peers(PATH_MAX, "address path")?;
+            let path = r.read_peers(READ_PEERS_MAX, "address path")?;
             entries.push(AddressEntry { landmark, path });
         }
+        let ext = r.read_ext(&[])?;
         let signer_algo = r.read_u8()?;
         let pk_len = r.read_u16()? as usize;
         let signer_pubkey = r.read_bytes(pk_len)?;
@@ -880,6 +977,7 @@ impl AddressRecord {
             seq,
             ttl_secs,
             entries,
+            ext,
             signer_algo,
             signer_pubkey,
             signature,
@@ -957,7 +1055,7 @@ impl RouteSearchFoundMsg {
         let mut r = Reader::new(data);
         let nonce = r.read_array::<16>()?;
         let target = PeerId(r.read_array::<32>()?);
-        let hops = r.read_peers(ROUTE_SEARCH_PATH_MAX, "RouteSearchFound")?;
+        let hops = r.read_peers(READ_PEERS_MAX.max(ROUTE_SEARCH_PATH_MAX), "RouteSearchFound")?;
         r.finish()?;
         Ok(Self { nonce, target, hops })
     }
@@ -1107,7 +1205,7 @@ impl PathTraceMsg {
         let mut r = Reader::new(data);
         let token = r.read_array::<32>()?;
         let target = PeerId(r.read_array::<32>()?);
-        let path = r.read_peers(PATH_TRACE_MAX, "PathTrace")?;
+        let path = r.read_peers(READ_PEERS_MAX, "PathTrace")?;
         r.finish()?;
         Ok(Self {
             token,
@@ -1139,7 +1237,7 @@ impl PathTraceResultMsg {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         let mut r = Reader::new(data);
         let token = r.read_array::<32>()?;
-        let path = r.read_peers(PATH_TRACE_MAX, "PathTraceResult")?;
+        let path = r.read_peers(READ_PEERS_MAX, "PathTraceResult")?;
         r.finish()?;
         Ok(Self { token, path })
     }
@@ -1168,8 +1266,11 @@ pub mod walk_flags {
 /// count: nothing here distinguishes the originator of a walking message from
 /// a node forwarding someone else's walk. See `docs/spec/dht.md`.
 ///
-/// Wire: version(u8) || flags(u8) || greedy_budget(u8) || bloom_salt(u32 BE) || bloom(256)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Wire: version(u8) || flags(u8) || greedy_budget(u8) || bloom_salt(u32 BE) || bloom(256) || ext
+///
+/// Forwarders pass `ext` on unchanged, unknown entries included, so a later
+/// release can add walk fields that old relays carry through.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalkHeader {
     pub flags: u8,
     /// Greedy steps left. Set by the node that ends the random phase; unused
@@ -1179,10 +1280,12 @@ pub struct WalkHeader {
     pub bloom_salt: u32,
     /// Relay-only nodes visited on a `DELIVER` detour. Nobody else is inserted.
     pub bloom: [u8; 256],
+    pub ext: Ext,
 }
 
 impl WalkHeader {
-    pub const LEN: usize = 1 + 1 + 1 + 4 + 256;
+    /// Length with an empty extension block.
+    pub const LEN: usize = 1 + 1 + 1 + 4 + 256 + 1;
 
     /// The header an originator sends: walking, empty bloom.
     pub fn origin() -> Self {
@@ -1191,6 +1294,7 @@ impl WalkHeader {
             greedy_budget: 0,
             bloom_salt: 0,
             bloom: [0u8; 256],
+            ext: Ext::new(),
         }
     }
 
@@ -1208,6 +1312,7 @@ impl WalkHeader {
         buf.push(self.greedy_budget);
         buf.extend_from_slice(&self.bloom_salt.to_be_bytes());
         buf.extend_from_slice(&self.bloom);
+        self.ext.encode(buf);
     }
 
     fn read(r: &mut Reader) -> Result<Self> {
@@ -1219,11 +1324,13 @@ impl WalkHeader {
         let greedy_budget = r.read_u8()?;
         let bloom_salt = r.read_u32()?;
         let bloom = r.read_array::<256>()?;
+        let ext = r.read_ext(&[])?;
         Ok(Self {
             flags,
             greedy_budget,
             bloom_salt,
             bloom,
+            ext,
         })
     }
 }
@@ -1626,47 +1733,53 @@ impl DhtGetResponseMsg {
     }
 }
 
-/// TunnelKeyExchange: kem_algo(1) || eph_pk_len(2 BE) || eph_pk(variable) || initiator_peer_id(32) || nonce(32)
-///   || signer_algo(1) || signer_pk_len(2 BE) || signer_pubkey(variable) || sig_len(2 BE) || signature(variable)
-/// Routed via DataMsg envelope (origin, destination, TTL).
-///
-/// The signature binds the ephemeral KEM offer to the initiator's static
-/// identity and to the intended responder (`destination`), so an on-path relay
-/// cannot substitute its own ephemeral key to mount a man-in-the-middle attack.
-/// See [`tunnel_kex_signed_bytes`].
+/// TunnelKeyExchange: `kem_algo(u8) || offer || pk_len(u16) || ephemeral_pubkey
+/// || initiator_peer_id(32) || nonce(32) || ext || signer_algo(u8) ||
+/// signer_pk_len(u16) || signer_pubkey || sig_len(u16) || signature`.
+/// `offer` lists the hashes and ciphers the initiator accepts
+/// (`docs/spec/agility.md`); everything before the signer is signed.
 #[derive(Debug, Clone)]
 pub struct TunnelKeyExchangeMsg {
     pub kem_algo: u8,
+    pub offer: Offer,
     pub ephemeral_pubkey: Vec<u8>,
     pub initiator_peer_id: PeerId,
     pub nonce: [u8; 32],
+    pub ext: Ext,
     pub signer_algo: u8,
     pub signer_pubkey: Vec<u8>,
     pub signature: Vec<u8>,
 }
 
 impl TunnelKeyExchangeMsg {
-    /// Bytes the initiator signs (and the responder verifies). Binds the
-    /// ephemeral KEM pubkey to the initiator identity and the intended
-    /// responder so a relay cannot redirect or MITM the exchange.
-    pub fn signed_bytes(&self, destination: &PeerId) -> Vec<u8> {
-        tunnel_kex_signed_bytes(
-            destination,
-            self.kem_algo,
-            &self.ephemeral_pubkey,
-            &self.initiator_peer_id,
-            &self.nonce,
-        )
-    }
-
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let pk_len = self.ephemeral_pubkey.len() as u16;
+    /// The fields the initiator signs, as encoded.
+    fn body(&self) -> Vec<u8> {
         let mut buf = Vec::new();
         buf.push(self.kem_algo);
-        buf.extend_from_slice(&pk_len.to_be_bytes());
+        self.offer.encode(&mut buf);
+        buf.extend_from_slice(&(self.ephemeral_pubkey.len() as u16).to_be_bytes());
         buf.extend_from_slice(&self.ephemeral_pubkey);
         buf.extend_from_slice(self.initiator_peer_id.as_bytes());
         buf.extend_from_slice(&self.nonce);
+        self.ext.encode(&mut buf);
+        buf
+    }
+
+    /// Bytes the initiator signs (and the responder verifies): the raw
+    /// message fields, offer included, bound to the intended responder so a
+    /// relay can't redirect, MITM or narrow the offer.
+    pub fn signed_bytes(&self, destination: &PeerId) -> Vec<u8> {
+        let body = self.body();
+        let mut buf = Vec::with_capacity(20 + 32 + 4 + body.len());
+        buf.extend_from_slice(b"tarnet tunnel kex v2");
+        buf.extend_from_slice(destination.as_bytes());
+        buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        buf.extend_from_slice(&body);
+        buf
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = self.body();
         buf.push(self.signer_algo);
         buf.extend_from_slice(&(self.signer_pubkey.len() as u16).to_be_bytes());
         buf.extend_from_slice(&self.signer_pubkey);
@@ -1678,10 +1791,12 @@ impl TunnelKeyExchangeMsg {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         let mut r = Reader::new(data);
         let kem_algo = r.read_u8()?;
+        let offer = r.read_offer()?;
         let pk_len = r.read_u16()? as usize;
         let ephemeral_pubkey = r.read_bytes(pk_len)?.to_vec();
         let initiator = r.read_array::<32>()?;
         let nonce = r.read_array::<32>()?;
+        let ext = r.read_ext(&[])?;
         let signer_algo = r.read_u8()?;
         let signer_pk_len = r.read_u16()? as usize;
         let signer_pubkey = r.read_bytes(signer_pk_len)?.to_vec();
@@ -1690,9 +1805,11 @@ impl TunnelKeyExchangeMsg {
         r.finish()?;
         Ok(Self {
             kem_algo,
+            offer,
             ephemeral_pubkey,
             initiator_peer_id: PeerId(initiator),
             nonce,
+            ext,
             signer_algo,
             signer_pubkey,
             signature,
@@ -1704,75 +1821,63 @@ impl TunnelKeyExchangeMsg {
     }
 }
 
-/// Canonical bytes signed by the initiator of a tunnel key exchange.
+/// TunnelKeyResponse: `kem_algo(u8) || hash(u16) || cipher(u16) ||
+/// ct_len(u16) || ciphertext || responder_peer_id(32) || nonce(32) ||
+/// initiator_nonce(32) || ext || signer_algo(u8) || signer_pk_len(u16) ||
+/// signer_pubkey || sig_len(u16) || signature`. `hash` and `cipher` are the
+/// responder's choice from the offer.
 ///
-/// Length-prefixes the variable-length ephemeral pubkey so no two distinct
-/// field sets can produce the same transcript. The `destination` binds the
-/// offer to one responder; the responder verifies with its own PeerId.
-pub fn tunnel_kex_signed_bytes(
-    destination: &PeerId,
-    kem_algo: u8,
-    ephemeral_pubkey: &[u8],
-    initiator_peer_id: &PeerId,
-    nonce: &[u8; 32],
-) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(20 + 32 + 1 + 2 + ephemeral_pubkey.len() + 32 + 32);
-    buf.extend_from_slice(b"tarnet tunnel kex v1");
-    buf.extend_from_slice(destination.as_bytes());
-    buf.push(kem_algo);
-    buf.extend_from_slice(&(ephemeral_pubkey.len() as u16).to_be_bytes());
-    buf.extend_from_slice(ephemeral_pubkey);
-    buf.extend_from_slice(initiator_peer_id.as_bytes());
-    buf.extend_from_slice(nonce);
-    buf
-}
-
-/// TunnelKeyResponse: kem_algo(1) || ct_len(2 BE) || ciphertext(variable) || responder_peer_id(32) || nonce(32) || initiator_nonce(32)
-///   || signer_algo(1) || signer_pk_len(2 BE) || signer_pubkey(variable) || sig_len(2 BE) || signature(variable)
-/// Echoes back the initiator's nonce to bind the exchange.
-///
-/// The signature binds the KEM ciphertext to the responder's static identity
-/// and to the initiator's *original* ephemeral pubkey. The initiator verifies
-/// using the ephemeral key it actually sent, so a relay that substituted a
-/// different ephemeral key is detected. See [`tunnel_kex_resp_signed_bytes`].
+/// The signature binds the KEM ciphertext and the choice to the responder's
+/// static identity and to the initiator's *original* message. The initiator
+/// verifies against the message it actually sent, so a relay that
+/// substituted the ephemeral key or the offer is detected.
 #[derive(Debug, Clone)]
 pub struct TunnelKeyResponseMsg {
     pub kem_algo: u8,
+    pub hash: u16,
+    pub cipher: u16,
     pub ciphertext: Vec<u8>,
     pub responder_peer_id: PeerId,
     pub nonce: [u8; 32],
     pub initiator_nonce: [u8; 32],
+    pub ext: Ext,
     pub signer_algo: u8,
     pub signer_pubkey: Vec<u8>,
     pub signature: Vec<u8>,
 }
 
 impl TunnelKeyResponseMsg {
-    /// Bytes the responder signs (and the initiator verifies). `ephemeral_pubkey`
-    /// is the initiator's offered KEM key — the responder supplies what it
-    /// received, the initiator supplies what it sent; a mismatch (relay
-    /// substitution) makes verification fail.
-    pub fn signed_bytes(&self, initiator_peer_id: &PeerId, ephemeral_pubkey: &[u8]) -> Vec<u8> {
-        tunnel_kex_resp_signed_bytes(
-            initiator_peer_id,
-            &self.responder_peer_id,
-            self.kem_algo,
-            ephemeral_pubkey,
-            &self.ciphertext,
-            &self.initiator_nonce,
-            &self.nonce,
-        )
-    }
-
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let ct_len = self.ciphertext.len() as u16;
+    fn body(&self) -> Vec<u8> {
         let mut buf = Vec::new();
         buf.push(self.kem_algo);
-        buf.extend_from_slice(&ct_len.to_be_bytes());
+        buf.extend_from_slice(&self.hash.to_be_bytes());
+        buf.extend_from_slice(&self.cipher.to_be_bytes());
+        buf.extend_from_slice(&(self.ciphertext.len() as u16).to_be_bytes());
         buf.extend_from_slice(&self.ciphertext);
         buf.extend_from_slice(self.responder_peer_id.as_bytes());
         buf.extend_from_slice(&self.nonce);
         buf.extend_from_slice(&self.initiator_nonce);
+        self.ext.encode(&mut buf);
+        buf
+    }
+
+    /// Bytes the responder signs (and the initiator verifies): the
+    /// initiator's whole signed message (`exchange_signed`, which the
+    /// responder takes from what it received and the initiator from what it
+    /// sent) and this message's fields, raw.
+    pub fn signed_bytes(&self, exchange_signed: &[u8]) -> Vec<u8> {
+        let body = self.body();
+        let mut buf = Vec::with_capacity(25 + 8 + exchange_signed.len() + body.len());
+        buf.extend_from_slice(b"tarnet tunnel kex-resp v2");
+        buf.extend_from_slice(&(exchange_signed.len() as u32).to_be_bytes());
+        buf.extend_from_slice(exchange_signed);
+        buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        buf.extend_from_slice(&body);
+        buf
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = self.body();
         buf.push(self.signer_algo);
         buf.extend_from_slice(&(self.signer_pubkey.len() as u16).to_be_bytes());
         buf.extend_from_slice(&self.signer_pubkey);
@@ -1784,11 +1889,13 @@ impl TunnelKeyResponseMsg {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         let mut r = Reader::new(data);
         let kem_algo = r.read_u8()?;
+        let (hash, cipher) = (r.read_u16()?, r.read_u16()?);
         let ct_len = r.read_u16()? as usize;
         let ciphertext = r.read_bytes(ct_len)?.to_vec();
         let responder = r.read_array::<32>()?;
         let nonce = r.read_array::<32>()?;
         let initiator_nonce = r.read_array::<32>()?;
+        let ext = r.read_ext(&[])?;
         let signer_algo = r.read_u8()?;
         let signer_pk_len = r.read_u16()? as usize;
         let signer_pubkey = r.read_bytes(signer_pk_len)?.to_vec();
@@ -1797,10 +1904,13 @@ impl TunnelKeyResponseMsg {
         r.finish()?;
         Ok(Self {
             kem_algo,
+            hash,
+            cipher,
             ciphertext,
             responder_peer_id: PeerId(responder),
             nonce,
             initiator_nonce,
+            ext,
             signer_algo,
             signer_pubkey,
             signature,
@@ -1810,37 +1920,6 @@ impl TunnelKeyResponseMsg {
     pub fn to_wire(&self) -> WireMessage {
         WireMessage::new(MessageType::TunnelKeyResponse, self.to_bytes())
     }
-}
-
-/// Canonical bytes signed by the responder of a tunnel key exchange.
-///
-/// Length-prefixes the variable-length ephemeral pubkey and ciphertext so no
-/// two distinct field sets collide. Binds the ciphertext to both identities and
-/// to the initiator's original ephemeral key.
-#[allow(clippy::too_many_arguments)]
-pub fn tunnel_kex_resp_signed_bytes(
-    initiator_peer_id: &PeerId,
-    responder_peer_id: &PeerId,
-    kem_algo: u8,
-    ephemeral_pubkey: &[u8],
-    ciphertext: &[u8],
-    initiator_nonce: &[u8; 32],
-    responder_nonce: &[u8; 32],
-) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(
-        25 + 32 + 32 + 1 + 2 + ephemeral_pubkey.len() + 2 + ciphertext.len() + 32 + 32,
-    );
-    buf.extend_from_slice(b"tarnet tunnel kex-resp v1");
-    buf.extend_from_slice(initiator_peer_id.as_bytes());
-    buf.extend_from_slice(responder_peer_id.as_bytes());
-    buf.push(kem_algo);
-    buf.extend_from_slice(&(ephemeral_pubkey.len() as u16).to_be_bytes());
-    buf.extend_from_slice(ephemeral_pubkey);
-    buf.extend_from_slice(&(ciphertext.len() as u16).to_be_bytes());
-    buf.extend_from_slice(ciphertext);
-    buf.extend_from_slice(initiator_nonce);
-    buf.extend_from_slice(responder_nonce);
-    buf
 }
 
 /// Data / EncryptedData: overlay-routed message.
@@ -1889,7 +1968,7 @@ impl DataMsg {
         let origin = r.read_array::<32>()?;
         let destination = r.read_array::<32>()?;
         let ttl = r.read_u8()?;
-        let hints = r.read_peers(MAX_HINTS, "Data hints")?;
+        let hints = r.read_peers(READ_PEERS_MAX, "Data hints")?;
         let rest = r.read_rest();
         r.finish()?;
         Ok(Self {
@@ -2158,6 +2237,10 @@ pub struct HelloRecord {
     /// Only Global-scoped addresses. Published openly — these are public
     /// by definition. SiteLocal addresses are never put here.
     pub global_addresses: Vec<ScopedAddress>,
+    /// The hashes and ciphers the node accepts for circuit layers, best
+    /// first (`docs/spec/agility.md`, "Circuit hops").
+    pub offer: Offer,
+    pub ext: Ext,
 }
 
 /// Capability bitflags for HelloRecord.
@@ -2200,6 +2283,7 @@ impl HelloRecord {
         buf.extend_from_slice(self.peer_id.as_bytes());
         buf.extend_from_slice(&self.capabilities.to_be_bytes());
         buf.extend_from_slice(&self.signaling_secret);
+        self.offer.encode(&mut buf);
         buf.extend_from_slice(&(self.transports.len() as u16).to_be_bytes());
         for t in &self.transports {
             buf.extend_from_slice(&t.as_u16().to_be_bytes());
@@ -2212,6 +2296,7 @@ impl HelloRecord {
         for addr in &self.global_addresses {
             buf.extend_from_slice(&addr.to_bytes());
         }
+        self.ext.encode(&mut buf);
         buf
     }
 
@@ -2222,6 +2307,7 @@ impl HelloRecord {
         let peer_id = r.read_array::<32>()?;
         let capabilities = r.read_u32()?;
         let signaling_secret = r.read_array::<16>()?;
+        let offer = r.read_offer()?;
         let transport_count = r.read_u16()? as usize;
 
         let mut transports = Vec::with_capacity(transport_count.min(r.remaining() / 2));
@@ -2241,6 +2327,17 @@ impl HelloRecord {
 
         let mut global_addresses = Vec::with_capacity(addr_count.min(r.remaining() / 5));
         for _ in 0..addr_count {
+            // An address scope from a later release is skipped, not fatal:
+            // each address carries its length.
+            let rest = &data[r.pos..];
+            if rest.len() >= 5 && crate::types::AddressScope::from_u8(rest[0]).is_none() {
+                let len = 5 + u16::from_be_bytes([rest[3], rest[4]]) as usize;
+                if rest.len() < len {
+                    return Err(Error::Wire("ScopedAddress truncated".into()));
+                }
+                r.pos += len;
+                continue;
+            }
             let (addr, consumed) = ScopedAddress::from_bytes(&data[r.pos..])?;
             if addr.is_dialable_global() {
                 global_addresses.push(addr);
@@ -2248,6 +2345,7 @@ impl HelloRecord {
             r.pos += consumed;
         }
 
+        let ext = r.read_ext(&[])?;
         r.finish()?;
         Ok(Self {
             peer_id: PeerId(peer_id),
@@ -2256,6 +2354,8 @@ impl HelloRecord {
             transports,
             introducers,
             global_addresses,
+            offer,
+            ext,
         })
     }
 }
@@ -2524,7 +2624,9 @@ impl CircuitDestroyMsg {
 
 /// Hash a port name string to a 32-byte port identifier.
 pub fn hash_port_name(name: &str) -> [u8; 32] {
-    *blake3::hash(name.as_bytes()).as_bytes()
+    // A name: every node computes it the same way without talking, so `H`
+    // (`docs/spec/agility.md`, "The two roles").
+    tarnet_api::bundle::h("tarnet port v1", &[name.as_bytes()])
 }
 
 #[cfg(test)]
@@ -2596,8 +2698,10 @@ mod tests {
             }),
         };
         // token(32) status(1) peer(32) count
-        let long = grow_list(ok.to_bytes(), 65, SAMPLE_PATH_MAX + 1);
+        let long = grow_list(ok.to_bytes(), 65, READ_PEERS_MAX + 1);
         assert!(SampleResultMsg::from_bytes(&long).is_err());
+        // Longer than this release writes, within what readers accept.
+        assert!(SampleResultMsg::from_bytes(&grow_list(ok.to_bytes(), 65, SAMPLE_PATH_MAX + 1)).is_ok());
     }
 
     fn address_entries() -> Vec<AddressEntry> {
@@ -2640,19 +2744,54 @@ mod tests {
     }
 
     #[test]
+    fn hello_record_skips_address_scopes_it_does_not_know() {
+        use crate::types::{AddressScope, ScopedAddress, TransportType};
+        let hello = HelloRecord {
+            peer_id: PeerId([0x55; 32]),
+            capabilities: 0,
+            signaling_secret: [0xCC; 16],
+            offer: crate::suite::SuitePolicy::default().offer(),
+            ext: tarnet_api::ext::Ext::new(),
+            transports: vec![TransportType::Tcp4],
+            introducers: vec![],
+            global_addresses: vec![ScopedAddress {
+                scope: AddressScope::Global,
+                transport_type: TransportType::Tcp4,
+                address: vec![203, 0, 113, 5, 0x1F, 0x0A],
+            }],
+        };
+        let mut bytes = hello.to_bytes();
+        // Splice an address with scope 0xEE just before the ext block.
+        let ext_at = bytes.len() - 1;
+        let count_at = ext_at - hello.global_addresses.iter().map(|a| a.to_bytes().len()).sum::<usize>() - 2;
+        let n = u16::from_be_bytes([bytes[count_at], bytes[count_at + 1]]) + 1;
+        bytes[count_at..count_at + 2].copy_from_slice(&n.to_be_bytes());
+        bytes.splice(ext_at..ext_at, [0xEE, 0, 1, 0, 2, 9, 9]);
+        let parsed = HelloRecord::from_bytes(&bytes).unwrap();
+        assert_eq!(parsed.global_addresses, hello.global_addresses);
+    }
+
+    #[test]
     fn address_record_bounds() {
         let kp = crate::identity::Keypair::generate();
         // The first entry's path: peer(32) seq(4) ttl(4) count(1) landmark(32).
         let rec = AddressRecord::sign(&kp, 1, 60, address_entries());
-        let long = grow_list(rec.to_bytes(), 73, PATH_MAX + 1);
+        let long = grow_list(rec.to_bytes(), 73, READ_PEERS_MAX + 1);
         assert!(AddressRecord::from_bytes(&long).is_err());
+        let rec = AddressRecord::sign(
+            &kp,
+            1,
+            60,
+            vec![address_entries()[1].clone(); READ_ADDRESS_ENTRIES_MAX + 1],
+        );
+        assert!(AddressRecord::from_bytes(&rec.to_bytes()).is_err());
         let rec = AddressRecord::sign(
             &kp,
             1,
             60,
             vec![address_entries()[1].clone(); ADDRESS_ENTRIES_MAX + 1],
         );
-        assert!(AddressRecord::from_bytes(&rec.to_bytes()).is_err());
+        assert!(AddressRecord::from_bytes(&rec.to_bytes()).is_ok());
         let mut bytes = AddressRecord::sign(&kp, 1, 60, Vec::new()).to_bytes();
         bytes.push(0);
         assert!(AddressRecord::from_bytes(&bytes).is_err(), "trailing bytes");
@@ -2673,7 +2812,7 @@ mod tests {
         };
         assert_eq!(RouteSearchFoundMsg::from_bytes(&found.to_bytes()).unwrap(), found);
         // nonce(16) target(32) count
-        let long = grow_list(found.to_bytes(), 48, ROUTE_SEARCH_PATH_MAX + 1);
+        let long = grow_list(found.to_bytes(), 48, READ_PEERS_MAX.max(ROUTE_SEARCH_PATH_MAX) + 1);
         assert!(RouteSearchFoundMsg::from_bytes(&long).is_err());
     }
 
@@ -2713,8 +2852,24 @@ mod tests {
         };
         assert_eq!(PathTraceResultMsg::from_bytes(&back.to_bytes()).unwrap(), back);
         // token(32) target(32) count
-        let long = grow_list(trace.to_bytes(), 64, PATH_TRACE_MAX + 1);
+        let long = grow_list(trace.to_bytes(), 64, READ_PEERS_MAX + 1);
         assert!(PathTraceMsg::from_bytes(&long).is_err());
+        assert!(PathTraceMsg::from_bytes(&grow_list(trace.to_bytes(), 64, PATH_TRACE_MAX + 1)).is_ok());
+    }
+
+    #[test]
+    fn header_accepts_later_versions_and_refuses_older() {
+        let msg = WireMessage::new(MessageType::HandshakeHello, vec![1, 2, 3]);
+        let mut bytes = msg.encode();
+        assert_eq!(bytes[0], WIRE_VERSION);
+        // A later release's Hello or tunnel message still decodes: what it
+        // means is settled by the Hello's range, not the header byte.
+        bytes[0] = WIRE_VERSION_MAX + 1;
+        assert_eq!(WireMessage::decode(&bytes).unwrap().payload, vec![1, 2, 3]);
+        bytes[0] = u8::MAX;
+        assert!(WireMessage::decode(&bytes).is_ok());
+        bytes[0] = WIRE_VERSION_MIN - 1;
+        assert!(WireMessage::decode(&bytes).is_err());
     }
 
     #[test]
@@ -2731,13 +2886,36 @@ mod tests {
         let hello = HandshakeHello {
             min_version: 10,
             max_version: 11,
+            offer: crate::suite::SuitePolicy::default().offer(),
             nonce: [0xAB; 32],
+            kem_algo: 0x04,
             eph_kem_pubkey: vec![77u8; 1216],
+            ext: {
+                let mut e = Ext::new();
+                e.set(5, b"future".to_vec());
+                e
+            },
         };
         let decoded = HandshakeHello::from_bytes(&hello.to_bytes()).unwrap();
         assert_eq!((decoded.min_version, decoded.max_version), (10, 11));
+        assert_eq!(decoded.offer, hello.offer);
+        assert_eq!(decoded.ext, hello.ext);
         assert_eq!(decoded.nonce, [0xAB; 32]);
         assert_eq!(decoded.eph_kem_pubkey, vec![77u8; 1216]);
+        assert_eq!(decoded.kem_algo, 0x04);
+        assert_eq!(decoded.retried_from().unwrap(), None);
+        let mut retried = hello.clone();
+        retried.ext.set(HELLO_EXT_RETRIED_FROM, vec![0x77]);
+        assert_eq!(HandshakeHello::from_bytes(&retried.to_bytes()).unwrap().retried_from().unwrap(), Some(0x77));
+        retried.ext.set(HELLO_EXT_RETRIED_FROM, vec![0x77, 0]);
+        assert!(HandshakeHello::from_bytes(&retried.to_bytes()).unwrap().retried_from().is_err());
+        let mut retry = HandshakeRetry::new(0x04);
+        assert_eq!(retry.to_bytes(), [4, 0]);
+        retry.ext.set(9, b"later".to_vec());
+        assert_eq!(HandshakeRetry::from_bytes(&retry.to_bytes()).unwrap(), retry);
+        assert!(HandshakeRetry::from_bytes(&[4, 0, 0]).is_err());
+        assert!(HandshakeRetry::from_bytes(&[4]).is_err());
+        assert!(HandshakeRetry::from_bytes(&[]).is_err());
         let mut long = hello.to_bytes();
         long.push(0);
         assert!(HandshakeHello::from_bytes(&long).is_err());
@@ -2748,6 +2926,8 @@ mod tests {
             version: 10,
             min_version: 10,
             max_version: 10,
+            hash: 2,
+            cipher: 3,
             nonce: [1; 32],
             kem_ciphertext: vec![2; 1120],
             sealed: vec![3; 1800],
@@ -2831,6 +3011,12 @@ mod tests {
                 greedy_budget: 7,
                 bloom_salt: 0xDEADBEEF,
                 bloom: [0xDD; 256],
+                ext: {
+                    // A later release's walk field: carried, not understood.
+                    let mut e = Ext::new();
+                    e.set(0x0042, b"future".to_vec());
+                    e
+                },
             },
         };
         let bytes = put.to_bytes();
@@ -2940,6 +3126,8 @@ mod tests {
             peer_id: PeerId([0x55; 32]),
             capabilities: capabilities::RELAY | capabilities::TUNNEL,
             signaling_secret: [0xCC; 16],
+            offer: crate::suite::SuitePolicy::default().offer(),
+            ext: tarnet_api::ext::Ext::new(),
             transports: vec![TransportType::Tcp4, TransportType::Tcp6],
             introducers: vec![PeerId([0xAA; 32])],
             global_addresses: vec![
@@ -2994,6 +3182,8 @@ mod tests {
             peer_id: PeerId([0x33; 32]),
             capabilities: 0,
             signaling_secret: [0xDD; 16],
+            offer: crate::suite::SuitePolicy::default().offer(),
+            ext: tarnet_api::ext::Ext::new(),
             transports: vec![],
             introducers: vec![PeerId([0xBB; 32])],
             global_addresses: vec![],
@@ -3014,6 +3204,8 @@ mod tests {
             peer_id: PeerId([0x33; 32]),
             capabilities: 0,
             signaling_secret: [0; 16],
+            offer: crate::suite::SuitePolicy::default().offer(),
+            ext: tarnet_api::ext::Ext::new(),
             transports: vec![],
             introducers: vec![],
             global_addresses: vec![],
@@ -3054,6 +3246,7 @@ mod tests {
         buf.extend_from_slice(&[0x55u8; 32]); // peer_id
         buf.extend_from_slice(&0u32.to_be_bytes()); // capabilities
         buf.extend_from_slice(&[0u8; 16]); // signaling_secret
+        crate::suite::SuitePolicy::default().offer().encode(&mut buf);
         buf.extend_from_slice(&0u16.to_be_bytes()); // transport_count = 0
         buf.extend_from_slice(&0u16.to_be_bytes()); // introducer_count = 0
         buf.extend_from_slice(&2u16.to_be_bytes()); // addr_count = 2
@@ -3073,6 +3266,7 @@ mod tests {
             address: vec![1, 2, 3, 4, 5],
         };
         buf.extend_from_slice(&unknown.to_bytes());
+        buf.push(0); // empty extension block
 
         let decoded = HelloRecord::from_bytes(&buf).unwrap();
         assert_eq!(decoded.global_addresses.len(), 1); // only Tcp4 kept
@@ -3146,6 +3340,7 @@ mod tests {
                 greedy_budget: 9,
                 bloom_salt: 1,
                 bloom: [0x5A; 256],
+                ext: Ext::new(),
             },
             key: [0x42; 64],
             query_token: [0x24; 32],
@@ -3192,9 +3387,11 @@ mod tests {
     fn tunnel_key_exchange_roundtrip() {
         let ke = TunnelKeyExchangeMsg {
             kem_algo: 0x02,
+            offer: crate::suite::SuitePolicy::default().offer(),
             ephemeral_pubkey: vec![0x11; 1216],
             initiator_peer_id: PeerId([0x22; 32]),
             nonce: [0x33; 32],
+            ext: Ext::new(),
             signer_algo: 0x01,
             signer_pubkey: vec![0x44; 32],
             signature: vec![0x55; 64],
@@ -3202,6 +3399,7 @@ mod tests {
         let bytes = ke.to_bytes();
         let decoded = TunnelKeyExchangeMsg::from_bytes(&bytes).unwrap();
         assert_eq!(decoded.kem_algo, 0x02);
+        assert_eq!(decoded.offer, ke.offer);
         assert_eq!(decoded.ephemeral_pubkey, vec![0x11; 1216]);
         assert_eq!(decoded.initiator_peer_id, PeerId([0x22; 32]));
         assert_eq!(decoded.nonce, [0x33; 32]);
@@ -3214,10 +3412,13 @@ mod tests {
     fn tunnel_key_response_roundtrip() {
         let kr = TunnelKeyResponseMsg {
             kem_algo: 0x02,
+            hash: 2,
+            cipher: 3,
             ciphertext: vec![0xAA; 1120],
             responder_peer_id: PeerId([0xBB; 32]),
             nonce: [0xCC; 32],
             initiator_nonce: [0xDD; 32],
+            ext: Ext::new(),
             signer_algo: 0x01,
             signer_pubkey: vec![0xEE; 32],
             signature: vec![0xFF; 64],
@@ -3225,6 +3426,7 @@ mod tests {
         let bytes = kr.to_bytes();
         let decoded = TunnelKeyResponseMsg::from_bytes(&bytes).unwrap();
         assert_eq!(decoded.kem_algo, 0x02);
+        assert_eq!((decoded.hash, decoded.cipher), (2, 3));
         assert_eq!(decoded.ciphertext, vec![0xAA; 1120]);
         assert_eq!(decoded.responder_peer_id, PeerId([0xBB; 32]));
         assert_eq!(decoded.nonce, [0xCC; 32]);
@@ -3247,9 +3449,11 @@ mod tests {
         let eph_alice = vec![0xA1; 1216]; // Alice's genuine ephemeral KEM pubkey
         let mut ke = TunnelKeyExchangeMsg {
             kem_algo: 0x02,
+            offer: crate::suite::SuitePolicy::default().offer(),
             ephemeral_pubkey: eph_alice.clone(),
             initiator_peer_id: alice.peer_id(),
             nonce: [0x33; 32],
+            ext: Ext::new(),
             signer_algo: alice_algo as u8,
             signer_pubkey: alice.identity.signing.signing_pubkey_bytes(),
             signature: Vec::new(),
@@ -3283,6 +3487,20 @@ mod tests {
             "ephemeral substitution must be rejected"
         );
 
+        // MITM #1b: Mallory strips the strong entries from the offer.
+        let mut narrowed = ke.clone();
+        narrowed.offer.hashes.retain(|h| *h != 1);
+        assert!(
+            !verify_with_pubkey(
+                alice_algo,
+                &narrowed.signer_pubkey,
+                &narrowed.initiator_peer_id,
+                &narrowed.signed_bytes(&bob.peer_id()),
+                &narrowed.signature,
+            ),
+            "a narrowed offer must be rejected"
+        );
+
         // MITM #2: Mallory re-signs with her own key but keeps Alice's PeerId.
         // The PeerId↔pubkey binding in verify_with_pubkey rejects it.
         let mut forged = ke.clone();
@@ -3312,44 +3530,43 @@ mod tests {
             "offer bound to Bob must not verify for a different responder"
         );
 
-        // Response leg: Bob signs over the ephemeral key he received.
+        // Response leg: Bob signs over the whole offer he received.
+        let received = ke.signed_bytes(&bob.peer_id());
         let mut kr = TunnelKeyResponseMsg {
             kem_algo: 0x02,
+            hash: 1,
+            cipher: 1,
             ciphertext: vec![0xBB; 1120],
             responder_peer_id: bob.peer_id(),
             nonce: [0xCC; 32],
             initiator_nonce: ke.nonce,
+            ext: Ext::new(),
             signer_algo: alice_algo as u8,
             signer_pubkey: bob.identity.signing.signing_pubkey_bytes(),
             signature: Vec::new(),
         };
-        kr.signature = bob.sign(&kr.signed_bytes(&alice.peer_id(), &eph_alice));
+        kr.signature = bob.sign(&kr.signed_bytes(&received));
 
-        // Alice verifies using the ephemeral key SHE actually sent.
+        // Alice verifies against the offer SHE actually sent.
+        let sent = ke.signed_bytes(&bob.peer_id());
         assert!(
-            verify_with_pubkey(
-                alice_algo,
-                &kr.signer_pubkey,
-                &bob.peer_id(),
-                &kr.signed_bytes(&alice.peer_id(), &eph_alice),
-                &kr.signature,
-            ),
+            verify_with_pubkey(alice_algo, &kr.signer_pubkey, &bob.peer_id(), &kr.signed_bytes(&sent), &kr.signature),
             "genuine response must verify"
         );
 
-        // MITM on the response: Bob actually encapsulated to a swapped key, so
-        // he signs over that swapped key. Alice reconstructs with her real
-        // ephemeral key → verify fails, defeating the MITM.
-        let kr_swapped_sig = bob.sign(&kr.signed_bytes(&alice.peer_id(), &[0xEE; 1216]));
+        // Bob answered a swapped offer (key or pairs): he signs over that
+        // one, and Alice's check against what she sent fails.
+        let swapped_sig = bob.sign(&kr.signed_bytes(&swapped.signed_bytes(&bob.peer_id())));
         assert!(
-            !verify_with_pubkey(
-                alice_algo,
-                &kr.signer_pubkey,
-                &bob.peer_id(),
-                &kr.signed_bytes(&alice.peer_id(), &eph_alice),
-                &kr_swapped_sig,
-            ),
+            !verify_with_pubkey(alice_algo, &kr.signer_pubkey, &bob.peer_id(), &kr.signed_bytes(&sent), &swapped_sig),
             "response signed over a substituted ephemeral key must be rejected"
+        );
+        // A relay rewriting Bob's choice.
+        let mut repicked = kr.clone();
+        repicked.cipher = 3;
+        assert!(
+            !verify_with_pubkey(alice_algo, &repicked.signer_pubkey, &bob.peer_id(), &repicked.signed_bytes(&sent), &repicked.signature),
+            "a rewritten choice must be rejected"
         );
     }
 
@@ -3383,8 +3600,9 @@ mod tests {
         assert_eq!(decoded.hints, msg.hints);
         assert_eq!(decoded.data, msg.data);
         // origin(32) destination(32) ttl(1) count
-        let long = grow_list(msg.to_bytes(), 65, MAX_HINTS + 1);
+        let long = grow_list(msg.to_bytes(), 65, READ_PEERS_MAX + 1);
         assert!(DataMsg::from_bytes(&long).is_err());
+        assert!(DataMsg::from_bytes(&grow_list(msg.to_bytes(), 65, MAX_HINTS + 1)).is_ok());
     }
 
 

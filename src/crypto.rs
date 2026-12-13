@@ -3,6 +3,8 @@
 use std::{mem::MaybeUninit, ops::Deref};
 use zeroize::Zeroize;
 
+use crate::suite::{HashId, HashOps as _};
+
 /// Own a foreign, copyable secret whose type does not implement Zeroize.
 /// In particular, pqcrypto exposes immutable byte views only. MaybeUninit lets
 /// us erase the storage on drop without leaving an invalid value of T behind.
@@ -32,25 +34,6 @@ impl<T: Copy> Drop for Wiping<T> {
     }
 }
 
-/// Key derivation: BLAKE3 derive_key mode.
-///
-/// Uses BLAKE3's purpose-built key derivation with a context string,
-/// replacing the previous BLAKE2b-MAC(key=secret, msg=label) construction.
-pub(crate) fn kdf(secret: &[u8; 32], context: &str) -> [u8; 32] {
-    blake3::derive_key(context, secret)
-}
-
-/// 16-byte keyed MAC (XOF truncation) over multiple inputs.
-pub(crate) fn mac_16(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 16] {
-    let mut h = blake3::Hasher::new_keyed(key);
-    for p in parts {
-        h.update(p);
-    }
-    let mut out = [0u8; 16];
-    h.finalize_xof().fill(&mut out);
-    out
-}
-
 /// Messages per symmetric-ratchet epoch (`docs/spec/identity.md`, "Key
 /// lifetime"): the key for counter `c` is the base key ratcheted `c >> 16`
 /// times, and older epochs' keys are deleted.
@@ -60,8 +43,8 @@ pub(crate) const EPOCH_BITS: u32 = 16;
 /// not cost unbounded hashing.
 const MAX_EPOCH_JUMP: u64 = 4;
 
-fn ratchet_step(key: &[u8; 32]) -> [u8; 32] {
-    blake3::derive_key("tarnet epoch v2", key)
+fn ratchet_step(hash: HashId, key: &[u8; 32]) -> [u8; 32] {
+    *hash.kdf("tarnet epoch v3", &[key])
 }
 
 /// One direction's traffic key under the symmetric epoch ratchet. Holds the
@@ -69,6 +52,9 @@ fn ratchet_step(key: &[u8; 32]) -> [u8; 32] {
 /// stragglers); nothing older survives.
 #[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub(crate) struct Ratchet {
+    /// The hash of the context this key belongs to (link, hop, tunnel).
+    #[zeroize(skip)]
+    hash: HashId,
     #[zeroize(skip)]
     epoch: u64,
     key: [u8; 32],
@@ -76,8 +62,9 @@ pub(crate) struct Ratchet {
 }
 
 impl Ratchet {
-    pub(crate) fn new(key: [u8; 32]) -> Self {
+    pub(crate) fn new(hash: HashId, key: [u8; 32]) -> Self {
         Self {
+            hash,
             epoch: 0,
             key,
             prev: None,
@@ -93,7 +80,7 @@ impl Ratchet {
     pub(crate) fn send_key(&mut self, counter: u64) -> [u8; 32] {
         let target = Self::epoch_of(counter);
         while self.epoch < target {
-            self.key = ratchet_step(&self.key);
+            self.key = ratchet_step(self.hash, &self.key);
             self.epoch += 1;
         }
         self.prev = None;
@@ -115,7 +102,7 @@ impl Ratchet {
         }
         let mut key = self.key;
         for _ in self.epoch..target {
-            key = ratchet_step(&key);
+            key = ratchet_step(self.hash, &key);
         }
         Some(key)
     }
@@ -125,7 +112,7 @@ impl Ratchet {
     pub(crate) fn commit(&mut self, counter: u64) {
         let target = Self::epoch_of(counter);
         while self.epoch < target {
-            let next = ratchet_step(&self.key);
+            let next = ratchet_step(self.hash, &self.key);
             self.prev = Some(self.key);
             self.key = next;
             self.epoch += 1;
@@ -140,8 +127,8 @@ mod tests {
     #[test]
     fn ratchet_matches_between_ends_and_forgets_old_epochs() {
         let e = 1u64 << EPOCH_BITS;
-        let mut send = Ratchet::new([1; 32]);
-        let mut recv = Ratchet::new([1; 32]);
+        let mut send = Ratchet::new(HashId::Blake3, [1; 32]);
+        let mut recv = Ratchet::new(HashId::Blake3, [1; 32]);
         let k0 = send.send_key(5);
         assert_eq!(recv.recv_candidate(5), Some(k0));
         let k2 = send.send_key(2 * e + 1);

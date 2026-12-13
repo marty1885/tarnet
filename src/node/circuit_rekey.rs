@@ -130,7 +130,11 @@ impl Node {
                     .rekey_chain()
                     .ok_or_else(|| Error::Protocol("circuit has no handshake to chain from".into()))?;
                 // A late copy of an earlier generation's answer: try again.
-                let Ok(keys) = circuit.rekey.complete(chain, &answer) else {
+                let suite = circuit
+                    .layers
+                    .last_suite()
+                    .ok_or_else(|| Error::Protocol("circuit has no layers".into()))?;
+                let Ok(keys) = circuit.rekey.complete(suite, chain, &answer) else {
                     continue;
                 };
                 circuit.layers.rekey_last(keys);
@@ -159,7 +163,7 @@ impl Node {
             let hop = map
                 .get_mut(&(circuit_id, from))
                 .ok_or_else(|| Error::Protocol("rekey for unknown circuit".into()))?;
-            let (answer, staged) = hop.rekey.respond(hop.transcript, &msg)?;
+            let (answer, staged) = hop.rekey.respond(hop.keys.suite(), hop.transcript, &msg)?;
             if let Some(keys) = &staged {
                 hop.pending = Some(keys.backward.clone());
             }
@@ -210,7 +214,11 @@ impl Node {
             let chain = circuit
                 .rekey_chain()
                 .ok_or_else(|| Error::Protocol("circuit has no handshake to chain from".into()))?;
-            let (answer, staged) = circuit.rekey.respond(chain, &msg)?;
+            let suite = circuit
+                .layers
+                .last_suite()
+                .ok_or_else(|| Error::Protocol("circuit has no layers".into()))?;
+            let (answer, staged) = circuit.rekey.respond(suite, chain, &msg)?;
             if let Some(keys) = staged {
                 circuit.layers.stage_last(keys.responder());
             }

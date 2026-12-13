@@ -22,7 +22,17 @@ and is the certificate's home in the DHT (other nodes verifying that
 identity's signatures fetch it from here). It has no label directory, record
 values, or label references. The reader verifies the complete public key
 against the requested SID and verifies its identity signature; verifying a
-rooted descriptor accepts its certificate. Validated public keys are cached
+rooted descriptor accepts its certificate.
+
+A certificate is 9 to 35 KB with the default roots, but one with every
+trusted root is about 70 KB, more than a DHT message holds. Such a
+descriptor carries a **certificate pointer** instead:
+`"tarnetCP" || cert_id(32) || len(u32) || n(u8) || handle(64) × n`, naming
+`n` (1–8) `Content` chunks of 48 KiB that are published with it. Storage
+nodes check the descriptor's signature under the certificate they hold, or
+fetch it from the sender (`NeedCert`) as for any rooted signer. A reader
+lacking the certificate fetches the chunks; each is checked by its handle,
+the whole by `cert_id` and its roots by the certificate store. Validated public keys are cached
 independently of mutable label data, so a repeat lookup fetches no
 descriptor while its key and certificate are cached.
 
@@ -64,6 +74,17 @@ four times. This is a probabilistic model, not a delivery guarantee.
 
 Observing one location does not disclose the other three. A SID holder can
 derive all four after fetching the original public key.
+
+## Record sets
+
+A label's records are serialized as
+`count(u16) || (tag(u8) || len(u16) || body)*`. The length lets a reader
+skip a record kind it doesn't know and ignore fields a newer writer
+appended to a body it does know, so new record kinds and fields are not a
+break. A tag with bit 7 set is critical: a reader that doesn't know it
+refuses the whole set rather than use it partially. One record set is one
+label (one name), not a zone: a zone is many labels, each published and
+resolved on its own.
 
 ## Encrypted publications
 
@@ -167,6 +188,43 @@ older than an answer already seen.
 Absent labels have no signed absence proof and can require the normal lookup
 timeout. Delegation and alias processing are unchanged. Private label data has
 no fallback to the old SID-encrypted whole-zone root.
+
+## Wire v13: hashes and ciphers
+
+[Agility](agility.md) splits this protocol's hashing in two:
+
+* **Everything storage nodes and readers must derive alike uses `H`**
+  (SHAKE256, [identity](identity.md)): the lane scalar, the DHT location of
+  a blinded key, the candidate identifier and the work puzzle. Labels move
+  to `v4`: `"tarnet tns label location v4"`, `"tarnet tns candidate identity
+  v3"`, `"tarnet tns candidate work v3"`. The 14-bit base difficulty stays;
+  SHAKE256 costs more per attempt than BLAKE3, which raises the price of
+  work for honest publishers and attackers alike.
+* **The envelope names its hash and cipher.** The envelope version becomes
+  5, followed by `hash(u16) || cipher(u16)` from the publisher's preferred
+  pair, then a 32-byte random `salt` in place of the 24-byte nonce:
+
+  ```
+  lane_key = hash("tarnet tns label encryption v3", sid || len(label)(u16) || label || lane, 32)
+  key      = hash("tarnet tns lane seal v1", lane_key || salt, 32)
+  blob     = cipher.aead(key, 0, AAD = protocol || location || hash || cipher, bundle)
+  ```
+
+  Readers refuse an envelope naming a refused entry. Storage nodes don't
+  decrypt and need neither entry.
+* **`IntroductionPoint` records** gain the hashes and ciphers the service
+  accepts, in the `offer` encoding, after `kem_pubkey`. Clients pick from it
+  for INTRODUCE.
+* **Pools** follow the same rules: `tns_dht_key` becomes `H("tarnet pool
+  location v1", zone || len(label)(u16) || label, 64)`, and pool record sets
+  are sealed like envelopes.
+* **Extensions.** The sealed label bundle gains an extension block after the
+  record set, inside the zone's signature (`"tarnet tns label records
+  v5\0"`), and so does the pool bundle (version 2, signed over `"tarnet tns
+  record v2" || ... || recs_len(u32) || records || ext`; the records gained
+  a length prefix so the split between them and `ext` is signed).
+* Publishers republish every label under the new locations on start; nothing
+  is re-entered by hand.
 
 ## Compatibility
 

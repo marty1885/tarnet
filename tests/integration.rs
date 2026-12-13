@@ -293,8 +293,8 @@ async fn tunnel_stateless_e2e() {
 
     // A and C share a key — tunnels are now peer-keyed, no relay state
     let shared = [99u8; 32];
-    let mut tunnel_a = Tunnel::new(PeerId([3; 32]), &shared, &[0x5a; 32], true);
-    let mut tunnel_c = Tunnel::new(PeerId([1; 32]), &shared, &[0x5a; 32], false);
+    let mut tunnel_a = Tunnel::new(PeerId([3; 32]), tarnet::suite::SuitePolicy::default().preferred(), &shared, &[0x5a; 32], true);
+    let mut tunnel_c = Tunnel::new(PeerId([1; 32]), tarnet::suite::SuitePolicy::default().preferred(), &shared, &[0x5a; 32], false);
 
     // A encrypts
     let plaintext = b"end to end stateless";
@@ -719,6 +719,7 @@ fn dht_get_msg_new_fields_roundtrip() {
             greedy_budget: 5,
             bloom_salt: 7,
             bloom: bloom.to_bytes(),
+            ext: Default::default(),
         },
     };
     let bytes = get.to_bytes();
@@ -763,7 +764,7 @@ fn handshake_confirm_roundtrip() {
 fn rekey_msg_roundtrip() {
     let kp = Keypair::generate();
     let pubkey = kp.identity.signing.signing_pubkey_bytes();
-    let transcript = [7u8; 32];
+    let transcript = [7u8; 64];
     let mut rekey = RekeyMsg {
         epoch: 3,
         kem_algo: kp.identity.kem_algo() as u8,
@@ -778,7 +779,7 @@ fn rekey_msg_roundtrip() {
     assert_eq!(decoded.kem_algo, kp.identity.kem_algo() as u8);
     assert_eq!(decoded.epoch, 3);
 
-    let check = |t: &[u8; 32], m: &RekeyMsg| {
+    let check = |t: &[u8; 64], m: &RekeyMsg| {
         identity::verify_peer(
             identity::SignedBy::AnyPeer,
             Some(kp.identity.signing_algo() as u8),
@@ -789,7 +790,7 @@ fn rekey_msg_roundtrip() {
     };
     assert!(check(&transcript, &decoded));
     // Another link's transcript, or another epoch, doesn't verify.
-    assert!(!check(&[8u8; 32], &decoded));
+    assert!(!check(&[8u8; 64], &decoded));
     let mut other_epoch = decoded.clone();
     other_epoch.epoch = 4;
     assert!(!check(&transcript, &other_epoch));
@@ -859,8 +860,7 @@ async fn signed_content_multi_publisher() {
     let mut results: Vec<(PeerId, Vec<u8>)> = Vec::new();
     while let Some(rec) = search.next().await {
         let r = rec.record();
-        let Ok(blob) = tarnet::dht::signed_record_decrypt(&key, &r.value) else { continue };
-        if let Ok(plain) = tarnet::dht::content_address_get(&inner_hash_a, &blob) {
+        if let Ok(plain) = tarnet::dht::content_address_get(&inner_hash_a, &r.value) {
             if !results.iter().any(|(s, _)| *s == r.signer) {
                 results.push((r.signer, plain));
             }
@@ -1375,7 +1375,7 @@ async fn hidden_service_rendezvous() {
         .hidden_intro_peers(&service_id_c)
         .await
         .into_iter()
-        .map(|p| (p, kem_algo, kem_pubkey.clone()))
+        .map(|p| (p, kem_algo, kem_pubkey.clone(), tarnet::suite::policy().offer()))
         .collect();
     let client_conn = tokio::time::timeout(
         Duration::from_secs(10),
@@ -1552,6 +1552,7 @@ async fn hidden_service_multi_non_default_reachable() {
                 p,
                 kp2.identity.kem_algo() as u8,
                 kp2.identity.kem.kem_pubkey_bytes(),
+                tarnet::suite::policy().offer(),
             )
         })
         .collect();

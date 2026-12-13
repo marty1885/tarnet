@@ -18,6 +18,24 @@ impl<'a> Reader<'a> {
         self.data.len() - self.pos
     }
 
+    /// An extension block (`docs/spec/routing.md`, "Encoding rules"). `known`
+    /// lists the entry types this release understands; an unknown critical
+    /// entry refuses the message.
+    pub(crate) fn read_ext(&mut self, known: &[u16]) -> Result<tarnet_api::ext::Ext> {
+        let (ext, rest) = tarnet_api::ext::Ext::decode(&self.data[self.pos..], known)
+            .map_err(|e| Error::Wire(e.to_string()))?;
+        self.pos = self.data.len() - rest.len();
+        Ok(ext)
+    }
+
+    /// A hash and cipher offer (`docs/spec/agility.md`, "Live exchanges").
+    pub(crate) fn read_offer(&mut self) -> Result<tarnet_api::suite::Offer> {
+        let (offer, rest) = tarnet_api::suite::Offer::decode(&self.data[self.pos..])
+            .map_err(|e| Error::Wire(e.to_string()))?;
+        self.pos = self.data.len() - rest.len();
+        Ok(offer)
+    }
+
     /// The message ends here: bytes left over are an error. Every decoder
     /// calls this last, so a message has exactly one encoding (a hash of the
     /// raw bytes identifies it; appending junk can't make a copy look new).

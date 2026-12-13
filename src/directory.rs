@@ -61,19 +61,13 @@ pub const SPREAD: usize = 2;
 /// Longest a landmark keeps a record, whatever its TTL says.
 pub const MAX_ADDRESS_TTL: Duration = Duration::from_secs(6 * 3600);
 
+// Placement is a name every node computes alone: `H`.
 fn placement_key(replica: u8, peer: &PeerId) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(b"tarnet dir v1");
-    h.update(&[replica]);
-    h.update(peer.as_bytes());
-    *h.finalize().as_bytes()
+    tarnet_api::bundle::h("tarnet dir v2", &[&[replica], peer.as_bytes()])
 }
 
 fn landmark_key(landmark: &PeerId) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(b"tarnet dir v1");
-    h.update(landmark.as_bytes());
-    *h.finalize().as_bytes()
+    tarnet_api::bundle::h("tarnet dir v2", &[landmark.as_bytes()])
 }
 
 fn xor(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {

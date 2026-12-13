@@ -675,6 +675,7 @@ fn identity_details(app: &App, lines: &mut Vec<Line<'static>>) {
     lines.push(kv("Keys", keys));
     let kem = match identity.kem {
         tarnet_api::types::KemAlgo::MlKem1024P521 => "ML-KEM-1024 + P-521",
+        tarnet_api::types::KemAlgo::Hqc256P521 => "HQC-256 + P-521",
     };
     let signing = match identity.signing {
         tarnet_api::types::SigningAlgo::Rooted => "keys named by its certificate",

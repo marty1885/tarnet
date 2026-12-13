@@ -521,9 +521,16 @@ impl ServiceApi for IpcServiceApi {
         decode_payload(&resp)
     }
 
-    async fn identity_kem_decap(&self, identity: ServiceId, context: &[u8], ciphertext: &[u8]) -> ApiResult<[u8; 32]> {
+    async fn identity_kem_decap(
+        &self,
+        identity: ServiceId,
+        hash: tarnet_api::suite::HashId,
+        context: &[u8],
+        ciphertext: &[u8],
+    ) -> ApiResult<[u8; 32]> {
         let req = IdentityKemDecapReq {
             identity,
+            hash: hash.as_u16(),
             context: context.to_vec(),
             ciphertext: ciphertext.to_vec(),
         };

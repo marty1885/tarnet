@@ -12,6 +12,8 @@ a single DHT hop.
 
 * **DHT neighbours** are the node's direct links. Each neighbour's DHT id is
   `dht_id_from_peer_id(peer)`; distance is XOR against the 64-byte key.
+  From wire v13 it is `H("tarnet dht id v1", peer, 64)`, and every DHT
+  location is derived with `H` ([agility](agility.md); v12 used BLAKE3).
 * **Storing vs relay-only nodes.** A node either stores DHT records for others
   (default) or is relay-only (`store = false`, e.g. a Pi Zero). A relay-only
   node forwards DHT messages but never stores, verifies or caches records for
@@ -106,6 +108,10 @@ greedy_budget(u8)    meaningful only once WALKING is clear
 bloom_salt(u32)      chosen by whoever first inserts into the bloom
 bloom(256)           2048-bit filter, k = 4,
                      index_i = u16(H("tarnet dht bloom v1" || salt || peer)[2i..2i+2]) mod 2048
+                     (H: BLAKE3 in v12; from v13 identity.md's H,
+                     H("tarnet dht bloom v2", salt || peer))
+ext                  extension block (v13; routing.md, "Encoding rules").
+                     Forwarders pass it on unchanged, unknown entries included.
 ```
 
 Messages:
@@ -159,6 +165,14 @@ under the usual per-key and global caps, so future record types pass through
 older storing nodes. Only `Content` is unsigned, and it is self-certifying
 instead (below).
 
+There is deliberately no opaque or unsigned range for future types: an
+unauthenticated lane older nodes must store is a free way to fill them. A
+later kind of record is either signed (and passes the generic check while
+its signer's algorithm is trusted) or is carried inside `Content`, whose key
+is the hash of its blob. A kind that needs a different admission rule, as
+`TnsLabel` does, is a break for the storage nodes that must enforce it;
+older nodes then refuse it, which costs only replication.
+
 ### Content: content-hash keys
 
 Unsigned content uses content-hash keys, as Freenet's CHKs do. The plaintext
@@ -182,6 +196,24 @@ record's identity or version.
 
 `SignedContent` at a content key wraps the same blob, encrypted under the DHT
 key and signed; different signers keep separate records.
+
+**Wire v13** changes content and signed values ([agility](agility.md),
+"Stored objects"):
+
+```
+blob    = hash(u16) || cipher(u16) || cipher.aead(enc_key, 0, hash || cipher, plaintext)
+enc_key = hash("tarnet content v3 key", plaintext, 32)
+chk     = H("tarnet content chk v3", blob, 32)
+handle  = enc_key(32) || chk(32)
+key     = H("tarnet content key v3", chk, 64)
+```
+
+* `hash` and `cipher` are the publisher's preferred pair; a reader refuses a
+  blob naming a refused one. `chk` and the location use `H`, so a handle
+  under the BLAKE3 entry rests on two unrelated hashes.
+* Signed and hello record values are no longer encrypted under a key derived
+  from the DHT key. That was obfuscation only (anyone holding the record
+  holds its key), and `SignedContent` now wraps the blob as is.
 
 Lifetimes are clock-free (see "Clock-free" in the routing spec): every hop
 carries the TTL left, clamped to the type's cap, and each node counts it down
@@ -243,7 +275,9 @@ it is full sends only the walks that fit, possibly none.
 transcript is untouched; it travels on the already-authenticated link.
 
 TNS uses an identity-signed `ZoneKey` descriptor (type 4), containing a fixed
-protocol marker for a direct identity or the certificate for a rooted one,
+protocol marker for a direct identity or the certificate for a rooted one
+(inline when the record fits in one message, else a certificate pointer;
+see [TNS](tns.md), "Identity key discovery"),
 and independent encrypted `TnsLabel` candidates (type 5). Legacy zone roots (type 3) are rejected. A label has four separately
 addressed lanes and the TTL its publisher chose (10 minutes by default, 1 minute to 6 hours). Its outer sequence is zero and its signer
 slot identifies immutable ciphertext, not an identity. The admission gate checks

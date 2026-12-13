@@ -14,6 +14,7 @@ pub struct Config {
     pub socks: SocksConfig,
     pub core: CoreConfig,
     pub identity: IdentityConfig,
+    pub crypto: CryptoConfig,
 }
 
 impl Default for Config {
@@ -24,8 +25,20 @@ impl Default for Config {
             socks: SocksConfig::default(),
             core: CoreConfig::default(),
             identity: IdentityConfig::default(),
+            crypto: CryptoConfig::default(),
         }
     }
+}
+
+/// `[crypto]`: hashes, ciphers and KEMs this node refuses (`docs/spec/agility.md`,
+/// "Trust policy"). An emergency lever: no rebuild needed to stop trusting a
+/// broken primitive.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CryptoConfig {
+    /// Names: "blake3", "shake256", "chacha", "aes", "serpent",
+    /// "mlkem1024_p521", "hqc256_p521".
+    pub refuse: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]

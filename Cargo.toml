@@ -12,6 +12,10 @@ tarnet-api = { path = "crates/tarnet-api" }
 chacha20poly1305 = "0.10"
 chacha20 = "0.9"
 aes = { version = "0.8", features = ["zeroize"] }
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc", "zeroize"] }
+ctr = "0.9"
+serpent = "0.5"
+sha3 = "0.10"
 blake3 = "1"
 sha2 = "0.10"
 rand = "0.8"
@@ -53,25 +57,11 @@ dbus = { version = "0.9", features = ["vendored"], optional = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 tempfile = { version = "3", optional = true }
 
-# The post-quantum primitives are unusably slow unoptimised; tests generate
-# many identities.
-[profile.dev.package.pqcrypto-falcon]
-opt-level = 3
-[profile.dev.package.tarnet-pq]
-opt-level = 3
-[profile.dev.package.ml-kem]
-opt-level = 3
-[profile.dev.package.ml-dsa]
-opt-level = 3
-[profile.dev.package.slh-dsa]
-opt-level = 3
-[profile.dev.package.module-lattice]
-opt-level = 3
-[profile.dev.package.hmac]
-opt-level = 3
-[profile.dev.package.sha2]
-opt-level = 3
-[profile.dev.package.sha3]
-opt-level = 3
-[profile.dev.package.keccak]
+# Tests are dominated by crypto (post-quantum keys, SHAKE256, Serpent, AES,
+# the cell keystream), which is unusably slow unoptimised. Every dependency
+# builds optimised; our own crates get light optimisation and keep debug
+# assertions and overflow checks.
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
 opt-level = 3

@@ -80,7 +80,9 @@ frozen: it is a table in code, changed by release.
   SHAKE256 (Keccak) is used for everything frozen because it has kept the
   widest margin against cryptanalysis: published attacks reach about 6 of
   Keccak's 24 rounds, against 37–39 of SHA-256's 64 steps after a jump in 2026.
-  BLAKE3 stays where a release can replace it: KDFs, MACs, transcripts.
+  `H` also derives every *name* (DHT ids and locations, port ids). Everything
+  else (KDFs, MACs, transcripts, AEADs) uses a hash and cipher negotiated or
+  named per use, from wire v13 on; see [agility](agility.md).
 * Addresses are 32 bytes. Impersonating an existing SID or PeerId needs a
   second preimage: 2^256 classically, about 2^128 with Grover. A collision
   only lets an attacker give two of its own identities one address.
@@ -117,12 +119,19 @@ pk = pk_P(67, compressed) || ek_M(1568)
 (ct_P, ss_P) = ephemeral ECDH P-521 with pk_P     ct_P = the ephemeral key, compressed
                                                   ss_P = the shared x-coordinate (66)
 ct = ct_P(67) || ct_M(1568)
-ss = BLAKE3-derive_key("tarnet kem v3", ss_M || ss_P || ct_P || pk_P)
+ss = hash("tarnet kem v4", ss_M || ss_P || ct_P || pk_P, 32)      wire v13
 ```
 
 The X-Wing structure as in v2, with P-521 in place of X25519. ML-KEM's own
 secret binds `ct_M`. Points are checked to be on the curve and not the
 identity; a failure is a hard error.
+
+* **The id names the keys, not the combiner.** `hash` is the hash of the
+  context the KEM runs in: the link's, the hop's, the tunnel's, the one a
+  hidden-service client chose, or the one an application names (see
+  [agility](agility.md)). Bundles commit to the KEM key under this id, so
+  the id itself must never change.
+* Wire v12 fixed `BLAKE3-derive_key("tarnet kem v3", …)` here.
 
 ## Identifiers
 
@@ -319,28 +328,53 @@ from the shared secret alone.
 
 v2 has SIGMA-I shape with a single ephemeral KEM. Message types: 1 is
 `HandshakeHello`, 2 and 3 are `HandshakeAuth` (one layout per direction),
-4 is `HandshakeConfirm`.
+4 is `HandshakeConfirm`, 6 is `HandshakeRetry`. Wire v13 (link handshake
+v3) adds the hash, cipher and KEM negotiation of [agility](agility.md) and
+signs raw bytes:
 
 ```
-1. I → R   Hello:    min(u8) || max(u8) || nonce_i(32) || len(u16) || eph_pk_i
-2. R → I   Auth:     version || min || max || nonce_r(32) || len(u16) || ct
-                     || len(u16) || seal(hs_r, th1; bundle_r, sig_r)
-3. I → R   Auth:     len(u16) || seal(hs_i, th2; bundle_i, sig_i)
-4. R → I   Confirm:  derive_key("tarnet link confirm responder", session)
+1. I → R   Hello:    min(u8) || max(u8) || offer || nonce_i(32) || kem(u8) || len(u16)
+                     || eph_pk_i || ext_h
+   R → I   Retry:    kem(u8) || ext   only if R refuses the share's KEM; I then sends
+                                  a new Hello under that KEM, ext_h entry 0x0001 =
+                                  the KEM it replaces (agility.md, "KEM in the
+                                  link handshake")
+2. R → I   Auth:     version || min || max || hash(u16) || cipher(u16) || nonce_r(32)
+                     || len(u16) || ct || len(u16) || seal(hs_r, th1; bundle_r, sig_r, ext_r)
+3. I → R   Auth:     len(u16) || seal(hs_i, th2; bundle_i, sig_i, ext_i)
+4. R → I   Confirm:  hash("tarnet link v3 confirm", session)
 
-ss      = combined KEM to eph_pk_i
-th1     = derive_key("tarnet link v2 th1", len||msg1 payload || len||msg2 up to the sealed part)
-hs_r    = derive_key("tarnet link v2 handshake responder", ss || th1)
-hs_i    = derive_key("tarnet link v2 handshake initiator", ss || th1)
-seal    = XChaCha20-Poly1305, zero nonce (each key used once), AAD = the th
-          over len(u16)||bundle||len(u16)||sig
-sig_r   over "tarnet link responder v2" || th1 || BLAKE3(bundle_r)
-th2     = derive_key("tarnet link v2 th2", th1 || len||bundle_r || len||sig_r)
-sig_i   over "tarnet link initiator v2" || th2 || BLAKE3(bundle_i)
-th3     = derive_key("tarnet link v2 th3", th2 || len||bundle_i || len||sig_i)
-session = derive_key("tarnet link v2 session", ss || th3)
-keys    = kdf(session, "tarnet link i2r_enc" / "tarnet link r2i_enc")
+ext_h, ext_r, ext_i = extension blocks (routing.md, "Encoding rules"); ext_h
+          travels in the clear for what must be known before keys exist,
+          ext_r and ext_i are sealed
+
+offer   = hash and cipher ids the initiator accepts (agility, "Live exchanges")
+hash, cipher = the responder's choice; every line below uses them
+m1      = msg 1 payload;  m2 = msg 2 payload up to the sealed part
+ss      = combined KEM to eph_pk_i, combined under hash
+th1     = hash("tarnet link v3 th1", len||m1 || len||m2)
+hs_r    = hash("tarnet link v3 handshake responder", ss || th1)
+hs_i    = hash("tarnet link v3 handshake initiator", ss || th1)
+seal    = cipher's aead, zero nonce (each key used once), AAD = the th
+          over len(u16)||bundle||len(u16)||sig||ext
+sig_r   over "tarnet link responder v3" || len||m1 || len||m2 || len||bundle_r
+          || len||ext_r
+th2     = hash("tarnet link v3 th2", th1 || len||bundle_r || len||sig_r)
+sig_i   over "tarnet link initiator v3" || len||m1 || len||m2
+          || len||bundle_r || len||ext_r || len||sig_r || len||bundle_i || len||ext_i
+th3     = hash("tarnet link v3 th3", th2 || len||bundle_i || len||sig_i)
+session = hash("tarnet link v3 session", ss || th3)
+keys    = hash("tarnet link i2r_enc" / "tarnet link r2i_enc", session)
+len     = u32
 ```
+
+* **The signatures cover the messages themselves**, offer and choice
+  included, not a digest made with the hash being negotiated. Each side
+  checks them against the bytes it sent. v2 signed `th ‖ BLAKE3(bundle)`, so
+  a real-time BLAKE3 second preimage could have let an attacker substitute
+  handshake fields, including the version range, under a valid signature.
+* The responder refuses a choice that would leave it outside its own policy
+  and closes the link if the offer shares no hash or no cipher with it.
 
 * **Loss and retransmits:** the lockstep retransmit rules are unchanged (the
   initiator resends on timeout, either side answers a stale message by
@@ -361,8 +395,8 @@ keys    = kdf(session, "tarnet link i2r_enc" / "tarnet link r2i_enc")
 * **Size:** about 1.3 + 2.9 + 1.8 ≈ 6 KB, half of v1's. That matters on
   slow radio links.
 * **Both sides refuse a peer whose bundle isn't hybrid**: nodes must be.
-* The version range goes into `th1`, as today, so the version can't be
-  downgraded.
+* The version range is in `m1` and `m2`, which both signatures cover, so the
+  version can't be downgraded either.
 
 ### Link rekey
 
@@ -373,12 +407,17 @@ schemes, and the signature covered only `algo || pk || ct`.
 ```
 Rekey = epoch(u64) || kem_algo(u8) || len||kem_pubkey || len||kem_ct || len||sig
         request: the key, empty ct; reply: empty key, the ct
-sig over "tarnet link rekey v2" || th3 || epoch || kem_algo || len32||pk || len32||ct
-binding = derive_key("tarnet link v2 rekey binding",
-                     th3 || epoch || len32||pk || len32||ct)
-new     = derive_key("tarnet link v2 rekey", chain || kem_ss || binding)
+sig over "tarnet link rekey v3" || nonce_i || nonce_r || epoch || kem_algo
+         || len32||pk || len32||ct                                  wire v13
+binding = hash("tarnet link v3 rekey binding",
+               th3 || epoch || len32||pk || len32||ct)
+new     = hash("tarnet link v3 rekey", chain || kem_ss || binding)
 chain   = the session secret, then each rekey's `new`
+hash    = the link's
 ```
+
+* The handshake nonces name the link in the signature; v2 used `th3`, a
+  digest under the link's hash. The KEM combines under the link's hash.
 
 * `epoch` is the key epoch the exchange installs. The responder refuses a
   request for anything but its current epoch + 1.
@@ -400,12 +439,17 @@ The structure is unchanged ([routing](routing.md), "Onion circuits").
   policy-1 signature over the same transcript. The client refuses a CREATED
   from a non-hybrid node.
 * Hop keys are unchanged: `KDF(kem_secret, H(transcript))`.
+* **Wire v13:** CREATE names the hop's hash and cipher, chosen from the
+  hop's hello record; CREATED signs the raw transcript bytes, and every key,
+  tag, keystream and trailer of that layer uses the pair. See
+  [routing](routing.md), "Waypoint authentication", and
+  [agility](agility.md).
 * **Multi-cell relay messages survive loss.** Client authentication made
   STREAM_BEGIN about four cells, and in v1 losing any one piece dropped the
   whole message.
   * Every piece now carries a 4-byte `msg_id` that hashes the message
-    (`derive_key("tarnet relay message id v1", command || stream_id ||
-    data)`), so retransmissions share it.
+    (`H("tarnet relay message id v2", command || stream_id || data)`; v12
+    used BLAKE3), so retransmissions share it.
   * The receiver keeps pieces by index until the message completes, then
     checks the id against the assembled bytes.
   * Pieces: first is `total_len(u16) || msg_id(4) || bytes`, continuation is
@@ -425,6 +469,21 @@ The structure is unchanged ([routing](routing.md), "Onion circuits").
 * Keys come from `KDF(ss, H(offer || response))`. Today they come from `ss`
   alone, and the transcript is bound only through the signatures.
 * Tunnels rekey like links (see "Key lifetime"). Today they never rekey.
+* **Wire v13:**
+  * `TunnelKeyExchange` = `kem_algo || offer || ephemeral_pk || initiator ||
+    nonce || ext || signer`. Signed: `"tarnet tunnel kex v2" || destination
+    || len32 || body` (everything before the signer fields).
+  * `TunnelKeyResponse` = `kem_algo || hash || cipher || kem_ct || responder
+    || nonce || initiator_nonce || ext || signer`. Signed: `"tarnet tunnel
+    kex-resp v2" || len32 || exchange_signed || len32 || body`, where
+    `exchange_signed` is the exchange's signed bytes as the responder
+    received them. The initiator checks it against what it sent, so a
+    swapped key or narrowed offer fails, and refuses a choice outside its
+    own offer.
+  * `transcript = H("tarnet tunnel v3 transcript", response_signed)`;
+    `session = hash.kdf("tarnet tunnel v3 session", ss || transcript)`. The
+    KEM combiner, session keys and frames use the chosen pair; frames are
+    `seq(8) || aead(nonce = 0⁴ || seq)`, with no random nonce.
 
 ### Key lifetime
 
@@ -444,7 +503,7 @@ v2 has two rules:
 
    ```
    epoch       = counter >> 16
-   key_{e + 1} = BLAKE3-derive_key("tarnet epoch v2", key_e)
+   key_{e + 1} = hash("tarnet epoch v3", key_e)       the context's hash (v12: BLAKE3, "v2")
    ```
 
    * The epoch comes from the counter each message already carries, so loss
@@ -478,8 +537,8 @@ v2 has two rules:
      each way, instead of a KEM per hop:
 
      ```
-     LAYER_REKEY   (relay cell 0x16)  generation(u32) || ephemeral KEM key
-     LAYER_REKEYED (relay cell 0x17)  generation(u32) || KEM ciphertext
+     LAYER_REKEY   (relay cell 0x16)  generation(u32) || kem(u8) || len(u16) || ephemeral KEM key || ext
+     LAYER_REKEYED (relay cell 0x17)  generation(u32) || kem(u8) || len(u16) || KEM ciphertext || ext
      transcript_g = derive_key("tarnet layer rekey transcript v2",
                       transcript_{g-1} || g || len || pk || len || ct)
      keys_g       = HopKey(kem_secret, transcript_g)
@@ -515,6 +574,12 @@ not the transport.
   kem_ct` (empty in v1). `ext` is consumed by the intro point and never
   reaches the service, so it can't be bound for the service. INTRODUCE is
   sealed to the identity's current static KEM key (generation `n`).
+* **Wire v13:** the intro record lists the hashes and ciphers the service
+  accepts. The client picks a pair and sends it in clear in INTRODUCE,
+  before `sealed`; the AAD becomes `"tarnet introduce v3" || service_id ||
+  hash || cipher || kem_ct`, so an intro point that rewrites the pick
+  breaks the seal. The rendezvous transcript, secret and end-to-end keys use
+  the pair ([agility](agility.md), "Live exchanges").
 * **Rendezvous:** the client's ephemeral key is always the combined KEM. In
   v1 a classic client got no PQ forward secrecy.
 * IntroRegister, Peer records and intro records carry bundles and policy-1
@@ -544,6 +609,12 @@ assembly makes affordable (see "Circuits").
 * **`binding`:** the destination waypoint's CREATED transcript on direct
   circuits, or the hash the rendezvous end-to-end key is derived from. A
   proof can't be replayed onto another circuit or presented to another host.
+* **Wire v13** signs `"tarnet client auth v3" || binding(32) || target_sid
+  || mode || H("tarnet port v1", port)`. `binding` is the CREATED
+  transcript digest or the rendezvous transcript digest, both taken with
+  `H` from v13, so the proof doesn't rest on the negotiated hash
+  ([agility](agility.md), "Live exchanges"). Nothing extra is sent: both
+  ends hold it.
 * **Mandatory:** a missing or invalid proof gets `StreamRefused`. There is
   no unauthenticated mode, because an opt-in would split every application
   into two code paths.
@@ -710,7 +781,8 @@ No wire change.
     `tarnet::node::verify_app_signature` in-process. It isn't in
     `tarnet-api`, which carries no signature crates.
   * `identity_kem_decap(sid, ct, context)` returns a secret already passed
-    through a KDF bound to the context.
+    through a KDF bound to the context. Wire v13 adds a `hash` argument,
+    the hash both the combiner and that KDF use; a refused hash is an error.
 * **`dht_put_signed`** signs as the default identity, and
   `dht_put_signed_as` as a chosen one. In v1 it signed with the node's
   PeerId key, which tied every signed put to the host.
@@ -727,6 +799,9 @@ No wire change.
 
 ## Compatibility and rollout
 
+* **Wire version 13** keeps every v12 identity and replaces the fixed
+  BLAKE3 and XChaCha20 with negotiated hashes and ciphers; see
+  [agility](agility.md), "Rollout". The rest of this section is v12.
 * **Wire version 12, a hard break.** Every SID and PeerId changes. Routing
   tables, directory records, TNS zones, peer records and petnames start
   over, and every node needs the new build, relays included. There is no
@@ -840,3 +915,6 @@ No wire change.
 * **Moving Falcon to FN-DSA** once FIPS 206 is final: same keys if the key
   format holds, otherwise a policy switch to ML-DSA.
 * **A deniable client-auth algorithm,** if the messenger needs one.
+* **`successor` as a verified redirect** for a change of `H`: the plan is in
+  [agility](agility.md), "Changing `H`"; the certificate field exists, the
+  client behaviour doesn't.

@@ -90,6 +90,8 @@ sequence of records instead of one padded wire message.
 v4: nonce(24, random) || AEAD(seq(8) || payload) || tag(16)
 v5: seq(u64)          || AEAD(payload)            || tag(16)
     XChaCha20-Poly1305, nonce = 16 zero bytes || seq, AD = seq
+v13: the same layout under the link's negotiated cipher (agility.md),
+    nonce = 4 zero bytes || seq, AD = seq
 ```
 
 * Saves 24 B per frame, about 10% of a 256 B slow-link frame.
@@ -471,7 +473,8 @@ No global size estimate is needed.
     knows it is the older; this node steps down.
   * Otherwise neither may know who came first: after a merge each side finds
     the other already flagged. Both fall back to the same order: the higher
-    `BLAKE3("tarnet landmark tie" || peer)` steps down.
+    `H("tarnet landmark tie v2", peer)` steps down (`H` as in
+    [identity](identity.md); v12 used BLAKE3).
 
   Landmark age is not carried on the wire: a claimed age can't be checked,
   and a node claiming to be oldest would make honest neighbours hand it the
@@ -541,10 +544,10 @@ also use a throwaway node key, since your SID is independent of the node key.
 ```
 address_record:
   peer(32) || seq(u32) || ttl_secs(u32) || count(u8) ||
-  count × ( landmark(32) || path_len(u8) || path(32 × path_len) ) ||
+  count × ( landmark(32) || path_len(u8) || path(32 × path_len) ) || ext ||
   signer_algo(u8) || pk_len(u16) || signer_pubkey ||
   sig_len(u16) || signature
-signature over "tarnet address v2" || peer || seq || count || entries (TTL excluded)
+signature over "tarnet address v3" || peer || seq || count || entries || ext (TTL excluded)
 ```
 
 * `count ≤ 3`: one entry per nearest landmark, so one failing landmark doesn't
@@ -583,8 +586,10 @@ tracing it:
 ### Placement
 
 * For replica `i` in `0..R`, the responsible landmarks are the `SPREAD`
-  accepted landmarks closest by XOR between `BLAKE3("tarnet dir v1" || i ||
-  peer)` and `BLAKE3("tarnet dir v1" || landmark)`.
+  accepted landmarks closest by XOR between `H("tarnet dir v2", i ||
+  peer)` and `H("tarnet dir v2", landmark)`. Placement is a name every
+  node computes alike, so it uses `H` ([agility](agility.md)); v12 used
+  BLAKE3.
 * Spreading covers small differences between nodes' landmark sets (caps,
   convergence).
 * **Direction diversity.** If all responsible landmarks are reached through the
@@ -702,15 +707,18 @@ stream is refused ends the attempt.
   the id on completion, keeps at most 4 partial messages per direction and
   remembers the last 8 completed ones (wire v10; see [identity
   v2](identity.md), "Circuits"). Single-cell messages may arrive in
-  between. Messages are capped at 16 KB.
+  between. Messages are capped at 64 KB (wire v13; was 16 KB): a handshake
+  or EXTEND carrying the HQC fallback KEM or a hash-based backup signature
+  doesn't fit in 16 KB, and raising the cap later would be a break.
 * **Repair of multi-cell messages** (wire v12). Post-quantum sizes put most
   control messages over one cell (EXTEND/EXTENDED, STREAM_BEGIN and READY
   with a signature, INTRODUCE, certificate slices of ~9 cells), and
   resending a whole message until every cell arrives in one attempt fails
   on a lossy path. So the receiver asks for what is missing:
   * `Repair` (relay cell 0x1B) is `stream_id(u16) || msg_id(4) ||
-    have(u64)`, bit `i` of `have` set for each piece `i` held (0 = the first
-    piece; a 16 KB message is 34 pieces). It goes back the way the message
+    have(32)`, a 256-bit set, most significant bit first, bit `i` set for
+    each piece `i` held (0 = the first piece; a 64 KB message is at most 138
+    pieces; wire v13, was `have(u64)`). It goes back the way the message
     came: from an endpoint or extending hop to the initiator, or from the
     initiator to the hop the message came from (a hop already forwarding
     still answers a `Repair` for its EXTENDED). An initiator can answer a
@@ -817,6 +825,14 @@ against the waypoint's id.
   exact key and signature lengths of the stated algorithm, so a key can't
   be checked under another algorithm. Peer ids don't change.
 * Relays between waypoints stay unauthenticated by design.
+* **Wire v13: each waypoint's hash and cipher.** The initiator picks them
+  for each waypoint from the lists in its signed hello record
+  ([agility](agility.md), "Live exchanges"); with no hello it uses its own
+  preferred pair, and a waypoint that refuses the pair answers DESTROY so the
+  initiator can try its next one. CREATE names the pair. CREATED signs the
+  transcript's raw bytes, pair included, so a relay that rewrites the pick
+  is caught. The hop key, the layer's cell crypto, its epoch ratchet, layer
+  rekeys and relay message ids all use the pair.
 
 #### Cell crypto (version 2)
 
@@ -855,9 +871,35 @@ tag    = MAC(digest_key, counter || body)      16 B keyed BLAKE3
   hop could choose trailers equal to a waypoint's own future counters and
   force keystream reuse.
 * Payload per cell: 475 B (v4: 451 B).
-* CREATE carries a cell-crypto version (1). A wide-block construction such as
-  Tor's CGO, which would make a tampered cell undecryptable at the next hop,
-  can be added later as version 2 without a wire break.
+* CREATE carries a cell-crypto version (2 since wire v13, whose end layer
+  uses the cipher's AEAD). A wide-block construction such as Tor's CGO,
+  which would make a tampered cell undecryptable at the next hop, can be
+  added later as version 3 without a wire break.
+* **Wire v13** keeps this structure and takes each primitive from the
+  layer's pair ([agility](agility.md)):
+
+  ```
+  pass-through      cipher.stream(layer key, trailer as it arrives)
+  end layer         cipher.aead(k_e, nonce = 0⁴ || counter, aad = trailer,
+                                body) = body' || tag    (the 496-byte region)
+  trailer           cipher.prp(p, t); the initiator inverts it with prp⁻¹
+  end-layer key     k_e = hash("tarnet onion v4 end aead", epoch key)
+  ```
+
+  The end layer seals with the cipher's AEAD instead of a keystream plus a
+  hash MAC, so cell integrity rests on the cipher alone and a broken hash
+  can't forge cells. The layout and the 475-byte payload are unchanged: the
+  AEAD tag takes the tag's 16 bytes. The counter is unique under an epoch
+  key, so the nonce never repeats.
+
+  Under the ChaCha cipher the trailer permutation is the ChaCha Feistel
+  network instead of AES-256, so each cipher entry stands alone.
+
+  The separate nonce spaces now come from separate keys: the end layer's
+  keystream key is its own KDF output, so the v12 nonce suffix that told
+  the end and through-passing layers apart is gone, and the trailer is the
+  whole 16-byte stream nonce. The SENDME digest is `H("tarnet sendme
+  digest v2", ...)`.
 
 #### Relay limits (local policy, fixes C5)
 
@@ -893,8 +935,8 @@ the intro or rendezvous point. Hidden identities should use at least 3.
     registered service locally, without an intro circuit.
   * A client that gets no join tries up to 3 rendezvous points.
 * **IntroRegister is signed (fixes B4):** `service signing_pk || sig` over
-  `"tarnet intro register v1" || intro point id || H(transcript of the
-  service's handshake with the intro point)`. The intro point checks that the
+  `"tarnet intro register v2" || intro point id || H(transcript of the
+  service's handshake with the intro point) || ext`. The intro point checks that the
   key hashes to the service id. The signature is bound to this circuit, so it
   can't be replayed on another one.
 * **INTRODUCE:** `service_id || ext_len(u16) || ext || sealed`. `sealed` is
@@ -1135,12 +1177,13 @@ RouteUpdate        (0x0110)
                      metric 0xFFFF = retraction; eflags bit0 LANDMARK, others reserved
 
 RouteDigest        (0x0111)
-  digest(16)         first 16 bytes of BLAKE3 derive_key("tarnet route digest degree v1",
-                     route_digest(16) || degree(u8)); route_digest is the first
-                     16 bytes of BLAKE3 derive_key("tarnet route digest v1",
-                     concatenation of advertised entries sorted by dest,
-                     encoded as in RouteUpdate). This changes digest semantics;
+  digest(16)         H("tarnet route digest degree v2",
+                     route_digest(16) || degree(u8), 16); route_digest is
+                     H("tarnet route digest v2", concatenation of advertised
+                     entries sorted by dest, encoded as in RouteUpdate, 16)
+                     (v12: BLAKE3 derive_key, labels v1). This changes digest semantics;
                      peers using the older entry-only digest cannot synchronize.
+                     Wire v13: the link's negotiated hash in place of BLAKE3.
   count(u16)         number of entries covered
 
 RouteRequest       (0x0112)
@@ -1194,20 +1237,25 @@ Data / EncryptedData (0x0500 / 0x0501)
   origin(32) || destination(32) || ttl(u8) ||
   hint_count(u8) || hint_count × peer(32) || data
 
-CircuitCreate (0x0700)
-  circuit_id(u32) || version(u8) || flags(u8) ||
+CircuitCreate (0x0700)                                              wire v13
+  circuit_id(u32) || version(u8) || hash(u16) || cipher(u16) || flags(u8) ||
   kem_algo(u8) || pk_len(u16) || eph_pk ||
-  destination(32) || hint_count(u8) || hint_count × peer(32)
-                     version: cell crypto, 1 (others are refused with DESTROY);
+  destination(32) || hint_count(u8) || hint_count × peer(32) || ext
+                     version: cell crypto, 2 (others are refused with DESTROY);
+                     hash, cipher: the layer's pair (agility.md); a refused
+                     or unknown one is answered with DESTROY;
                      flags: none defined, sent 0, ignored
 
 CircuitCreated (0x0701)
   circuit_id(u32) || kem_ct_len(u16) || kem_ct ||
-  signing_pk_len(u16) || signing_pk || sig_len(u16) || sig
-                     sig over "tarnet circuit created v1" || transcript, where
-                     transcript = BLAKE3 derive_key("tarnet circuit create
-                     transcript v1", version || kem_algo || destination ||
-                     len(eph_pk)(u32) || eph_pk || len(kem_ct)(u32) || kem_ct)
+  signing_pk_len(u16) || signing_pk || sig_len(u16) || sig || ext
+                     raw = version || hash || cipher || kem_algo || destination ||
+                           len(eph_pk)(u32) || eph_pk || len(kem_ct)(u32) || kem_ct ||
+                           len(ext)(u32) || CREATE's ext || len(ext)(u32) || CREATED's ext
+                     sig over "tarnet circuit created v2" || raw
+                     transcript = hash("tarnet circuit create transcript v2", raw),
+                     for the hop key only
+                     (v12: BLAKE3, and the signature covered the transcript digest)
 
 EXTEND payload (relay cell 0x05)
   the routed CREATE's fields after circuit_id (destination always present)
@@ -1216,16 +1264,19 @@ EXTENDED payload (relay cell 0x06)
   the CREATED's fields after circuit_id; empty = failed
 
 IntroRegister (relay cell 0x0C)
-  service_id(32) || signing_pk_len(u16) || signing_pk || sig_len(u16) || sig
+  service_id(32) || signing_pk_len(u16) || signing_pk || sig_len(u16) || sig || ext
+                     (v13: ext added, inside the signature)
 
-Introduce (relay cell 0x07)
-  service_id(32) || ext_len(u16) || ext || sealed
+Introduce (relay cell 0x07)                                         wire v13
+  service_id(32) || ext_len(u16) || ext || hash(u16) || cipher(u16) || sealed
+                     hash, cipher: the client's pick from the intro record,
+                     bound by the seal's AAD (identity.md, "Hidden services")
 
-RendezvousJoin (relay cell 0x0A)    cookie(32) || join
+RendezvousJoin (relay cell 0x0A)    cookie(32) || join_len(u16) || join || ext   (v13)
 RendezvousJoined (relay cell 0x0B)  join
 
 StreamBegin (relay cell 0x03)       service_id(32) || mode(u8) || port_len(u16) || port
-                                    || client_auth
+                                    || auth_len(u16) || client_auth || ext      (v13)
 RendezvousReady (relay cell 0x12)   client_auth
                      client_auth: the client's mandatory SID proof (wire
                      v10, see identity.md, "Client authentication")
@@ -1233,8 +1284,8 @@ RendezvousReady (relay cell 0x12)   client_auth
 Continue  (relay cell 0x13)   index(u8) || bytes      piece of a multi-cell message
 TRUNCATE  (relay cell 0x14)   empty payload
 TRUNCATED (relay cell 0x15)   empty payload
-LAYER_REKEY   (relay cell 0x16)  generation(u32) || kem_pk    innermost-layer rekey
-LAYER_REKEYED (relay cell 0x17)  generation(u32) || kem_ct    (identity.md, "Key lifetime")
+LAYER_REKEY   (relay cell 0x16)  generation(u32) || kem(u8) || len(u16) || kem_pk || ext   innermost-layer rekey
+LAYER_REKEYED (relay cell 0x17)  generation(u32) || kem(u8) || len(u16) || kem_ct || ext   (identity.md, "Key lifetime")
 StreamDataAck (relay cell 0x18)  ack_len(u16) || StreamAck || DATA
 ```
 
@@ -1246,6 +1297,18 @@ without a break. A future hierarchy layer above landmarks would go there.
 Hello record: `capabilities` gains bit 2 `LANDMARK_ELIGIBLE` and bit 3
 `LANDMARK`.
 
+Hello record, wire v13: the hashes and ciphers the node accepts follow
+`signaling_secret`, in the `offer` encoding of [agility](agility.md):
+
+```
+peer_id(32) || capabilities(u32) || signaling_secret(16) || offer ||
+transport_count(u16) || transports || introducer_count(u16) || introducers ||
+addr_count(u16) || global_addresses
+```
+
+The WebRTC signaling port derived from `signaling_secret` is
+`H("tarnet webrtc signaling port v2", secret)`.
+
 ### Encoding rules
 
 * **Exact decoding.** Every message, record and payload has exactly one
@@ -1255,12 +1318,49 @@ Hello record: `capabilities` gains bit 2 `LANDMARK_ELIGIBLE` and bit 3
   mechanisms identify a message by a hash of its bytes (INTRODUCE replay,
   CREATE resend detection); appending junk must not make a copy look new.
 * **Lists.** Every peer list (hints, paths, hops) is `count(u8) || count ×
-  peer(32)` with a per-list maximum, checked by the one shared reader; a
-  sender never builds a longer list.
+  peer(32)` with a per-list maximum; a sender never builds a longer list.
+  Readers accept more than senders write (wire v13): up to 32 peers in any
+  list, 8 address-record entries, and 32 ids per offer list (nodes offer at
+  most 8). A later release can then lengthen paths or add registry entries
+  without today's nodes refusing its messages.
+* **Header version.** A receiver accepts a wire header whose version byte is
+  at least `WIRE_VERSION_MIN`; a higher one is not refused (wire v13).
+  Compatibility is decided by the link handshake's version range, not per
+  message.
+* **Unknown address scopes** in a hello record are skipped (each address
+  carries its length); unknown transports were already kept as opaque.
 * **Status bytes** take only their defined values (0 or 1); others are
-  rejected. CREATE's flags byte must be 0.
+  rejected. CREATE's flags byte follows the flags rule below.
+* **Extensions (wire v13).** Exact decoding means a field can't be added to
+  a message without a break. From v13 the long-lived structures listed below
+  end with an extension block, so later releases can add fields and still
+  decode exactly:
+
+  ```
+  ext   = count(u8) || entry*                  types strictly increasing
+  entry = type(u16) || len(u16) || value
+          type bit 15: critical
+  ```
+
+  * A receiver ignores an entry whose type it doesn't know, unless the
+    entry is critical, in which case it refuses the whole message, as for
+    certificate fields ([identity](identity.md), "Certificates").
+  * There is still one encoding: types appear once each, in order, with
+    exact lengths, so appending junk still can't make a copy look new.
+  * Where the structure is signed, the block is inside the signed bytes.
+  * Flags bytes follow the same rule: low bits (0–3) must be 0 until
+    defined; high bits (4–7) are ignored when unknown. New behaviour that an
+    old node must not miss uses a low bit or a critical entry.
+  * **Carries `ext`:** link Hello, HandshakeRetry and both Auth messages,
+    LAYER_REKEY/LAYER_REKEYED, the hello record,
+    CircuitCreate and CircuitCreated (and EXTEND/EXTENDED), the tunnel key
+    exchange and response, IntroRegister, INTRODUCE's sealed payload,
+    RendezvousJoin, StreamBegin, the DHT walk header, address records, and
+    the TNS bundle. Messages small and frequent enough that two bytes matter
+    (cells, link frames, route updates) don't. They change through the link
+    version range and the cell-crypto version instead.
 * **Signed bytes** start with a domain label naming the object and version
-  (`"tarnet dht record v1"`, `"tarnet link rekey v1"`, `"tarnet address v2"`,
+  (`"tarnet dht record v1"`, `"tarnet link rekey v3"`, `"tarnet address v3"`,
   …), and length-prefix every variable-length field, so no two objects an
   identity signs can share signed bytes.
 * **TTLs** on overlay `Data` are clamped to the sender default (64) on

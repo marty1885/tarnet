@@ -1,14 +1,11 @@
 use std::collections::{BTreeSet, HashMap};
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::XChaCha20Poly1305;
-use rand::RngCore;
 use zeroize::Zeroizing;
 
-use crate::crypto::{kdf, Ratchet};
+use crate::crypto::Ratchet;
+use crate::suite::{counter_nonce, CipherOps as _, Choice, HashOps as _};
 use crate::types::{Error, PeerId, Result};
 
-const NONCE_SIZE: usize = 24;
 const TAG_SIZE: usize = 16;
 const SEQ_SIZE: usize = 8;
 const REPLAY_WINDOW: u64 = 1024;
@@ -16,15 +13,17 @@ const TUNNEL_DATA_CONTEXT: &[u8] = b"tarnet tunnel data v4";
 
 /// A tunnel's receive key and replay state.
 struct RecvKeys {
+    suite: Choice,
     dec: Ratchet,
     recv_highest: Option<u64>,
     recv_seen: BTreeSet<u64>,
 }
 
 impl RecvKeys {
-    fn new(key: [u8; 32]) -> Self {
+    fn new(suite: Choice, key: [u8; 32]) -> Self {
         Self {
-            dec: Ratchet::new(key),
+            suite,
+            dec: Ratchet::new(suite.hash, key),
             recv_highest: None,
             recv_seen: BTreeSet::new(),
         }
@@ -58,18 +57,11 @@ impl RecvKeys {
                 .recv_candidate(sequence)
                 .ok_or_else(|| Error::Crypto("tunnel message outside the key's epochs".into()))?,
         );
-        let nonce = &data[SEQ_SIZE..SEQ_SIZE + NONCE_SIZE];
-        let ciphertext_with_tag = &data[SEQ_SIZE + NONCE_SIZE..];
-        let aad = data_aad(sequence);
-        let plaintext = XChaCha20Poly1305::new((&*key).into())
-            .decrypt(
-                nonce.into(),
-                Payload {
-                    msg: ciphertext_with_tag,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| Error::Crypto("tunnel AEAD decryption failed".into()))?;
+        let plaintext = self
+            .suite
+            .cipher
+            .open(&key, &counter_nonce(sequence), &data_aad(sequence), &data[SEQ_SIZE..])
+            .ok_or_else(|| Error::Crypto("tunnel AEAD decryption failed".into()))?;
         // Commit replay and ratchet state only after authentication succeeds.
         // A forged packet with a high sequence number must not advance them.
         self.record_sequence(sequence);
@@ -85,29 +77,13 @@ fn data_aad(sequence: u64) -> Vec<u8> {
     aad
 }
 
-/// Hash of a tunnel key exchange: both ends, the offered key, the ciphertext
-/// and both nonces. The tunnel's keys are derived from it and the KEM secret.
-pub fn kex_transcript(
-    initiator: &PeerId,
-    responder: &PeerId,
-    kem_algo: u8,
-    ephemeral_pubkey: &[u8],
-    ciphertext: &[u8],
-    initiator_nonce: &[u8; 32],
-    responder_nonce: &[u8; 32],
-) -> [u8; 32] {
-    blake3::Hasher::new_derive_key("tarnet tunnel v2 transcript")
-        .update(initiator.as_bytes())
-        .update(responder.as_bytes())
-        .update(&[kem_algo])
-        .update(&(ephemeral_pubkey.len() as u32).to_be_bytes())
-        .update(ephemeral_pubkey)
-        .update(&(ciphertext.len() as u32).to_be_bytes())
-        .update(ciphertext)
-        .update(initiator_nonce)
-        .update(responder_nonce)
-        .finalize()
-        .into()
+/// Hash of a tunnel key exchange: the response's signed bytes, which hold
+/// the initiator's whole signed message (both ends, offer, key, nonce) and
+/// the response (choice, ciphertext, nonces). Under `H`, like the other
+/// transcripts; the tunnel's keys are derived from it and the KEM secret
+/// under the chosen hash.
+pub fn kex_transcript(response_signed: &[u8]) -> [u8; 32] {
+    tarnet_api::bundle::h("tarnet tunnel v3 transcript", &[response_signed])
 }
 
 /// End-to-end encrypted tunnel to a remote peer.
@@ -116,6 +92,8 @@ pub struct Tunnel {
     pub remote_peer: PeerId,
     /// Forwarding hints toward `remote_peer` when we have no route to it.
     pub hints: Vec<PeerId>,
+    /// The hash and cipher the key exchange chose.
+    suite: Choice,
     enc: Ratchet,
     send_seq: u64,
     recv: RecvKeys,
@@ -150,16 +128,17 @@ impl Tunnel {
     /// Create a new tunnel from a completed key exchange: keys come from the
     /// KEM secret and the exchange's transcript ([`kex_transcript`]).
     /// `is_initiator` determines which direction gets which keys.
-    pub fn new(remote_peer: PeerId, shared_secret: &[u8; 32], transcript: &[u8; 32], is_initiator: bool) -> Self {
-        let session = Zeroizing::new(
-            blake3::Hasher::new_derive_key("tarnet tunnel v2 session")
-                .update(shared_secret)
-                .update(transcript)
-                .finalize()
-                .into(),
-        );
-        let mut enc = Zeroizing::new(kdf(&session, "tarnet tunnel i2r_enc"));
-        let mut dec = Zeroizing::new(kdf(&session, "tarnet tunnel r2i_enc"));
+    pub fn new(
+        remote_peer: PeerId,
+        suite: Choice,
+        shared_secret: &[u8; 32],
+        transcript: &[u8; 32],
+        is_initiator: bool,
+    ) -> Self {
+        let h = suite.hash;
+        let session = h.kdf("tarnet tunnel v3 session", &[shared_secret, transcript]);
+        let mut enc = h.kdf("tarnet tunnel i2r_enc", &[&*session]);
+        let mut dec = h.kdf("tarnet tunnel r2i_enc", &[&*session]);
 
         if !is_initiator {
             std::mem::swap(&mut enc, &mut dec);
@@ -169,9 +148,10 @@ impl Tunnel {
         Self {
             remote_peer,
             hints: Vec::new(),
-            enc: Ratchet::new(*enc),
+            suite,
+            enc: Ratchet::new(h, *enc),
             send_seq: 0,
-            recv: RecvKeys::new(*dec),
+            recv: RecvKeys::new(suite, *dec),
             prev_recv: None,
             kex_nonces: Vec::new(),
             is_initiator,
@@ -184,7 +164,7 @@ impl Tunnel {
     /// usable for stragglers, and its key-exchange memory carries on.
     pub fn succeed(&mut self, old: Tunnel) {
         let mut old = old;
-        self.prev_recv = Some(std::mem::replace(&mut old.recv, RecvKeys::new([0; 32])));
+        self.prev_recv = Some(std::mem::replace(&mut old.recv, RecvKeys::new(old.suite, [0; 32])));
         self.kex_nonces = std::mem::take(&mut old.kex_nonces);
     }
 
@@ -204,25 +184,16 @@ impl Tunnel {
             .send_seq
             .checked_add(1)
             .ok_or_else(|| Error::Crypto("tunnel sequence exhausted; rekey required".into()))?;
-        let mut nonce = [0u8; NONCE_SIZE];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
-
-        let aad = data_aad(sequence);
+        // Counter nonce: each direction has its own key and `sequence` never
+        // repeats under it (a rekey makes a new tunnel).
         let key = Zeroizing::new(self.enc.send_key(sequence));
-        let cipher = XChaCha20Poly1305::new((&*key).into());
-        let ciphertext = cipher
-            .encrypt(
-                (&nonce).into(),
-                Payload {
-                    msg: plaintext,
-                    aad: &aad,
-                },
-            )
-            .expect("AEAD encryption should not fail");
+        let ciphertext = self
+            .suite
+            .cipher
+            .seal(&key, &counter_nonce(sequence), &data_aad(sequence), plaintext);
 
-        let mut out = Vec::with_capacity(SEQ_SIZE + NONCE_SIZE + ciphertext.len());
+        let mut out = Vec::with_capacity(SEQ_SIZE + ciphertext.len());
         out.extend_from_slice(&sequence.to_be_bytes());
-        out.extend_from_slice(&nonce);
         out.extend_from_slice(&ciphertext);
         self.last_used = std::time::Instant::now();
         Ok(out)
@@ -231,7 +202,7 @@ impl Tunnel {
     /// Decrypt data received through the tunnel: under the current keys, or
     /// the replaced tunnel's while the peer may still be using them.
     pub fn decrypt(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-        if data.len() < SEQ_SIZE + NONCE_SIZE + TAG_SIZE {
+        if data.len() < SEQ_SIZE + TAG_SIZE {
             return Err(Error::Crypto("tunnel ciphertext too short".into()));
         }
         let plaintext = match self.recv.open(data) {
@@ -314,10 +285,15 @@ impl TunnelTable {
 mod tests {
     use super::*;
 
+    const SUITE: Choice = Choice {
+        hash: crate::suite::HashId::Shake256,
+        cipher: crate::suite::CipherId::Serpent,
+    };
+
     #[test]
     fn keys_bind_the_transcript() {
-        let mut a = Tunnel::new(PeerId([2; 32]), &[1; 32], &[3; 32], true);
-        let mut b = Tunnel::new(PeerId([1; 32]), &[1; 32], &[4; 32], false);
+        let mut a = Tunnel::new(PeerId([2; 32]), SUITE, &[1; 32], &[3; 32], true);
+        let mut b = Tunnel::new(PeerId([1; 32]), SUITE, &[1; 32], &[4; 32], false);
         let ct = a.encrypt(b"x").unwrap();
         assert!(b.decrypt(&ct).is_err());
     }
@@ -325,12 +301,12 @@ mod tests {
     #[test]
     fn replacement_keeps_stragglers_readable() {
         let (ia, ib) = (PeerId([1; 32]), PeerId([2; 32]));
-        let mut a = Tunnel::new(ib, &[1; 32], &[3; 32], true);
-        let b = Tunnel::new(ia, &[1; 32], &[3; 32], false);
+        let mut a = Tunnel::new(ib, SUITE, &[1; 32], &[3; 32], true);
+        let b = Tunnel::new(ia, SUITE, &[1; 32], &[3; 32], false);
         let old_msg = a.encrypt(b"sent before the rekey").unwrap();
         // Both sides switch to a new exchange; the old message arrives late.
-        let mut a2 = Tunnel::new(ib, &[9; 32], &[8; 32], true);
-        let mut b2 = Tunnel::new(ia, &[9; 32], &[8; 32], false);
+        let mut a2 = Tunnel::new(ib, SUITE, &[9; 32], &[8; 32], true);
+        let mut b2 = Tunnel::new(ia, SUITE, &[9; 32], &[8; 32], false);
         a2.succeed(a);
         b2.succeed(b);
         assert_eq!(b2.decrypt(&old_msg).unwrap(), b"sent before the rekey");
@@ -343,8 +319,8 @@ mod tests {
 
     #[test]
     fn only_the_initiator_rekeys_and_only_when_due() {
-        let mut a = Tunnel::new(PeerId([2; 32]), &[1; 32], &[3; 32], true);
-        let b = Tunnel::new(PeerId([1; 32]), &[1; 32], &[3; 32], false);
+        let mut a = Tunnel::new(PeerId([2; 32]), SUITE, &[1; 32], &[3; 32], true);
+        let b = Tunnel::new(PeerId([1; 32]), SUITE, &[1; 32], &[3; 32], false);
         assert!(!a.needs_rekey());
         a.created_at -= crate::link::REKEY_MAX_AGE;
         assert!(a.needs_rekey());
@@ -359,12 +335,12 @@ mod tests {
         for i in 0..MAX_TUNNELS as u32 {
             let mut id = [0u8; 32];
             id[..4].copy_from_slice(&i.to_be_bytes());
-            table.add(Tunnel::new(PeerId(id), &[1; 32], &[0x5a; 32], false));
+            table.add(Tunnel::new(PeerId(id), SUITE, &[1; 32], &[0x5a; 32], false));
         }
         // The first is in use; adding one more evicts some other.
         let first = PeerId([0; 32]);
         table.get_mut(&first).unwrap().encrypt(b"x").unwrap();
-        table.add(Tunnel::new(PeerId([0xFF; 32]), &[1; 32], &[0x5a; 32], false));
+        table.add(Tunnel::new(PeerId([0xFF; 32]), SUITE, &[1; 32], &[0x5a; 32], false));
         assert_eq!(table.len(), MAX_TUNNELS);
         assert!(table.get(&first).is_some());
         assert!(table.get(&PeerId([0xFF; 32])).is_some());
@@ -373,8 +349,8 @@ mod tests {
     #[test]
     fn tunnel_encrypt_decrypt() {
         let shared = [42u8; 32];
-        let mut initiator = Tunnel::new(PeerId([2; 32]), &shared, &[0x5a; 32], true);
-        let mut responder = Tunnel::new(PeerId([1; 32]), &shared, &[0x5a; 32], false);
+        let mut initiator = Tunnel::new(PeerId([2; 32]), SUITE, &shared, &[0x5a; 32], true);
+        let mut responder = Tunnel::new(PeerId([1; 32]), SUITE, &shared, &[0x5a; 32], false);
 
         let msg = b"end-to-end encrypted data";
         let encrypted = initiator.encrypt(msg).unwrap();
@@ -390,19 +366,19 @@ mod tests {
     #[test]
     fn tunnel_tamper_detected() {
         let shared = [42u8; 32];
-        let mut initiator = Tunnel::new(PeerId([2; 32]), &shared, &[0x5a; 32], true);
-        let mut responder = Tunnel::new(PeerId([1; 32]), &shared, &[0x5a; 32], false);
+        let mut initiator = Tunnel::new(PeerId([2; 32]), SUITE, &shared, &[0x5a; 32], true);
+        let mut responder = Tunnel::new(PeerId([1; 32]), SUITE, &shared, &[0x5a; 32], false);
 
         let mut encrypted = initiator.encrypt(b"data").unwrap();
-        encrypted[SEQ_SIZE + NONCE_SIZE] ^= 0xff;
+        encrypted[SEQ_SIZE] ^= 0xff;
         assert!(responder.decrypt(&encrypted).is_err());
     }
 
     #[test]
     fn tunnel_accepts_reordering_and_rejects_replay() {
         let shared = [7u8; 32];
-        let mut sender = Tunnel::new(PeerId([2; 32]), &shared, &[0x5a; 32], true);
-        let mut receiver = Tunnel::new(PeerId([1; 32]), &shared, &[0x5a; 32], false);
+        let mut sender = Tunnel::new(PeerId([2; 32]), SUITE, &shared, &[0x5a; 32], true);
+        let mut receiver = Tunnel::new(PeerId([1; 32]), SUITE, &shared, &[0x5a; 32], false);
         let first = sender.encrypt(b"first").unwrap();
         let second = sender.encrypt(b"second").unwrap();
 
@@ -414,8 +390,8 @@ mod tests {
     #[test]
     fn unauthenticated_sequence_does_not_advance_replay_window() {
         let shared = [8u8; 32];
-        let mut sender = Tunnel::new(PeerId([2; 32]), &shared, &[0x5a; 32], true);
-        let mut receiver = Tunnel::new(PeerId([1; 32]), &shared, &[0x5a; 32], false);
+        let mut sender = Tunnel::new(PeerId([2; 32]), SUITE, &shared, &[0x5a; 32], true);
+        let mut receiver = Tunnel::new(PeerId([1; 32]), SUITE, &shared, &[0x5a; 32], false);
         let valid = sender.encrypt(b"valid").unwrap();
         let mut forged = valid.clone();
         forged[..SEQ_SIZE].copy_from_slice(&u64::MAX.to_be_bytes());
@@ -431,8 +407,8 @@ mod tests {
         let peer_a = PeerId([1; 32]);
         let peer_b = PeerId([2; 32]);
 
-        let tunnel_a = Tunnel::new(peer_a, &shared, &[0x5a; 32], true);
-        let tunnel_b = Tunnel::new(peer_b, &shared, &[0x5a; 32], true);
+        let tunnel_a = Tunnel::new(peer_a, SUITE, &shared, &[0x5a; 32], true);
+        let tunnel_b = Tunnel::new(peer_b, SUITE, &shared, &[0x5a; 32], true);
 
         table.add(tunnel_a);
         table.add(tunnel_b);

@@ -38,8 +38,11 @@ pub enum RecordType {
     ZoneKey,
     /// Immutable opaque TNS candidate, admitted by a blinded ECC envelope.
     TnsLabel,
-    /// Unknown record type from a newer protocol version.
-    /// Stored and relayed without validation.
+    /// Unknown record type from a newer protocol version. Stored and relayed
+    /// only if signed by its signer under an algorithm this node trusts (the
+    /// generic check); there is no unsigned or opaque lane, so a new kind
+    /// can't be used to fill storage for free. New unsigned data rides as
+    /// `Content`, which is self-certifying.
     Unknown(u8),
 }
 

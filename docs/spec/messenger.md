@@ -4,6 +4,21 @@ Status: **draft (2026-10-20), not implemented.** Nothing here is frozen
 yet. Once implemented, everything outside "Local policy" is the wire
 contract, and rule changes ship as a new room version (see "Versions").
 
+**Stale, to be revised (2026-12-12).** This draft predates identity v3 and
+[agility](agility.md). Its primitives (ML-KEM-768 + X25519, Ed25519
+generation keys), sizes and padding buckets are out of date. Decided for
+the revision:
+
+* Events are signed with hash-based one-time keys (WOTS+), chained along
+  each author's self-parent line and anchored by the identity signature in
+  JOIN and GEN, so authentication rests on no elliptic curve.
+* Each author's chain names its hash and cipher; history (event ids, parent
+  links, one-time signatures) uses a history hash that is SHAKE256 behind a
+  registry id, and authors attest their own lines under a new history hash
+  when it changes.
+* Members are rooted identities, one pseudonym per room by default;
+  certificates travel in sync, by `cert_id`.
+
 A room is a shared, append-only message bus, roughly GNUnet's
 gnunet-messenger. It runs as an application on top of tarnet: members
 connect to each other's SIDs, and nothing here is part of the daemon except

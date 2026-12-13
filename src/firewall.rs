@@ -121,6 +121,7 @@ fn proto_category(mt: MessageType) -> ProtoCategory {
         MessageType::HandshakeHello
         | MessageType::HandshakeAuth
         | MessageType::HandshakeConfirm
+        | MessageType::HandshakeRetry
         | MessageType::Rekey
         | MessageType::Keepalive => ProtoCategory::Link,
 

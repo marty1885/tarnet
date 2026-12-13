@@ -117,7 +117,7 @@ impl Node {
         service_id: tarnet_api::types::ServiceId,
         mode: tarnet_api::service::PortMode,
         port: &str,
-        intro_points: &[(PeerId, u8, Vec<u8>)],
+        intro_points: &[(PeerId, u8, Vec<u8>, tarnet_api::suite::Offer)],
         hops: usize,
     ) -> Result<tarnet_api::service::Connection> {
         let source = self.identity_store.lock().await.default_identity().keypair.clone();
@@ -132,7 +132,7 @@ impl Node {
         service_id: tarnet_api::types::ServiceId,
         mode: tarnet_api::service::PortMode,
         port: &str,
-        intro_points: &[(PeerId, u8, Vec<u8>)],
+        intro_points: &[(PeerId, u8, Vec<u8>, tarnet_api::suite::Offer)],
         hops: usize,
         source: &Keypair,
     ) -> Result<tarnet_api::service::Connection> {
@@ -164,13 +164,13 @@ impl Node {
         service_id: tarnet_api::types::ServiceId,
         mode: tarnet_api::service::PortMode,
         port: &str,
-        intro_points: &[(PeerId, u8, Vec<u8>)],
+        intro_points: &[(PeerId, u8, Vec<u8>, tarnet_api::suite::Offer)],
         hops: usize,
         tried: &mut Vec<PeerId>,
         source: &Keypair,
     ) -> Result<tarnet_api::service::Connection> {
         use rand::seq::SliceRandom;
-        let (intro_peer, kem_algo_byte, kem_pubkey) = intro_points
+        let (intro_peer, kem_algo_byte, kem_pubkey, service_offer) = intro_points
             .choose(&mut rand::thread_rng())
             .expect("intro points checked non-empty")
             .clone();
@@ -222,13 +222,24 @@ impl Node {
         // Seal the introduction to the service's KEM key; only the service
         // can read it. A fresh client key lets the service's answer give the
         // end-to-end key forward secrecy.
-        let kem_algo = tarnet_api::types::KemAlgo::from_u8(kem_algo_byte)
-            .map_err(|e| Error::Protocol(format!("intro point unknown KEM algo: {}", e)))?;
+        // No round trip to negotiate in: pick from the service's signed
+        // intro record (`docs/spec/agility.md`, "Hidden services"). The
+        // service's static key is under one KEM, which we must trust.
+        let policy = crate::suite::policy();
+        let kem_algo = policy
+            .accept_kem(kem_algo_byte)
+            .ok_or_else(|| Error::Crypto(format!("service key under KEM {kem_algo_byte:#04x}, which we refuse")))?;
+        let suite = policy
+            .choose(&service_offer)
+            .ok_or_else(|| Error::Crypto("service accepts no hash or no cipher we accept".into()))?;
+        let client_kem = policy
+            .choose_kem(&service_offer)
+            .ok_or_else(|| Error::Crypto("service accepts no KEM we accept".into()))?;
         let (static_secret, kem_ciphertext) =
-            crate::identity::KemKeypair::encapsulate_to(&kem_pubkey, kem_algo)
+            crate::identity::KemKeypair::encapsulate_to(&kem_pubkey, kem_algo, suite.hash)
                 .map_err(|e| Error::Crypto(format!("INTRODUCE KEM encapsulate failed: {}", e)))?;
         let static_secret = Zeroizing::new(static_secret);
-        let client_kex = KexOffer::new(self.identity.identity.kem_algo());
+        let client_kex = KexOffer::new(client_kem);
         let introduction = crate::circuit::Introduction {
             rendezvous: rendezvous_peer,
             rendezvous_hints: rendezvous_hints.clone(),
@@ -237,8 +248,9 @@ impl Node {
             port: port.to_string(),
             client_kem_algo: client_kex.algo_byte(),
             client_eph_pk: client_kex.pubkey_bytes(),
+            ext: tarnet_api::ext::Ext::new(),
         };
-        let sealed = build_introduce_payload(&introduction, &kem_ciphertext, &static_secret, &service_id);
+        let sealed = build_introduce_payload(&introduction, &kem_ciphertext, &static_secret, &service_id, suite);
 
         // Register receivers before sending: replies may be immediate.
         let (joined_tx, joined_rx) = oneshot::channel();
@@ -260,7 +272,7 @@ impl Node {
                     &RelayCell {
                         command: RelayCellCommand::Introduce,
                         stream_id: 0,
-                        data: build_introduce_cell(&service_id, &[], &sealed),
+                        data: build_introduce_cell(&service_id, &[], suite, &sealed),
                     },
                 )
                 .await?;
@@ -270,7 +282,7 @@ impl Node {
                     .map_err(|_| Error::Protocol("IntroduceAck channel dropped".into()))?;
             }
             None => {
-                if !self.forward_introduce(&service_id, &sealed).await {
+                if !self.forward_introduce(&service_id, suite.hash.as_u16(), suite.cipher.as_u16(), &sealed).await {
                     return Err(Error::Protocol("service not registered at our intro point".into()));
                 }
             }
@@ -282,9 +294,9 @@ impl Node {
 
         // The service proves it read the introduction and answered our key.
         let (join_ct, confirm) = crate::circuit::parse_join(&join)?;
-        let eph_secret = Zeroizing::new(client_kex.complete(join_ct)?);
+        let eph_secret = Zeroizing::new(client_kex.complete(join_ct, suite.hash)?);
         let (e2e, expected, rendezvous_transcript) =
-            crate::circuit::rendezvous_keys(&static_secret, &eph_secret, &sealed, join_ct);
+            crate::circuit::rendezvous_keys(suite, &static_secret, &eph_secret, &sealed, join_ct);
         if !bool::from(subtle::ConstantTimeEq::ct_eq(&confirm[..], &expected[..])) {
             return Err(Error::Crypto("rendezvous confirmation failed".into()));
         }
@@ -565,6 +577,7 @@ impl Node {
                             relay_peer_id: intro_peer,
                             kem_algo: zone_keypair.identity.kem_algo() as u8,
                             kem_pubkey: zone_keypair.identity.kem.kem_pubkey_bytes(),
+                            offer: crate::suite::policy().offer(),
                         });
                         intro_circuits.push((intro_peer, circuit_id));
                     }
@@ -633,7 +646,8 @@ impl Node {
             .get(&circuit_id)
             .and_then(|c| c.transcripts.last().copied())
             .ok_or_else(|| Error::Protocol("circuit disappeared".into()))?;
-        let sig = zone_keypair.sign(&crate::circuit::intro_register_message(&intro_peer, &transcript));
+        let register_ext = tarnet_api::ext::Ext::new();
+        let sig = zone_keypair.sign(&crate::circuit::intro_register_message(&intro_peer, &transcript, &register_ext));
         let register = RelayCell {
             command: RelayCellCommand::IntroRegister,
             stream_id: 0,
@@ -641,6 +655,7 @@ impl Node {
                 &service_id,
                 &zone_keypair.identity.signing.signing_pubkey_bytes(),
                 &sig,
+                &register_ext,
             ),
         };
         let (tx, rx) = oneshot::channel();
@@ -995,13 +1010,22 @@ impl Node {
             }
         };
 
-        let digest = *blake3::hash(payload).as_bytes();
+        let digest = tarnet_api::bundle::h("tarnet local introduce seen", &[payload]);
         if self.hidden.introduce_seen.lock().await.contains_key(&digest) {
             log::debug!("Replayed INTRODUCE for {:?}, dropping", service_sid);
             return;
         }
+        // `hash || cipher || sealed`: the client's pick, passed on by the
+        // intro point; the seal's AAD binds it.
+        let Some(((hash, cipher), sealed)) = crate::suite::Choice::decode_raw(payload) else {
+            return;
+        };
+        let Some(suite) = crate::suite::policy().accept(hash, cipher) else {
+            log::debug!("INTRODUCE for {:?} picks a pair we refuse, dropping", service_sid);
+            return;
+        };
         let (intro, static_secret) =
-            match parse_introduce_payload(payload, &service_keypair.identity.kem, &service_sid) {
+            match parse_introduce_payload(sealed, &service_keypair.identity.kem, &service_sid, suite) {
                 Ok(v) => v,
                 Err(e) => {
                     log::debug!("Failed to parse INTRODUCE at service: {}", e);
@@ -1022,12 +1046,12 @@ impl Node {
         let Ok(client_algo) = tarnet_api::types::KemAlgo::from_u8(intro.client_kem_algo) else {
             return;
         };
-        let Ok((eph_secret, join_ct)) = kex_accept(client_algo, &intro.client_eph_pk) else {
+        let Ok((eph_secret, join_ct)) = kex_accept(client_algo, &intro.client_eph_pk, suite.hash) else {
             return;
         };
         let eph_secret = Zeroizing::new(eph_secret);
         let (e2e, confirm, rendezvous_transcript) =
-            crate::circuit::rendezvous_keys(&static_secret, &eph_secret, payload, &join_ct);
+            crate::circuit::rendezvous_keys(suite, &static_secret, &eph_secret, sealed, &join_ct);
 
         // The client may have picked our host as rendezvous point without
         // knowing it. Our circuit then goes out through a waypoint and back,
@@ -1307,12 +1331,13 @@ mod tests {
         let hidden_kp = node.keypair_for_service(&hidden).await.unwrap();
         let public_kp = node.keypair_for_service(&public).await.unwrap();
         for kp in [&hidden_kp, &public_kp] {
-            let record = crate::dht::VerifiedRecord::new_zone_key(
+            for record in crate::dht::VerifiedRecord::new_zone_key(
                 kp,
                 node.next_dht_sequence().await,
                 Duration::from_secs(600),
-            );
-            node.dht_publish(record).await.unwrap();
+            ) {
+                node.dht_publish(record).await.unwrap();
+            }
         }
 
         let signers: Vec<PeerId> = node

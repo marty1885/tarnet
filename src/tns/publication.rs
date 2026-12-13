@@ -1,10 +1,6 @@
 //! Opaque, independently addressed label candidates. The ECC envelope is an
 //! admission filter; the encrypted identity signature authenticates the data.
 
-use chacha20poly1305::{
-    aead::{Aead, KeyInit, Payload},
-    XChaCha20Poly1305,
-};
 use rand::RngCore;
 use zeroize::Zeroizing;
 
@@ -34,11 +30,17 @@ pub const MAX_VALUE_BYTES: usize = 60 * 1024;
 /// The value of a direct identity's ZoneKey descriptor. A rooted identity's
 /// descriptor carries its certificate instead.
 pub const KEY_MARKER: &[u8] = b"tarnet tns public key v3";
-const VERSION: u8 = 4;
+/// Envelope version. From 5 the sealed blob is
+/// `hash(u16) || cipher(u16) || salt(32) || aead`, naming its pair.
+const VERSION: u8 = 5;
 const WORK_HEADER: usize = 1 + 8;
-const MIN_BLOB: usize = 24 + 16;
+const PAIR_LEN: usize = 4;
+const SALT_LEN: usize = 32;
+const MIN_BLOB: usize = PAIR_LEN + SALT_LEN + 16;
+/// Associated-data prefix of the lane seal.
+const SEAL_AAD: &[u8] = b"tarnet tns envelope v5";
 const WORK_BASE_BITS: u32 = 14;
-const INNER_DOMAIN: &[u8] = b"tarnet tns label records v4\0";
+const INNER_DOMAIN: &[u8] = b"tarnet tns label records v5\0";
 /// How far past its signed expiry a candidate is still accepted, for
 /// clocks that disagree.
 pub const CLOCK_SKEW: u64 = 300;
@@ -112,13 +114,9 @@ fn factor(zone: &ZoneKeys, label: &str, lane: u8) -> Result<Zeroizing<[u8; P521_
     Ok(b)
 }
 
+/// The DHT location of a blinded key: a name storage nodes check, so `H`.
 pub fn location(blinded_pk: &[u8]) -> DhtId {
-    let mut q = [0; 64];
-    blake3::Hasher::new_derive_key("tarnet tns label location v3")
-        .update(blinded_pk)
-        .finalize_xof()
-        .fill(&mut q);
-    DhtId(q)
+    DhtId(crate::dht::h64("tarnet tns label location v4", &[blinded_pk]))
 }
 
 /// The blinded key and DHT location of one label lane.
@@ -142,15 +140,62 @@ fn sign_blinded(owner: &Keypair, label: &str, lane: u8, message: &[u8]) -> Resul
     Ok((*sk.public(), sk.sign(message, &rnd).to_vec()))
 }
 
-fn encryption_key(sid: &ServiceId, label: &str, lane: u8) -> [u8; 32] {
-    let mut input = sid.as_bytes().to_vec();
-    input.extend_from_slice(&(label.len() as u16).to_be_bytes());
-    input.extend_from_slice(label.as_bytes());
-    input.push(lane);
-    blake3::derive_key("tarnet tns label encryption v2", &input)
+/// The key sealing one lane under `suite`: derived from the name (anyone who
+/// knows SID and label can read it) and a fresh salt, so each seal uses its
+/// own key and the zero nonce is safe.
+fn lane_seal_key(
+    suite: crate::suite::Choice,
+    sid: &ServiceId,
+    label: &str,
+    lane: u8,
+    salt: &[u8],
+) -> Zeroizing<[u8; 32]> {
+    use crate::suite::HashOps as _;
+    let lane_key = suite.hash.kdf(
+        "tarnet tns label encryption v3",
+        &[sid.as_bytes(), &(label.len() as u16).to_be_bytes(), label.as_bytes(), &[lane]],
+    );
+    suite.hash.kdf("tarnet tns lane seal v1", &[&*lane_key, salt])
 }
 
-fn inner_message(sid: &ServiceId, label: &str, lane: u8, sequence: u64, expires_at: u64, set: &[u8]) -> Vec<u8> {
+fn seal_aad(q: &DhtId, pair: &[u8]) -> Vec<u8> {
+    [SEAL_AAD, q.as_bytes(), pair].concat()
+}
+
+/// Seal `plaintext` for one lane: `hash || cipher || salt || aead`.
+fn seal_lane(suite: crate::suite::Choice, sid: &ServiceId, label: &str, lane: u8, q: &DhtId, plaintext: &[u8]) -> Vec<u8> {
+    use crate::suite::CipherOps as _;
+    let pair = suite.to_bytes();
+    let mut salt = [0u8; SALT_LEN];
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    let key = lane_seal_key(suite, sid, label, lane, &salt);
+    let ct = suite.cipher.seal(&key, &crate::suite::ZERO_NONCE, &seal_aad(q, &pair), plaintext);
+    let mut out = Vec::with_capacity(PAIR_LEN + SALT_LEN + ct.len());
+    out.extend_from_slice(&pair);
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&ct);
+    out
+}
+
+/// Reverse of [`seal_lane`]; `None` for a pair our policy refuses.
+fn open_lane(sid: &ServiceId, label: &str, lane: u8, q: &DhtId, sealed: &[u8]) -> Option<Vec<u8>> {
+    use crate::suite::CipherOps as _;
+    let ((hash, cipher), rest) = crate::suite::Choice::decode_raw(sealed)?;
+    let suite = crate::suite::policy().accept(hash, cipher)?;
+    let (salt, ct) = rest.split_at_checked(SALT_LEN)?;
+    let key = lane_seal_key(suite, sid, label, lane, salt);
+    suite.cipher.open(&key, &crate::suite::ZERO_NONCE, &seal_aad(q, &sealed[..PAIR_LEN]), ct)
+}
+
+fn inner_message(
+    sid: &ServiceId,
+    label: &str,
+    lane: u8,
+    sequence: u64,
+    expires_at: u64,
+    set: &[u8],
+    ext: &tarnet_api::ext::Ext,
+) -> Vec<u8> {
     let mut m = INNER_DOMAIN.to_vec();
     m.extend_from_slice(sid.as_bytes());
     m.extend_from_slice(&(label.len() as u16).to_be_bytes());
@@ -160,6 +205,7 @@ fn inner_message(sid: &ServiceId, label: &str, lane: u8, sequence: u64, expires_
     m.extend_from_slice(&expires_at.to_be_bytes());
     m.extend_from_slice(&(set.len() as u32).to_be_bytes());
     m.extend_from_slice(set);
+    ext.encode(&mut m);
     m
 }
 
@@ -168,9 +214,7 @@ fn blob(value: &[u8]) -> Option<&[u8]> {
 }
 
 pub fn candidate_id(q: &DhtId, value: &[u8]) -> Option<PeerId> {
-    let mut h = blake3::Hasher::new_derive_key("tarnet tns candidate identity v2");
-    h.update(q.as_bytes()).update(blob(value)?);
-    Some(PeerId(*h.finalize().as_bytes()))
+    Some(PeerId(tarnet_api::bundle::h("tarnet tns candidate identity v3", &[q.as_bytes(), blob(value)?])))
 }
 
 fn work_bits(blob_len: usize) -> u32 {
@@ -178,16 +222,17 @@ fn work_bits(blob_len: usize) -> u32 {
     WORK_BASE_BITS + (usize::BITS - (units - 1).leading_zeros())
 }
 
-fn work_prefix(q: &DhtId, encrypted: &[u8]) -> blake3::Hasher {
-    let mut h = blake3::Hasher::new_derive_key("tarnet tns candidate work v2");
-    h.update(q.as_bytes())
-        .update(blake3::hash(encrypted).as_bytes());
-    h
+/// What the work is bound to: the location and the sealed blob.
+fn work_prefix(q: &DhtId, encrypted: &[u8]) -> [u8; 32] {
+    tarnet_api::bundle::h("tarnet tns candidate blob v1", &[q.as_bytes(), encrypted])
 }
 
-fn valid_work(prefix: &blake3::Hasher, nonce: u64, bits: u32) -> bool {
-    let hash = prefix.clone().update(&nonce.to_be_bytes()).finalize();
-    u64::from_be_bytes(hash.as_bytes()[..8].try_into().unwrap()).leading_zeros() >= bits
+/// `H("tarnet tns candidate work v3", prefix || nonce)` must start with
+/// `bits` zero bits. A puzzle every storage node checks alone, so `H`.
+fn valid_work(prefix: &[u8; 32], nonce: u64, bits: u32) -> bool {
+    let mut out = [0u8; 8];
+    tarnet_api::bundle::h_into("tarnet tns candidate work v3", &[prefix, &nonce.to_be_bytes()], &mut out);
+    u64::from_be_bytes(out).leading_zeros() >= bits
 }
 
 pub fn verify_envelope(record: &DhtRecord) -> std::result::Result<(), &'static str> {
@@ -250,7 +295,7 @@ fn build_expiring(
     factor(&ZoneKeys::of(owner)?, label, lane)?;
     let sig = owner
         .identity
-        .sign(&inner_message(&sid, label, lane, sequence, expires_at, set));
+        .sign(&inner_message(&sid, label, lane, sequence, expires_at, set, &tarnet_api::ext::Ext::new()));
     let mut plaintext = vec![VERSION, owner.identity.signing_algo() as u8];
     plaintext.extend_from_slice(&(pk.len() as u16).to_be_bytes());
     plaintext.extend_from_slice(&pk);
@@ -258,6 +303,7 @@ fn build_expiring(
     plaintext.extend_from_slice(&expires_at.to_be_bytes());
     plaintext.extend_from_slice(&(set.len() as u32).to_be_bytes());
     plaintext.extend_from_slice(set);
+    tarnet_api::ext::Ext::new().encode(&mut plaintext);
     plaintext.extend_from_slice(&(sig.len() as u16).to_be_bytes());
     plaintext.extend_from_slice(&sig);
     seal_candidate(owner, label, lane, &plaintext, ttl)
@@ -272,19 +318,7 @@ fn seal_candidate(
 ) -> Result<VerifiedRecord> {
     let sid = owner.identity.service_id();
     let (public, q) = label_key(&ZoneKeys::of(owner)?, label, lane)?;
-    let mut nonce = [0; 24];
-    rand::rngs::OsRng.fill_bytes(&mut nonce);
-    let ct = XChaCha20Poly1305::new((&encryption_key(&sid, label, lane)).into())
-        .encrypt(
-            (&nonce).into(),
-            Payload {
-                msg: plaintext,
-                aad: q.as_bytes(),
-            },
-        )
-        .map_err(|_| Error::Crypto("TNS encryption failed".into()))?;
-    let mut encrypted = nonce.to_vec();
-    encrypted.extend_from_slice(&ct);
+    let encrypted = seal_lane(crate::suite::policy().preferred(), &sid, label, lane, &q, plaintext);
     if encrypted.len() + WORK_HEADER > MAX_VALUE_BYTES {
         return Err(Error::Protocol(
             "TNS record set exceeds the publication limit".into(),
@@ -337,16 +371,7 @@ pub fn open(certs: &CertStore, zone: &ZoneKeys, label: &str, lane: u8, record: &
     if record.key != q || record.signer_pubkey != public || verify_envelope(record).is_err() {
         return None;
     }
-    let encrypted = blob(&record.value)?;
-    let pt = XChaCha20Poly1305::new((&encryption_key(sid, label, lane)).into())
-        .decrypt(
-            encrypted[..24].into(),
-            Payload {
-                msg: &encrypted[24..],
-                aad: q.as_bytes(),
-            },
-        )
-        .ok()?;
+    let pt = open_lane(sid, label, lane, &q, blob(&record.value)?)?;
     let mut r = crate::codec::Reader::new(&pt);
     if r.read_u8().ok()? != VERSION {
         return None;
@@ -362,6 +387,7 @@ pub fn open(certs: &CertStore, zone: &ZoneKeys, label: &str, lane: u8, record: &
         return None;
     }
     let set = r.read_bytes(set_len).ok()?;
+    let ext = r.read_ext(&[]).ok()?;
     let sig_len = r.read_u16().ok()? as usize;
     let signature = r.read_bytes(sig_len).ok()?;
     if r.remaining() != 0
@@ -370,7 +396,7 @@ pub fn open(certs: &CertStore, zone: &ZoneKeys, label: &str, lane: u8, record: &
             crate::identity::SignedBy::Service(sid),
             Some(algo),
             &inner_pk,
-            &inner_message(sid, label, lane, sequence, expires_at, &set),
+            &inner_message(sid, label, lane, sequence, expires_at, &set, &ext),
             &signature,
         )
     {
@@ -531,22 +557,38 @@ mod tests {
         assert!(VerifiedRecord::verify_incoming(bad, &certs).is_err());
     }
 
+    /// The envelope opens under every pair, and a reader refuses one its
+    /// policy refuses or one relabelled to another pair.
+    #[test]
+    fn lane_seal_names_its_pair() {
+        use crate::suite::{CipherId, Choice, HashId, SuitePolicy};
+        let sid = ServiceId([9; 32]);
+        let q = DhtId([3; 64]);
+        for &hash in HashId::ALL {
+            for &cipher in CipherId::ALL {
+                let suite = Choice { hash, cipher };
+                let sealed = seal_lane(suite, &sid, "www", 2, &q, b"bundle");
+                assert_eq!(&sealed[..4], &suite.to_bytes());
+                assert_eq!(open_lane(&sid, "www", 2, &q, &sealed).unwrap(), b"bundle");
+                assert!(open_lane(&sid, "www", 3, &q, &sealed).is_none());
+                assert!(open_lane(&sid, "www", 2, &DhtId([4; 64]), &sealed).is_none());
+                let mut relabelled = sealed.clone();
+                relabelled[1] ^= 3; // 1 <-> 2
+                assert!(open_lane(&sid, "www", 2, &q, &relabelled).is_none());
+            }
+        }
+        // Two seals of the same bundle differ (fresh salt).
+        let suite = SuitePolicy::default().preferred();
+        assert_ne!(seal_lane(suite, &sid, "www", 0, &q, b"x"), seal_lane(suite, &sid, "www", 0, &q, b"x"));
+    }
+
     #[test]
     fn valid_envelope_does_not_authenticate_bad_inner_signature_or_huge_sequence() {
         let owner = Keypair::generate_light_identity();
         let pk = owner.identity.signing.signing_pubkey_bytes();
         let (z, certs) = zone(&owner);
         let valid = record(&owner, 7).into_inner();
-        let encrypted = blob(&valid.value).unwrap();
-        let pt = XChaCha20Poly1305::new((&encryption_key(&z.sid, "ssh", 0)).into())
-            .decrypt(
-                encrypted[..24].into(),
-                Payload {
-                    msg: &encrypted[24..],
-                    aad: valid.key.as_bytes(),
-                },
-            )
-            .unwrap();
+        let pt = open_lane(&z.sid, "ssh", 0, &valid.key, blob(&valid.value).unwrap()).unwrap();
         for change in ["signature", "sequence", "expiry", "set_length"] {
             let mut tampered = pt.clone();
             if change == "signature" {
