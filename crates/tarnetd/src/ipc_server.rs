@@ -41,6 +41,9 @@ impl ApplicationQuotas {
 /// `Arc<Connection>` drops — which fires the endpoint's StreamEnd teardown.
 struct ConnEntry {
     conn: Arc<Connection>,
+    /// We opened it (its id is one of our circuit ids); accepted
+    /// connections are named by ids their initiator chose.
+    outbound: bool,
     relay: tokio::task::AbortHandle,
     _permit: OwnedSemaphorePermit,
 }
@@ -95,6 +98,8 @@ impl ClientState {
             }
             NodeEvent::Watch(w) => self.watched.lock().unwrap().contains(&w.key),
             NodeEvent::PeerDisconnected(_) => false,
+            // Filtered by connection ownership where they are relayed.
+            NodeEvent::ConnectionSuspended(_) | NodeEvent::ConnectionResumed(_) => true,
         }
     }
 }
@@ -126,6 +131,7 @@ async fn register_connection(
     conn: Connection,
     permit: OwnedSemaphorePermit,
     writer: &Arc<Mutex<OwnedWriteHalf>>,
+    outbound: bool,
 ) -> ConnectResp {
     let internal_conn_id = conn.id;
     let remote_service_id = conn.remote_service_id;
@@ -144,6 +150,7 @@ async fn register_connection(
             client_conn_id,
             ConnEntry {
                 conn: conn.clone(),
+                outbound,
                 relay,
                 _permit: permit,
             },
@@ -302,6 +309,7 @@ async fn handle_client(
     if let Ok(mut rx) = api.subscribe_events().await {
         let w = writer.clone();
         let client = client.clone();
+        let conns = conns.clone();
         tokio::spawn(async move {
             while let Some(event) = rx.recv().await {
                 if !client.wants(&event) {
@@ -314,6 +322,23 @@ async fn handle_client(
                     NodeEvent::PeerDisconnected(_) => {
                         // Not relayed to IPC clients.
                         continue;
+                    }
+                    NodeEvent::ConnectionSuspended(id) | NodeEvent::ConnectionResumed(id) => {
+                        // Only to the client holding the connection, under
+                        // its own handle for it.
+                        let handle = conns
+                            .lock()
+                            .await
+                            .iter()
+                            .find(|(_, e)| e.outbound && e.conn.id == *id)
+                            .map(|(h, _)| *h);
+                        let Some(handle) = handle else { continue };
+                        let kind = if matches!(event, NodeEvent::ConnectionSuspended(_)) {
+                            EVENT_CONN_SUSPENDED
+                        } else {
+                            EVENT_CONN_RESUMED
+                        };
+                        (kind, encode_payload(&handle))
                     }
                 };
                 let frame = IpcFrame::Event {
@@ -712,7 +737,7 @@ async fn dispatch_request(
             {
                 Ok(conn) => {
                     let resp = encode_payload(
-                        &register_connection(conns, conn, permit.unwrap(), writer).await,
+                        &register_connection(conns, conn, permit.unwrap(), writer, true).await,
                     );
                     ok_response(request_id, &resp)
                 }
@@ -729,7 +754,7 @@ async fn dispatch_request(
             {
                 Ok(conn) => {
                     let resp = encode_payload(
-                        &register_connection(conns, conn, permit.unwrap(), writer).await,
+                        &register_connection(conns, conn, permit.unwrap(), writer, true).await,
                     );
                     ok_response(request_id, &resp)
                 }
@@ -942,7 +967,7 @@ async fn dispatch_request(
             match api.connect(sid, mode, &port).await {
                 Ok(conn) => {
                     let resp = encode_payload(
-                        &register_connection(conns, conn, permit.unwrap(), writer).await,
+                        &register_connection(conns, conn, permit.unwrap(), writer, true).await,
                     );
                     ok_response(request_id, &resp)
                 }
@@ -963,7 +988,7 @@ async fn dispatch_request(
             match api.accept(&listener).await {
                 Ok(conn) => {
                     let resp = encode_payload(
-                        &register_connection(conns, conn, permit.unwrap(), writer).await,
+                        &register_connection(conns, conn, permit.unwrap(), writer, false).await,
                     );
                     ok_response(request_id, &resp)
                 }
@@ -1064,6 +1089,11 @@ async fn dispatch_request(
             }
         }
 
+        METHOD_SET_IDENTITY_HOLD => {
+            let (label, secs): (String, Option<u32>) = decode!();
+            reply(request_id, api.set_identity_hold(&label, secs).await)
+        }
+
         METHOD_SOCKS_ADDR => reply(request_id, api.socks_addr().await),
 
         METHOD_CONNECT_TO => {
@@ -1071,7 +1101,7 @@ async fn dispatch_request(
             match api.connect_to(&target, mode, &port).await {
                 Ok(conn) => {
                     let resp = encode_payload(
-                        &register_connection(conns, conn, permit.unwrap(), writer).await,
+                        &register_connection(conns, conn, permit.unwrap(), writer, true).await,
                     );
                     ok_response(request_id, &resp)
                 }
@@ -1258,7 +1288,7 @@ mod tests {
             tokio::sync::mpsc::channel(1).0,
             incoming_rx,
         );
-        let response = register_connection(&conns, conn, permit, &writer).await;
+        let response = register_connection(&conns, conn, permit, &writer, true).await;
         assert!(second_session.clone().try_acquire_owned().is_err());
         let entry = conns.lock().await.remove(&response.conn_id).unwrap();
         entry.relay.abort();

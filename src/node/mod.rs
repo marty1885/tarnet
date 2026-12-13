@@ -51,8 +51,10 @@ mod directory;
 mod hidden_service;
 mod identity_mgmt;
 mod pool;
+mod repair;
 mod route;
 mod sample;
+use sample::RelayPicks;
 mod search;
 pub(crate) mod sender;
 mod stream;
@@ -114,6 +116,11 @@ struct CircuitDropEvent {
     circuit_id: u32,
     first_hop: PeerId,
     first_hop_circuit_id: u32,
+    /// The leg the circuit last sent on (moved by repairs).
+    live: (PeerId, u32),
+    /// `Close` sealed to each hop, innermost first: the hops free their
+    /// state at once instead of holding it detached.
+    close: Vec<[u8; crate::onion::CELL_SIZE]>,
 }
 
 /// RAII guard stored inside [`ManagedCircuit`].  When the circuit is removed
@@ -139,6 +146,25 @@ pub struct ManagedCircuit {
     _guard: CircuitDropGuard,
 }
 
+impl Drop for ManagedCircuit {
+    fn drop(&mut self) {
+        let Some(ev) = self._guard.event.as_mut() else { return };
+        ev.live = self.inner.leg();
+        if self.inner.state == CircuitPhase::Ready {
+            let close = crate::circuit::RelayCell {
+                command: RelayCellCommand::Close,
+                stream_id: 0,
+                data: Vec::new(),
+            }
+            .to_cell();
+            ev.close = (0..self.inner.layers.len())
+                .rev()
+                .map(|hop| self.inner.layers.seal_to(hop, &close))
+                .collect();
+        }
+    }
+}
+
 impl std::ops::Deref for ManagedCircuit {
     type Target = OutboundCircuit;
     fn deref(&self) -> &OutboundCircuit {
@@ -158,6 +184,11 @@ impl std::ops::DerefMut for ManagedCircuit {
 pub enum ChannelEvent {
     /// A peer's link went down — all tunnels to that peer are broken.
     PeerDisconnected { peer_id: PeerId },
+    /// Our circuit `circuit_id` broke and is being repaired: its
+    /// connections pause.
+    CircuitSuspended { circuit_id: u32 },
+    /// Circuit `circuit_id` was repaired: its connections continue.
+    CircuitResumed { circuit_id: u32 },
 }
 
 /// Events flowing through the node's internal event loop.
@@ -337,6 +368,14 @@ pub struct CircuitState {
     pub pending_truncates: Arc<Mutex<HashMap<u32, oneshot::Sender<()>>>>,
     /// Initiator: circuits waiting for the answer to an end-to-end rekey.
     pub pending_layer_rekeys: Arc<Mutex<HashMap<u32, oneshot::Sender<Vec<u8>>>>>,
+    /// Initiator: circuits with a repair running.
+    pub repairing: Arc<std::sync::Mutex<HashSet<u32>>>,
+    /// Initiator: probes waiting for a hop's echo, by (circuit, hop).
+    pub probes: Arc<std::sync::Mutex<HashMap<(u32, usize), ([u8; 8], oneshot::Sender<()>)>>>,
+    /// Initiator: a repair's EXTEND waiting for its EXTENDED, by circuit.
+    /// Apart from `pending_extends`, which hidden-service requests on a
+    /// ready circuit also use.
+    pub repair_extends: Arc<Mutex<HashMap<u32, oneshot::Sender<Vec<u8>>>>>,
 }
 
 /// A CREATED we sent, replayed when its CREATE is resent.
@@ -409,6 +448,9 @@ impl CircuitState {
             relay_queues: Arc::new(Mutex::new(HashMap::new())),
             pending_truncates: Arc::new(Mutex::new(HashMap::new())),
             pending_layer_rekeys: Arc::new(Mutex::new(HashMap::new())),
+            repairing: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            probes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            repair_extends: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -738,6 +780,9 @@ pub struct Node {
     signaling_secret: [u8; 16],
     /// Persistent write-through database (None for ephemeral/test nodes).
     db: Option<Arc<StateDb>>,
+    /// Hold times identities set for their circuits, where not the default
+    /// (`docs/spec/multipath.md`, "Hold time").
+    identity_holds: std::sync::Mutex<HashMap<tarnet_api::types::ServiceId, u32>>,
     /// Whether to announce on mainline DHT (set via enable_mainline).
     #[cfg(feature = "mainline-bootstrap")]
     mainline_enabled: bool,
@@ -1161,6 +1206,12 @@ impl Node {
         let (dht_watch_tx, dht_watch_rx) = mpsc::channel(256);
         let (channel_event_tx, channel_event_rx) = mpsc::channel(256);
         let (circuit_drop_tx, circuit_drop_rx) = mpsc::unbounded_channel();
+        let identity_holds: HashMap<tarnet_api::types::ServiceId, u32> = db
+            .as_ref()
+            .and_then(|db| db.load_identity_holds().map_err(|e| log::warn!("identity hold times not loaded: {e}")).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         // Startup sweep (`docs/spec/identity.md`, "Persistence invariants"):
         // rows bound to identities that no longer exist go before anything
         // loads them.
@@ -1271,6 +1322,7 @@ impl Node {
             webrtc_connector: None,
             signaling_secret: rand::random(),
             db,
+            identity_holds: std::sync::Mutex::new(identity_holds),
             #[cfg(feature = "mainline-bootstrap")]
             mainline_enabled: false,
             firewall: Mutex::new(None),
@@ -1368,6 +1420,8 @@ impl Node {
                     circuit_id,
                     first_hop: circuit.first_hop,
                     first_hop_circuit_id: circuit.first_hop_circuit_id,
+                    live: circuit.leg(),
+                    close: Vec::new(),
                 }),
                 tx: self.circuit_drop_tx.clone(),
             },
@@ -1886,7 +1940,7 @@ impl Node {
             .lock()
             .await
             .values()
-            .flat_map(|c| [Some(c.first_hop), c.waypoints.last().copied()])
+            .flat_map(|c| [Some(c.leg().0), c.waypoints.last().copied()])
             .flatten()
             .collect();
         // Circuits others built through or to us count as well.
@@ -1952,13 +2006,41 @@ impl Node {
             loop {
                 #[cfg(test)]
                 hb_passes.heartbeat.fetch_add(1, Ordering::Relaxed);
-                let (dead, unconfirmed, due) = {
+                let (dead, unconfirmed, due, silent, silence_probes) = {
                     let mut links = hb_links.lock().await;
                     let dead = links.dead_links(KEEPALIVE_DEAD_TIMEOUT);
                     let unconfirmed = links.unconfirmed_links(UNCONFIRMED_LINK_TIMEOUT);
                     let due = links.heartbeat_due();
-                    (dead, unconfirmed, due)
+                    let (probes, silent) = links.silence_check();
+                    (dead, unconfirmed, due, silent, probes)
                 };
+
+                // Active-link silence: frames outstanding and nothing heard
+                // for the link's bound. Ask for a reply at once; a link
+                // that ignores that for a further bound goes down by the
+                // same path as an idle one (routes retracted, DESTROY).
+                for (peer, link_id, link) in silence_probes {
+                    if reported.contains(&(peer, link_id)) { continue; }
+                    log::debug!("Link to {:?} (link_id={}) silent with frames outstanding, probing", peer, link_id);
+                    let ka_msg = KeepaliveMsg {
+                        ping_id: Some(rand::random()),
+                        probe_nonce: Some(rand::random()),
+                        padding: Vec::new(),
+                    };
+                    // The link may be wedged with its queue full: never let
+                    // one link hold up dead-link detection for all others.
+                    let _ = tokio::time::timeout(Duration::from_secs(1), link.send_probe(ka_msg)).await;
+                }
+                for (peer, link_id) in silent {
+                    if reported.insert((peer, link_id)) {
+                        log::info!(
+                            "Link to {:?} (link_id={}) silent with frames outstanding and its probe unanswered, declaring dead",
+                            peer,
+                            link_id
+                        );
+                        let _ = hb_event_tx.send(NodeEvent::LinkDown(peer, link_id)).await;
+                    }
+                }
 
                 for (peer, link_id) in unconfirmed {
                     if !reported.insert((peer, link_id)) { continue; }
@@ -1996,7 +2078,9 @@ impl Node {
                 let at = {
                     let links = hb_links.lock().await;
                     reported.retain(|(peer, id)| links.get_link(peer, *id).is_some());
-                    links.next_maintenance_at(KEEPALIVE_DEAD_TIMEOUT, UNCONFIRMED_LINK_TIMEOUT, &reported)
+                    let at = links.next_maintenance_at(KEEPALIVE_DEAD_TIMEOUT, UNCONFIRMED_LINK_TIMEOUT, &reported);
+                    links.arm_maintenance(at);
+                    at
                 };
                 tokio::select! {
                     _ = changed.notified() => {}
@@ -2016,6 +2100,7 @@ impl Node {
         let cd_endpoints = self.endpoints.clone();
         let cd_stream_owners = self.endpoints.stream_owners.clone();
         let cd_relay_queues = self.circuits.relay_queues.clone();
+        let cd_table = self.circuits.table.clone();
         let mut circuit_drop_rx = self
             .circuit_drop_rx
             .lock()
@@ -2024,15 +2109,22 @@ impl Node {
             .expect("circuit drop rx already taken");
         tokio::spawn(async move {
             while let Some(ev) = circuit_drop_rx.recv().await {
-                // Send CircuitDestroy to first hop
-                let destroy = CircuitDestroyMsg::new(ev.first_hop_circuit_id);
+                let (live_hop, live_id) = ev.live;
+                for cell in &ev.close {
+                    let _ = cd_sender
+                        .to_peer(&live_hop, &crate::wire::encode_circuit_relay_cell(live_id, cell), sender::Queue::Critical)
+                        .await;
+                }
+                // Send CircuitDestroy on the live first leg.
+                let destroy = CircuitDestroyMsg::new(live_id);
                 let _ = cd_sender
                     .to_peer(
-                        &ev.first_hop,
+                        &live_hop,
                         &destroy.to_wire().encode(),
                         sender::Queue::Critical,
                     )
                     .await;
+                cd_table.lock().await.forget_leg(&CircuitKey { circuit_id: live_id, from_peer: live_hop });
 
                 // Clean up connection state
                 let stream_key = CircuitKey {
@@ -2045,6 +2137,7 @@ impl Node {
                     .lock()
                     .await
                     .remove(&(ev.first_hop_circuit_id, ev.first_hop));
+                cd_relay_queues.lock().await.remove(&(live_id, live_hop));
             }
         });
 
@@ -2053,6 +2146,7 @@ impl Node {
         // automatically by the CircuitDropGuard when circuits are removed from the map.
         let ck_circuits = self.circuits.outbound.clone();
         let ck_sender = self.sender.clone();
+        let ck_node = Arc::downgrade(&node_arc);
         tokio::spawn(async move {
             let mut interval = jittered_interval(CIRCUIT_KEEPALIVE_INTERVAL);
             loop {
@@ -2060,19 +2154,32 @@ impl Node {
                 let now = Instant::now();
                 let mut dead_circuits = Vec::new();
                 let mut idle_circuits = Vec::new();
+                let mut silent_circuits = Vec::new();
 
                 {
                     let circuits = ck_circuits.lock().await;
                     for (&cid, circuit) in circuits.iter() {
-                        if circuit.state != CircuitPhase::Ready {
+                        if circuit.state != CircuitPhase::Ready || circuit.broken.is_some() {
+                            // A repair in progress owns a broken circuit's
+                            // fate (its hold time).
                             continue;
                         }
                         let elapsed = now.duration_since(circuit.last_activity);
-                        if elapsed >= CIRCUIT_DEAD_TIMEOUT {
+                        if circuit.repairable() && elapsed >= CIRCUIT_IDLE_THRESHOLD * 2 {
+                            // Its keepalive went unanswered: probe and
+                            // repair instead of giving up.
+                            silent_circuits.push(cid);
+                        } else if elapsed >= CIRCUIT_DEAD_TIMEOUT {
                             dead_circuits.push(cid);
                         } else if elapsed >= CIRCUIT_IDLE_THRESHOLD {
                             idle_circuits.push(cid);
                         }
+                    }
+                }
+
+                if let Some(node) = ck_node.upgrade() {
+                    for cid in silent_circuits {
+                        node.circuit_stalled(cid);
                     }
                 }
 
@@ -2284,7 +2391,13 @@ impl Node {
                             circuit_id,
                             from_peer: from,
                         };
-                        let admitted = if self.circuits.table.lock().await.lookup(&key).is_some() {
+                        // A leg a repair moved a circuit onto is known by
+                        // its alias.
+                        let admitted = if {
+                            let table = self.circuits.table.lock().await;
+                            let kept = table.resolve(&key);
+                            kept != key || table.lookup(&kept).is_some()
+                        } {
                             true
                         } else if self
                             .circuits
@@ -2601,36 +2714,46 @@ impl Node {
     /// Close streams promptly whether a link fails, is evicted, or is explicitly
     /// disconnected. Outbound circuits are absent from the forwarding table.
     async fn cleanup_peer_circuits(&self, peer_id: PeerId) {
-        let mut removed = self.circuits.table.lock().await.remove_peer(&peer_id);
-        let mut outgoing = HashSet::new();
+        let loss = self.circuits.table.lock().await.remove_peer(&peer_id);
+        let mut removed = loss.removed;
+        // Our own circuits: (map key, the first hop that names it).
+        let mut outgoing: Vec<(u32, PeerId)> = Vec::new();
+        let mut broken = Vec::new();
         {
             let mut outbound = self.circuits.outbound.lock().await;
+            let now = Instant::now();
             outbound.retain(|id, circuit| {
-                if circuit.first_hop == peer_id {
-                    removed.push((*id, peer_id));
-                    outgoing.insert(*id);
-                    false
-                } else {
-                    true
+                if circuit.leg().0 != peer_id {
+                    return true;
                 }
+                if circuit.repairable() {
+                    circuit.broken.get_or_insert(now);
+                    broken.push(*id);
+                    return true;
+                }
+                outgoing.push((*id, circuit.first_hop));
+                false
             });
         }
         {
             let mut pending = self.circuits.pending_create_peers.lock().await;
             pending.retain(|id, peer| {
                 if *peer == peer_id {
-                    removed.push((*id, peer_id));
-                    outgoing.insert(*id);
+                    outgoing.push((*id, peer_id));
                     false
                 } else {
                     true
                 }
             });
         }
+        for (cid, first_hop) in &outgoing {
+            removed.push((*cid, *first_hop));
+        }
         for (cid, from) in &removed {
             // Tell the surviving side of a relay pair that its path is gone.
             // Do not hold circuit state locks across link backpressure.
-            if *from != peer_id {
+            let ours = outgoing.iter().any(|(id, hop)| id == cid && hop == from);
+            if *from != peer_id && !ours {
                 let destroy = CircuitDestroyMsg::new(*cid).to_wire().encode();
                 let _ = self
                     .sender
@@ -2662,10 +2785,24 @@ impl Node {
                 .lock()
                 .await
                 .remove(&stream_key);
-            if outgoing.contains(cid) {
+            if ours {
                 self.endpoints.pending_connects.lock().await.remove(cid);
                 self.circuits.pending_extends.lock().await.remove(cid);
             }
+        }
+        for key in &loss.detached {
+            log::debug!("Circuit {} lost its upstream leg through {:?}, detached", key.circuit_id, peer_id);
+        }
+        for key in loss.downstream_lost {
+            log::debug!("Circuit {} lost its downstream leg through {:?}", key.circuit_id, peer_id);
+            if self.circuits.table.lock().await.leg_lost_now(&key) {
+                let _ = self
+                    .send_endpoint_relay_cell(key.from_peer, key.circuit_id, RelayCellCommand::LegLost, &[])
+                    .await;
+            }
+        }
+        for id in broken {
+            self.start_circuit_repair(id, crate::circuit::Break::Segment(0));
         }
         self.circuits
             .relay_extend_pending

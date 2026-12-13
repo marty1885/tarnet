@@ -1,5 +1,11 @@
 use super::*;
 
+
+/// The longest hold time an identity may ask for. Each layer grants at most
+/// its own limit (`circuit::HOLD_GRANT_MAX` today), and a circuit's repair
+/// window is the shortest grant.
+pub const HOLD_REQUEST_MAX: Duration = Duration::from_secs(3600);
+
 impl Node {
     /// Write-through: save identity `label` as the store now holds it.
     /// No-op for a node without a database.
@@ -130,6 +136,47 @@ impl Node {
         Vec<tarnet_api::types::KemAlgo>,
     )> {
         self.identity_store.lock().await.list()
+    }
+
+    /// How long `sid`'s circuits ask relays to hold them for repair after a
+    /// break (`docs/spec/multipath.md`, "Hold time"). Zero: no repair.
+    pub fn identity_hold(&self, sid: &tarnet_api::types::ServiceId) -> Duration {
+        self.identity_holds
+            .lock()
+            .unwrap()
+            .get(sid)
+            .map_or(super::circuit::HOLD_REQUEST_DEFAULT, |s| Duration::from_secs(*s as u64))
+    }
+
+    /// Set identity `label`'s hold time in seconds (`None`: the default).
+    /// Applies to circuits built from now on. Returns the hold now in force.
+    pub async fn set_identity_hold(&self, label: &str, secs: Option<u32>) -> Result<Duration> {
+        if let Some(secs) = secs {
+            if secs > HOLD_REQUEST_MAX.as_secs() as u32 {
+                return Err(Error::Protocol(format!(
+                    "hold time is at most {} seconds",
+                    HOLD_REQUEST_MAX.as_secs()
+                )));
+            }
+        }
+        let (sid, ephemeral) = {
+            let store = self.identity_store.lock().await;
+            let id = store.get(label).ok_or_else(|| Error::Protocol(format!("no identity named {label:?}")))?;
+            (id.keypair.identity.service_id(), id.ephemeral)
+        };
+        if !ephemeral {
+            if let Some(db) = &self.db {
+                db.save_identity_hold(&sid, secs)?;
+            }
+        }
+        {
+            let mut holds = self.identity_holds.lock().unwrap();
+            match secs {
+                Some(s) => holds.insert(sid, s),
+                None => holds.remove(&sid),
+            };
+        }
+        Ok(self.identity_hold(&sid))
     }
 
     /// Update an identity's privacy and outbound_hops.
@@ -286,6 +333,7 @@ impl Node {
             .await
             .remove(label)
             .map_err(|e| Error::Protocol(e.to_string()))?;
+        self.identity_holds.lock().unwrap().remove(&sid);
 
         if let Some(db) = db {
             if let Err(e) = db.delete_identity(label) {
@@ -586,10 +634,11 @@ mod lifecycle_tests {
 
     /// Every table the persistence invariants know about. A new table must be
     /// added here *and* to the startup sweep and `assert_no_trace`.
-    const KNOWN_TABLES: [&str; 9] = [
+    const KNOWN_TABLES: [&str; 10] = [
         "cert_floors",
         "dht_records",
         "identities",
+        "identity_holds",
         "metadata",
         "pools",
         "replaced_certs",
@@ -622,6 +671,7 @@ mod lifecycle_tests {
             assert_eq!(rows(db, "SELECT COUNT(*) FROM tns_records WHERE identity = CAST(?1 AS TEXT)", key.as_bytes()), 0);
             assert_eq!(rows(db, "SELECT COUNT(*) FROM tns_tombstones WHERE sid = ?1", sid.as_bytes()), 0);
             assert_eq!(rows(db, "SELECT COUNT(*) FROM replaced_certs WHERE sid = ?1", sid.as_bytes()), 0);
+            assert_eq!(rows(db, "SELECT COUNT(*) FROM identity_holds WHERE sid = ?1", sid.as_bytes()), 0);
             assert_eq!(rows(db, "SELECT COUNT(*) FROM cert_floors WHERE sid = ?1", sid.as_bytes()), 0);
             assert_eq!(rows(db, "SELECT COUNT(*) FROM dht_records WHERE signer = ?1", signer.as_bytes()), 0);
         }

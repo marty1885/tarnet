@@ -126,6 +126,8 @@ pub const METHOD_IDENTITY_CERTIFICATE: u16 = 0x003B;
 /// Give the daemon a certificate (possibly a replaced one) to check stored
 /// application signatures against.
 pub const METHOD_IMPORT_CERTIFICATE: u16 = 0x003C;
+/// Set an identity's circuit hold time: (label, Option<u32> seconds) → u32.
+pub const METHOD_SET_IDENTITY_HOLD: u16 = 0x003D;
 
 // ── Response status codes ──
 
@@ -142,6 +144,10 @@ pub const EVENT_WATCH: u16 = 0x0003;
 pub const EVENT_CONN_DATA: u16 = 0x0004;
 /// Connection closed by remote: conn_id(u32)
 pub const EVENT_CONN_CLOSED: u16 = 0x0005;
+/// Connection paused while its circuit is repaired: conn_id(u32)
+pub const EVENT_CONN_SUSPENDED: u16 = 0x0006;
+/// Connection's circuit repaired: conn_id(u32)
+pub const EVENT_CONN_RESUMED: u16 = 0x0007;
 
 // ── Parsed frames ──
 

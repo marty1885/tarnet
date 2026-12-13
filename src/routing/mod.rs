@@ -12,6 +12,10 @@ use crate::wire::{RouteDigestMsg, RouteEntry, RouteUpdateMsg, ROUTE_INFINITY, RO
 /// Routes kept per destination for failover.
 const MAX_ROUTES_PER_DEST: usize = 3;
 
+/// A circuit's CREATE may take any feasible route whose cost is within this
+/// percentage of the best usable one.
+pub const SPREAD_PERCENT: u64 = 10;
+
 /// Minimum number of destinations every node keeps (network-wide assumption).
 pub const B_MIN: usize = 1024;
 
@@ -402,13 +406,52 @@ impl RoutingTable {
         hints: &[PeerId],
         usable: impl Fn(&PeerId) -> bool,
     ) -> Option<PeerId> {
+        self.forward(dest, hints, usable, None)
+    }
+
+    /// [`next_hop_hinted`](Self::next_hop_hinted) for circuit setup: where
+    /// we have routes, any usable one within [`SPREAD_PERCENT`] of the best
+    /// usable cost may be taken, picked by `roll`. A relay on the best route
+    /// then carries a share of the circuits instead of all of them.
+    pub fn next_hop_spread(
+        &self,
+        dest: &PeerId,
+        hints: &[PeerId],
+        usable: impl Fn(&PeerId) -> bool,
+        roll: u64,
+    ) -> Option<PeerId> {
+        self.forward(dest, hints, usable, Some(roll))
+    }
+
+    fn forward(
+        &self,
+        dest: &PeerId,
+        hints: &[PeerId],
+        usable: impl Fn(&PeerId) -> bool,
+        spread: Option<u64>,
+    ) -> Option<PeerId> {
         if usable(dest) {
             return Some(*dest);
         }
-        let via = |t: &PeerId| {
-            self.lookup_multi(t, MAX_ROUTES_PER_DEST)
+        let via = |t: &PeerId| match (spread, self.selected.get(t)) {
+            (Some(roll), Some(routes)) => {
+                // The routes kept are all feasible, best first.
+                let ok: Vec<&Route> = routes
+                    .iter()
+                    .take(MAX_ROUTES_PER_DEST)
+                    .filter(|r| usable(&r.next_hop))
+                    .collect();
+                let best = ok.first()?.cost as u64;
+                let near: Vec<&&Route> = ok
+                    .iter()
+                    .filter(|r| r.cost as u64 * 100 <= best * (100 + SPREAD_PERCENT))
+                    .collect();
+                Some(near[(roll % near.len() as u64) as usize].next_hop)
+            }
+            _ => self
+                .lookup_multi(t, MAX_ROUTES_PER_DEST)
                 .into_iter()
-                .find(|n| usable(n))
+                .find(|n| usable(n)),
         };
         via(dest).or_else(|| {
             hints
@@ -1435,6 +1478,34 @@ mod tests {
         a.neighbour_cost(&pid(2), COST_SLOW);
         assert_eq!(a.lookup(&pid(9)).unwrap().cost, 17);
         assert_eq!(a.lookup(&pid(2)).unwrap().cost, COST_SLOW as u32);
+    }
+
+    #[test]
+    fn spread_picks_among_routes_within_ten_percent_of_the_best_usable() {
+        let mut a = RoutingTable::new(pid(1));
+        // Costs to 9 are 101 via 2, 111 via 3 and 115 via 4. Each route is
+        // feasible: its neighbour advertised less than our best cost.
+        for (n, link, metric) in [(2, COST_FAST, 100), (3, COST_SLOW, 95), (4, COST_SLOW, 99)] {
+            a.neighbour_up(pid(n), link);
+            a.apply_update(&pid(n), &update(vec![entry(9, 1, metric)]));
+        }
+        assert_eq!(a.lookup_multi(&pid(9), 3).len(), 3);
+        let any = |p: &PeerId| [pid(2), pid(3), pid(4)].contains(p);
+        let picks: HashSet<PeerId> = (0..8).map(|r| a.next_hop_spread(&pid(9), &[], any, r).unwrap()).collect();
+        assert_eq!(picks, HashSet::from([pid(2), pid(3)]), "115 is not within 10% of 101");
+        // The plain rule keeps the best route.
+        assert_eq!(a.next_hop_hinted(&pid(9), &[], any), Some(pid(2)));
+        // The best usable route is the baseline: without 2, 111 is best and 115 is near it.
+        let not2 = |p: &PeerId| *p == pid(3) || *p == pid(4);
+        let picks: HashSet<PeerId> = (0..8).map(|r| a.next_hop_spread(&pid(9), &[], not2, r).unwrap()).collect();
+        assert_eq!(picks, HashSet::from([pid(3), pid(4)]));
+        let only4 = |p: &PeerId| *p == pid(4);
+        assert_eq!(a.next_hop_spread(&pid(9), &[], only4, 5), Some(pid(4)));
+        // No usable neighbour (never back where it came from) stays none.
+        let none = |_: &PeerId| false;
+        assert_eq!(a.next_hop_spread(&pid(9), &[], none, 0), None);
+        // A linked destination is still reached directly.
+        assert_eq!(a.next_hop_spread(&pid(3), &[], any, 1), Some(pid(3)));
     }
 
     #[test]

@@ -31,6 +31,35 @@ struct ScoredLink {
     next_heartbeat_at: Instant,
     /// When a heartbeat last asked the peer for a reply.
     last_ping_at: Option<Instant>,
+    /// When the active-link silence probe for the current wait went out.
+    silence_probe_at: Option<Instant>,
+}
+
+/// What an active link that has heard nothing should do now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Silence {
+    /// Within the bound, or its probe is still in time.
+    Wait,
+    /// Silent for the bound with frames outstanding: ask for a reply now.
+    Probe,
+    /// The probe went unanswered for a further bound: dead.
+    Dead,
+}
+
+/// `start` is the later of when we began waiting and when we last heard
+/// anything. A probe from before `start` belongs to an earlier wait.
+fn silence_state(start: Instant, probe_at: Option<Instant>, bound: Duration, now: Instant) -> Silence {
+    match probe_at.filter(|p| *p >= start) {
+        Some(p) if now.saturating_duration_since(p) >= bound => Silence::Dead,
+        Some(_) => Silence::Wait,
+        None if now.saturating_duration_since(start) >= bound => Silence::Probe,
+        None => Silence::Wait,
+    }
+}
+
+/// When [`silence_state`] next changes.
+fn silence_deadline(start: Instant, probe_at: Option<Instant>, bound: Duration) -> Instant {
+    probe_at.filter(|p| *p >= start).unwrap_or(start) + bound
 }
 
 /// What a due heartbeat should be. Every frame on a fast link is a full
@@ -141,6 +170,7 @@ impl PeerTransport {
                 created_at: Instant::now(),
                 next_heartbeat_at: Instant::now() + next_heartbeat_delay(),
                 last_ping_at: None,
+                silence_probe_at: None,
                 recv_task: None,
             },
         );
@@ -197,6 +227,40 @@ impl PeerTransport {
             .filter(|(_, sl)| now.saturating_duration_since(sl.link.receive_activity().unwrap_or(sl.last_recv).max(sl.last_recv)) >= timeout)
             .map(|(&id, _)| id)
             .collect()
+    }
+
+    /// The later of when a link began waiting for an answer and when it last
+    /// heard anything; `None` if it is waiting for nothing. Links the peer
+    /// hasn't confirmed have their own timeout.
+    fn silence_start(sl: &ScoredLink) -> Option<Instant> {
+        if sl.link.awaiting_peer() {
+            return None;
+        }
+        let waiting = sl.link.awaiting_since()?;
+        let received = sl.link.receive_activity().unwrap_or(sl.last_recv).max(sl.last_recv);
+        Some(waiting.max(received))
+    }
+
+    /// Active-link silence: links with frames outstanding that heard nothing
+    /// for their bound get a probe; those that ignored it for a further
+    /// bound are dead. Idle links are left to the long dead timeout.
+    fn silence_check(&mut self, now: Instant) -> (Vec<(LinkId, Arc<PeerLink>)>, Vec<LinkId>) {
+        let (mut probes, mut dead) = (Vec::new(), Vec::new());
+        for (&id, sl) in self.links.iter_mut() {
+            let Some(start) = Self::silence_start(sl) else {
+                sl.silence_probe_at = None;
+                continue;
+            };
+            match silence_state(start, sl.silence_probe_at, sl.link.silence_bound(), now) {
+                Silence::Wait => {}
+                Silence::Probe => {
+                    sl.silence_probe_at = Some(now);
+                    probes.push((id, sl.link.clone()));
+                }
+                Silence::Dead => dead.push(id),
+            }
+        }
+        (probes, dead)
     }
 
     /// Return links whose next heartbeat is due, bumping their schedule to a
@@ -304,6 +368,8 @@ pub struct PeerInfo {
 /// per peer transparently. Only `insert` and `remove_link` differ.
 pub struct LinkTable {
     maintenance_changed: Arc<tokio::sync::Notify>,
+    /// When the maintenance timer next fires (see `arm_maintenance`).
+    maintenance_armed: Arc<std::sync::atomic::AtomicU64>,
     routing_changed: Arc<tokio::sync::Notify>,
     peers: HashMap<PeerId, PeerTransport>,
     /// Link ids are never reused, whatever peer they belong to: an event
@@ -326,6 +392,7 @@ impl LinkTable {
     pub fn new() -> Self {
         Self {
             maintenance_changed: Arc::new(tokio::sync::Notify::new()),
+            maintenance_armed: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             routing_changed: Arc::new(tokio::sync::Notify::new()),
             peers: HashMap::new(),
             next_id: 0,
@@ -336,6 +403,10 @@ impl LinkTable {
     pub fn insert(&mut self, peer: PeerId, link: Arc<PeerLink>) -> (LinkId, bool) {
         let link_id = self.next_id;
         self.next_id += 1;
+        link.set_maintenance_wake(crate::link::MaintenanceWake {
+            notify: self.maintenance_changed.clone(),
+            armed_ms: self.maintenance_armed.clone(),
+        });
         let pt = self.peers.entry(peer).or_insert_with(PeerTransport::new);
         let is_first = pt.is_empty();
         pt.add_link(link_id, link);
@@ -483,6 +554,25 @@ impl LinkTable {
 
     /// Drain all links whose next heartbeat is due. Each returned link gets
     /// its next-fire time rescheduled to a fresh exponential draw.
+    /// Active-link silence: `(probes to send now, links to declare dead)`.
+    pub fn silence_check(&mut self) -> (Vec<(PeerId, LinkId, Arc<PeerLink>)>, Vec<(PeerId, LinkId)>) {
+        let now = Instant::now();
+        let (mut probes, mut dead) = (Vec::new(), Vec::new());
+        for (&peer, pt) in self.peers.iter_mut() {
+            let (p, d) = pt.silence_check(now);
+            probes.extend(p.into_iter().map(|(id, link)| (peer, id, link)));
+            dead.extend(d.into_iter().map(|id| (peer, id)));
+        }
+        (probes, dead)
+    }
+
+    /// Record when the maintenance timer will next fire, so links with a
+    /// deadline sooner than that can wake it.
+    pub(crate) fn arm_maintenance(&self, at: Option<Instant>) {
+        let ms = at.map_or(u64::MAX, crate::link::wake_ms);
+        self.maintenance_armed.store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn heartbeat_due(&mut self) -> Vec<(PeerId, LinkId, Arc<PeerLink>, Heartbeat)> {
         let mut result = Vec::new();
         for (&peer, pt) in self.peers.iter_mut() {
@@ -523,6 +613,9 @@ impl LinkTable {
                 let activity = sl.link.receive_activity();
                 let received = activity.unwrap_or(sl.last_recv).max(sl.last_recv);
                 let mut at = sl.next_heartbeat_at.min(received + dead_timeout);
+                if let Some(start) = PeerTransport::silence_start(sl) {
+                    at = at.min(silence_deadline(start, sl.silence_probe_at, sl.link.silence_bound()));
+                }
                 let probe_at = received + PROBE_AFTER;
                 if probe_at > now { at = at.min(probe_at); }
                 if sl.link.awaiting_peer() {
@@ -710,6 +803,61 @@ mod tests {
         );
 
         (Arc::new(link_a.unwrap()), Arc::new(link_b.unwrap()))
+    }
+
+    #[test]
+    fn silence_probes_after_the_bound_and_kills_after_a_second_one() {
+        let t0 = Instant::now();
+        let bound = Duration::from_secs(15);
+        let at = |s| t0 + Duration::from_secs(s);
+        assert_eq!(silence_state(t0, None, bound, at(14)), Silence::Wait);
+        assert_eq!(silence_state(t0, None, bound, at(15)), Silence::Probe);
+        assert_eq!(silence_deadline(t0, None, bound), at(15));
+        // The probe gets its own bound.
+        assert_eq!(silence_state(t0, Some(at(15)), bound, at(29)), Silence::Wait);
+        assert_eq!(silence_state(t0, Some(at(15)), bound, at(30)), Silence::Dead);
+        assert_eq!(silence_deadline(t0, Some(at(15)), bound), at(30));
+        // A probe from before a newer wait started doesn't count for it.
+        assert_eq!(silence_state(at(20), Some(at(15)), bound, at(36)), Silence::Probe);
+        assert_eq!(silence_deadline(at(20), Some(at(15)), bound), at(35));
+    }
+
+    #[tokio::test]
+    async fn an_idle_link_is_never_silent_and_a_waiting_one_is_probed_then_dropped() {
+        let (a, b) = make_test_link_pair().await;
+        let mut pt = PeerTransport::new();
+        pt.add_link(1, a.clone());
+        let now = Instant::now();
+        let later = now + Duration::from_secs(3600);
+        // Nothing outstanding: no matter how long it stays quiet.
+        let (p, d) = pt.silence_check(later);
+        assert!(p.is_empty() && d.is_empty());
+
+        let msg = crate::wire::WireMessage::new(crate::wire::MessageType::Data, vec![1; 32]).encode();
+        a.send_message(&msg).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), b.recv_message()).await.unwrap().unwrap();
+        let sent_at = a.awaiting_since().expect("data sent, nothing back");
+        // Memory links are wire links: 2 s floor.
+        assert_eq!(a.silence_bound(), Duration::from_secs(2));
+        let (probes, dead) = pt.silence_check(sent_at + Duration::from_secs(1));
+        assert!(probes.is_empty() && dead.is_empty());
+        let probe_time = sent_at + Duration::from_secs(3);
+        let (probes, dead) = pt.silence_check(probe_time);
+        assert_eq!((probes.len(), dead.len()), (1, 0));
+        // Probed once, not again within its bound.
+        let (probes, dead) = pt.silence_check(probe_time + Duration::from_secs(1));
+        assert!(probes.is_empty() && dead.is_empty());
+        let (probes, dead) = pt.silence_check(probe_time + Duration::from_secs(3));
+        assert!(probes.is_empty());
+        assert_eq!(dead, vec![1]);
+
+        // Hearing anything resets the wait: the next one probes afresh.
+        b.send_message(&msg).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), a.recv_message()).await.unwrap().unwrap();
+        assert!(a.awaiting_since().is_none());
+        let (p, d) = pt.silence_check(later);
+        assert!(p.is_empty() && d.is_empty());
+        assert!(pt.links[&1].silence_probe_at.is_none());
     }
 
     #[tokio::test]

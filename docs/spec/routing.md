@@ -1,7 +1,8 @@
 # Routing protocol (v2, draft)
 
-Status: **draft, mostly implemented**. Not yet: per-transport link-death
-timing and Hidden-identity lookups over circuits. Replaces the routing part of wire
+Status: **draft, mostly implemented**. Not yet: the full per-transport
+link-death table (active-link silence is implemented) and Hidden-identity
+lookups over circuits. Replaces the routing part of wire
 v4 (`RouteAdvertisement`, `RouteProbe`, `RouteProbeFound`) and changes link
 framing, `Data` and circuit `EXTEND`. Ships as wire version 7, a hard break
 (`WIRE_VERSION_MIN = WIRE_VERSION_MAX = 7`); after it the wire is frozen or
@@ -250,7 +251,39 @@ There is no global rekey sweep.
 * Sending is scheduled per link by priority, and slow links drop rather than
   queue. See "Best-effort sending".
 * Link-death detection is set per transport class (table under "Local policy"),
-  replacing the single 180 s timeout.
+  replacing the single 180 s timeout. *Partly implemented*: **active-link
+  silence** below; the rest of the table is not.
+
+**Active-link silence** *(implemented)*. Idle links keep the long timeout
+(`KEEPALIVE_DEAD_TIMEOUT`, 180 s). A link that has *sent* a frame carrying
+more than keepalives and repairs since it last *received* anything is
+waiting for an answer. The wait starts at that send: a link that was quiet
+for an hour and then sends is not already late. Once the wait reaches the
+bound the link sends a keepalive ping at once; if nothing arrives within
+the same bound again, the link goes down by the ordinary link-death path
+(routes retracted, DESTROY). The ping goes on the critical queue, ahead of
+queued data, and waits for room rather than being dropped. Any received
+frame ends the wait. Frames
+still queued behind a blocked write count: the send is noted before the
+write.
+
+* Bound: `srtt + 4·rttvar` from the link's existing RTT sample (the
+  keepalive challenge/response estimate, which gains a TCP-style smoothed
+  deviation), capped at 90 s so two bounds fit inside the idle timeout. It
+  is never used for link scoring, only for this timer.
+* Floor: 15 s on `tcp`, `ws` and `webrtc`, where silence is often
+  congestion or a roam; 2 s on every other transport (bluetooth, serial,
+  pluggable), which can't report their own death. On a slow link the floor
+  is at least four frame airtimes.
+* The wait is noted by the link's drain task and ends in its receive path;
+  the heartbeat scheduler learns of a new wait only if its timer would fire
+  later than the deadline, so busy links don't wake it.
+* On Linux, TCP sockets (tcp, and the TCP under ws) set `TCP_USER_TIMEOUT`
+  to 20 s: sent data that stays unacknowledged kills the connection in the
+  kernel, and a slow link that still acknowledges data is never cut.
+  The 15 s floor therefore only matters when the kernel hasn't acted.
+  `webrtc` has no such hook.
+
 * The firewall test transport gains a bandwidth-limit policy so e2e tests can
   put an HC-12-speed hop into a topology.
 
@@ -377,6 +410,16 @@ Additive per-link cost, chosen locally per link (a fast link costs 1, a slow
 link 16). With several links to one neighbour, the cost is that of the link
 currently carrying its traffic, and follows it when that link fails over. `0xFFFF` is a retraction. A route whose metric would reach `0xFFFF`
 is unusable.
+
+**Measured cost (not implemented; nothing to apply it to).** The design
+(`multipath.md`) derives a link's cost from keepalive and probe loss, ETX
+style, only on transports that lose datagrams: averaged over minutes, rounded
+to 4 levels, capped at 4x the class cost, announced at most once a minute,
+and a new route must beat the current one by 25%. Every transport in the tree
+(tcp, ws, webrtc, bluetooth) reports `is_reliable() == true` and hides loss
+behind retransmission, so such links keep their class cost and nothing
+measures. The plumbing waits for the first unreliable transport. Until then
+the only hysteresis is that ties keep the current next hop.
 
 ### Table budget
 
@@ -677,6 +720,20 @@ path only when nobody earlier knows x.
 A node never sends a packet back where it came from; if its best route
 leads there, it uses another of its routes to that node.
 
+**Spread across equal routes** *(implemented for CREATE and EXTEND only)*.
+When forwarding a CREATE or an EXTEND's routed CREATE, a node picks at random
+among its usable, feasible routes to the destination (or to the hint it
+steers by) whose cost is within 10% of the best usable one, per circuit. A
+busy relay then carries a share of circuits instead of all, so its failure
+touches fewer. The first hop a circuit's initiator takes is not randomised
+here: it comes from `plan_circuit_path`, which already tries up to three.
+`Data`, routing messages and the directory keep the best route
+(`next_hop_hinted`, `Sender::next_hop`); circuit setup uses
+`next_hop_spread`. Everything above still holds: the feasible set is
+what distance-vector loop freedom allows, so spreading cannot form loops.
+Costs are small integers, so on short paths the 10% band is often just the
+best route.
+
 Status: **implemented** for `Data`, `EncryptedData`, CREATE and EXTEND. The
 sender takes the hints from the destination's address. A tunnel keeps the
 hints toward its far end for its lifetime; the responder looks up the
@@ -886,7 +943,11 @@ tag    = the end layer's AEAD tag over body, nonce = counter, trailer as AAD
   force keystream reuse.
 * Payload per cell: 475 B (v4: 451 B).
 * CREATE carries a cell-crypto version (2 since wire v13, whose end layer
-  uses the cipher's AEAD). A wide-block construction such as Tor's CGO,
+  uses the cipher's AEAD). Version byte `0x80` marks a reattach body, which
+  moves an existing layer onto a new upstream leg instead of creating one
+  ([multipath](multipath.md), "Messages"). CREATE body extension `0x0001`
+  asks the layer to hold itself for repair (`hold_secs(u32)`); CREATED
+  extension `0x0001` grants it. A wide-block construction such as Tor's CGO,
   which would make a tampered cell undecryptable at the next hop, can be
   added later as version 3 without a wire break.
 * **Wire v13** keeps this structure and takes each primitive from the
@@ -1144,6 +1205,26 @@ Status: **implemented**.
   and is not used as a relay.
 * Samples are used only as waypoints, with their address hints. They are never
   routes.
+* **Cooldown and stability, Public identities only** *(implemented in
+  `pick_relays`; successful builds and failed repairs report outcomes)*.
+  `pick_relays`
+  takes a `RelayPicks` argument. Hidden identities (and hidden-service
+  picks) always pass `Uniform`: the picks above, untouched, because any
+  weighting or skipping would let an adversary shape them. A Public identity
+  asking for more than one hop passes `Stable`:
+  * Relays that failed a reattach or probe sit out as waypoints for
+    5 min, doubling per repeat failure up to 30 min (`record_relay_failure`;
+    `record_relay_success` clears one). At most 32 entries, and at most 4
+    newly added per 10 min; when full the one ending soonest goes. A repeat
+    count is forgotten 30 min after its cooldown ends. A pick whose cooldown
+    would drop more than a quarter of the candidates ignores the cooldown,
+    and cooling relays are used only to reach the number asked for.
+  * A failure is recorded only if some build or probe succeeded within the
+    last 60 s, so a dead uplink can't fill the list with honest relays.
+  * Candidates are weighted by seconds continuously present in the routing
+    table, the connected peers or the sample pool, clamped to 60 s..24 h
+    (newcomers keep a small weight). Presence is refreshed every 20 s and at
+    each pick; a relay that leaves loses its history.
 
 ## DHT local-policy changes
 
@@ -1495,7 +1576,7 @@ counts `u16` unless shown; `ext` is an extension block.
 | `0x0D` | IntroRegistered | intro point to service | empty |
 | `0x0E` | StreamConnected | end to initiator | empty |
 | `0x0F` | StreamRefused | end to initiator | empty |
-| `0x10` | Padding | both | empty; the end echoes it (circuit keepalive) |
+| `0x10` | Padding | both | empty, or a probe nonce; any hop it is addressed to echoes it with the first 16 bytes of its data (keepalive, repair probe) |
 | `0x11` | StreamAck | both | `StreamAck` (below) |
 | `0x12` | RendezvousReady | client to service | `client_auth` ([identity](identity.md), "Client authentication") |
 | `0x13` | Continue | both | `index(u16) \|\| msg_id(4) \|\| bytes` |
@@ -1507,6 +1588,8 @@ counts `u16` unless shown; `ext` is an extension block.
 | `0x19` | CertRequest | circuit end to end | the `CertRequest` message of [dht](dht.md): `sid(32) \|\| cert_id(32) \|\| offset(u32) \|\| ext` |
 | `0x1A` | CertData | end to circuit end | the `CertChunk` message: `sid(32) \|\| cert_id(32) \|\| total(u32) \|\| offset(u32) \|\| ext \|\| data` |
 | `0x1B` | Repair | both | `stream_id(u16) \|\| msg_id(4) \|\| have(128)` |
+| `0x1C` | LegLost | waypoint to initiator | empty: the waypoint's downstream leg died and it is the circuit's end for now ([multipath](multipath.md)) |
+| `0x1D` | Close | initiator to any hop | empty: free the layer now (deliberate teardown, sent before DESTROY) |
 
 * The first piece of a multi-cell message carries the real command and
   `total_len(u32) || msg_id(4) || bytes`; the rest are `Continue`

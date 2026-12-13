@@ -120,6 +120,15 @@ impl IpcServiceApi {
                                 conn_data_clone.lock().await.remove(&conn_id);
                             }
                         }
+                        EVENT_CONN_SUSPENDED | EVENT_CONN_RESUMED => {
+                            if let Ok(conn_id) = decode_payload::<u32>(&payload) {
+                                let _ = event_tx_clone.send(if event_type == EVENT_CONN_SUSPENDED {
+                                    NodeEvent::ConnectionSuspended(conn_id)
+                                } else {
+                                    NodeEvent::ConnectionResumed(conn_id)
+                                });
+                            }
+                        }
                         _ => {
                             log::debug!("Unknown event type: 0x{:04x}", event_type);
                         }
@@ -765,6 +774,10 @@ impl ServiceApi for IpcServiceApi {
     ) -> ApiResult<(PrivacyLevel, u8)> {
         self.call(METHOD_UPDATE_IDENTITY, &(label.to_string(), privacy, outbound_hops))
             .await
+    }
+
+    async fn set_identity_hold(&self, label: &str, secs: Option<u32>) -> ApiResult<u32> {
+        self.call(METHOD_SET_IDENTITY_HOLD, &(label.to_string(), secs)).await
     }
 
     // ── Daemon info ──

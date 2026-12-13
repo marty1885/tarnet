@@ -25,6 +25,8 @@ use crate::types::{Error, Result};
 #[derive(Default)]
 pub struct LinkCut {
     cut: std::sync::atomic::AtomicBool,
+    /// Links stay open but carry nothing either way: a hung machine.
+    hung: std::sync::atomic::AtomicBool,
     notify: tokio::sync::Notify,
 }
 
@@ -44,6 +46,20 @@ impl LinkCut {
 
     pub fn is_cut(&self) -> bool {
         self.cut.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Hang every link: nothing gets through, but nothing resets either,
+    /// so the far ends only notice by silence.
+    pub fn hang(&self) {
+        self.hung.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn unhang(&self) {
+        self.hung.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn is_hung(&self) -> bool {
+        self.hung.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn check(&self) -> Result<()> {
@@ -179,6 +195,9 @@ impl FirewallTransport {
                     return;
                 }
             };
+            if cut.as_ref().is_some_and(|c| c.is_hung()) {
+                continue;
+            }
             // A rate-limited line loses packets on the sending side only.
             let verdict = match shared.policy {
                 FirewallPolicy::RateLimit { .. } => Some(Duration::ZERO),
@@ -214,6 +233,9 @@ impl Transport for FirewallTransport {
     async fn send(&self, data: &[u8]) -> Result<()> {
         if let Some(cut) = &self.cut {
             cut.check()?;
+            if cut.is_hung() {
+                return Ok(());
+            }
         }
         if let FirewallPolicy::RateLimit { bytes_per_sec, .. } = self.shared.policy {
             let _line = self.shared.line.lock().await;

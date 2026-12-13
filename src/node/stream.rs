@@ -34,6 +34,9 @@ const ACK_DELAY: Duration = Duration::from_millis(25);
 const ACK_EVERY: u32 = 8;
 const PERSIST_INITIAL: Duration = Duration::from_secs(1);
 const PERSIST_MAX: Duration = Duration::from_secs(8);
+/// Unacknowledged data waits at least this long (or two retransmission
+/// timeouts) before the circuit is probed for a broken segment.
+const STALL_MIN: Duration = Duration::from_secs(3);
 
 fn before(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) < 0
@@ -343,31 +346,50 @@ async fn send_cell(
     command: RelayCellCommand,
     data: &[u8],
 ) -> Result<()> {
-    let encoded = if outbound {
+    let (to, encoded) = if outbound {
         let mut map = circuits.outbound.lock().await;
         let circuit = map
             .get_mut(&key.circuit_id)
             .filter(|c| c.first_hop == key.from_peer)
             .ok_or_else(|| Error::Protocol("stream circuit gone".into()))?;
-        let (_, cid, cell) = circuit.send_relay_cell(&RelayCell {
+        // On the circuit's live leg, which a repair may have moved.
+        let (to, cid, cell) = circuit.send_relay_cell(&RelayCell {
             command,
             stream_id: 0,
             data: data.to_vec(),
         });
-        encode_circuit_relay_cell(cid, &cell)
+        (to, encode_circuit_relay_cell(cid, &cell))
     } else {
+        // A layer waiting for the initiator to reattach it has no leg to
+        // send on: the cell waits in the channel for retransmission.
+        let Some(live) = circuits.table.lock().await.live_leg(&key) else {
+            return Ok(());
+        };
         let body = write_cell_body(command, 0, data);
         let mut map = circuits.hop_backward_keys.lock().await;
         let hop = map
             .get_mut(&(key.circuit_id, key.from_peer))
             .ok_or_else(|| Error::Protocol("stream backward keys gone".into()))?;
-        hop.seal(key.circuit_id, &body)
-            .ok_or_else(|| Error::Crypto("backward counter exhausted".into()))?
+        let encoded = hop
+            .seal(live.circuit_id, &body)
+            .ok_or_else(|| Error::Crypto("backward counter exhausted".into()))?;
+        (live.from_peer, encoded)
     };
     // Loss here is safe: reliable channels retain the plaintext until its ACK.
-    sender
-        .to_peer(&key.from_peer, &encoded, super::sender::Queue::Data)
-        .await
+    let sent = sender.to_peer(&to, &encoded, super::sender::Queue::Data).await;
+    if sent.is_err() {
+        // The leg just broke. A circuit that is being (or about to be)
+        // repaired keeps its streams: the cell waits for retransmission.
+        let repairable = if outbound {
+            circuits.outbound.lock().await.get(&key.circuit_id).is_some_and(|c| c.repairable())
+        } else {
+            circuits.table.lock().await.reattachable(&key)
+        };
+        if repairable {
+            return Ok(());
+        }
+    }
+    sent
 }
 
 impl Node {
@@ -415,6 +437,17 @@ impl Node {
             .map(|l| l.message_airtime(HEADER_SIZE + 4 + CELL_SIZE))
             .unwrap_or_default();
         stream.channel.lock().await.set_path_airtime(airtime);
+        // A repairable circuit may go quiet for its hold time and come back:
+        // the stream waits that long before giving up.
+        let hold = if outbound {
+            self.circuits.outbound.lock().await.get(&key.circuit_id).and_then(|c| c.hold)
+        } else {
+            self.circuits.table.lock().await.attach_state(&key).map(|a| a.hold)
+        };
+        if let Some(hold) = hold {
+            stream.channel.lock().await.set_death_timeout(hold);
+        }
+        let node = self.weak_self.get().cloned();
         let (incoming_tx, app_rx) = mpsc::channel::<Vec<u8>>(256);
         self.endpoints
             .data_txs
@@ -527,6 +560,7 @@ impl Node {
             let mut persist_at = None;
             let mut persist_interval = PERSIST_INITIAL;
             let mut last_ack: LastAck = None;
+            let mut stall_reported: Option<Instant> = None;
             'send: loop {
                 #[cfg(test)]
                 stream.sender_passes.fetch_add(1, Ordering::Relaxed);
@@ -613,6 +647,20 @@ impl Node {
                     let mut channel = stream.channel.lock().await;
                     if channel.is_dead() {
                         break;
+                    }
+                    // Our data has gone unacknowledged for a while: have the
+                    // circuit probed, and repaired if a segment is down
+                    // (`docs/spec/multipath.md`, "Detection").
+                    if outbound {
+                        let stall = (channel.current_rto() * 2).max(STALL_MIN);
+                        if channel.stalled_for(stall)
+                            && stall_reported.map_or(true, |at| at.elapsed() >= stall)
+                        {
+                            stall_reported = Some(Instant::now());
+                            if let Some(node) = node.as_ref().and_then(|w| w.upgrade()) {
+                                node.circuit_stalled(key.circuit_id);
+                            }
+                        }
                     }
                     // Half-close: our FIN only closes our sending direction.
                     // Keep receiving (and ACKing) until the peer also reaches EOF.
@@ -1570,5 +1618,35 @@ mod tests {
             assert_eq!(asm.push(&m[0][1..]).unwrap(), vec![i as u8; 1000]);
         }
         assert_eq!(asm.bytes, 0);
+    }
+}
+
+impl Node {
+    /// Our circuit `id` works again after a repair: resend what waited at
+    /// once.
+    pub(super) async fn stream_resumed(&self, id: u32) {
+        let first_hop = self.circuits.outbound.lock().await.get(&id).map(|c| c.first_hop);
+        if let Some(first_hop) = first_hop {
+            self.streams_restored(|k| *k == CircuitKey { circuit_id: id, from_peer: first_hop }).await;
+        }
+    }
+
+    /// The streams whose key `which` picks have a path again: drop the
+    /// backoff built up while it was down and resend now.
+    pub(super) async fn streams_restored(&self, which: impl Fn(&CircuitKey) -> bool) {
+        let streams: Vec<Arc<StreamState>> = self
+            .endpoints
+            .streams
+            .lock()
+            .await
+            .iter()
+            .filter(|(k, _)| which(k))
+            .map(|(_, s)| s.clone())
+            .collect();
+        for stream in streams {
+            stream.channel.lock().await.path_restored();
+            stream.retry_changed.store(true, std::sync::atomic::Ordering::Release);
+            stream.notify.notify_one();
+        }
     }
 }

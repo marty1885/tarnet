@@ -762,7 +762,7 @@ impl Node {
     async fn fetch_cert_from_circuit(&self, end: CircuitEnd, r: &RootedRef) -> bool {
         let via = match end.neighbour() {
             Some(peer) => Some(peer),
-            None => self.circuits.outbound.lock().await.get(&end.circuit_id()).map(|c| c.first_hop),
+            None => self.circuits.outbound.lock().await.get(&end.circuit_id()).map(|c| c.leg().0),
         };
         let floor = match via {
             Some(peer) => self.chunk_airtime(&peer).await * 2,

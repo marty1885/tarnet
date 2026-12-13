@@ -45,10 +45,14 @@ pub enum Resource {
     RouteRequest,
     /// Tunnel key exchanges: a signature check and a KEM each.
     TunnelKex,
+    /// Circuit reattaches (`docs/spec/multipath.md`): a leg installed for
+    /// a repair. No key exchange, and they come in bursts when a busy relay
+    /// dies, so they have their own bucket.
+    CircuitReattach,
 }
 
 impl Resource {
-    const COUNT: usize = 9;
+    const COUNT: usize = 10;
 
     fn index(self) -> usize {
         self as usize
@@ -129,6 +133,7 @@ pub struct GovernorConfig {
     pub route_search: (f64, f64),
     pub route_requests: (f64, f64),
     pub tunnel_kex: (f64, f64),
+    pub circuit_reattaches: (f64, f64),
     /// Total circuit capacity of this node (for pressure calculation).
     pub max_circuits: usize,
     /// Pressure level below which no enforcement happens (0.0–1.0).
@@ -153,6 +158,7 @@ impl GovernorConfig {
             Resource::RouteSearch => self.route_search,
             Resource::RouteRequest => self.route_requests,
             Resource::TunnelKex => self.tunnel_kex,
+            Resource::CircuitReattach => self.circuit_reattaches,
         }
     }
 }
@@ -170,6 +176,7 @@ impl Default for GovernorConfig {
             route_search: (5.0, 20.0),
             route_requests: (20.0, 100.0),
             tunnel_kex: (5.0, 50.0),
+            circuit_reattaches: (2.0, 100.0),
             max_circuits: 10_000,
             pressure_threshold: 0.75,
             throttle_strikes: 3,
@@ -281,6 +288,7 @@ impl PeerBudget {
                 r(RouteSearch),
                 r(RouteRequest),
                 r(TunnelKex),
+                r(CircuitReattach),
             ],
         }
     }
@@ -409,13 +417,13 @@ impl Governor {
     /// and the create rate. Called by the handlers after they have told a
     /// resend from new work, so a lossy link's retransmits cost nothing.
     /// No strike: a busy honest relay forwards many clients' CREATEs.
-    pub fn admit_circuit(&mut self, from: &PeerId, circuits_for_peer: usize) -> bool {
+    pub fn admit_circuit(&mut self, from: &PeerId, circuits_for_peer: usize, reattach: bool) -> bool {
         let config = &self.config;
         let Some(budget) = self.budgets.get_mut(from) else {
             return false;
         };
-        circuits_for_peer < config.max_circuits_per_peer
-            && budget.take(config, &[(Resource::CircuitCreate, 1.0)])
+        let resource = if reattach { Resource::CircuitReattach } else { Resource::CircuitCreate };
+        circuits_for_peer < config.max_circuits_per_peer && budget.take(config, &[(resource, 1.0)])
     }
 
     /// Record a protocol violation by `peer`.
@@ -509,11 +517,14 @@ mod tests {
         let peer = test_peer(1);
         gov.peer_connected(peer);
         // At the circuit cap: refused, even with tokens left.
-        assert!(!gov.admit_circuit(&peer, 5));
-        assert!(gov.admit_circuit(&peer, 0));
-        assert!(gov.admit_circuit(&peer, 0));
+        assert!(!gov.admit_circuit(&peer, 5, false));
+        assert!(gov.admit_circuit(&peer, 0, false));
+        assert!(gov.admit_circuit(&peer, 0, false));
         // Rate spent.
-        assert!(!gov.admit_circuit(&peer, 0));
+        assert!(!gov.admit_circuit(&peer, 0, false));
+        // Reattaches draw on their own bucket; the cap still applies.
+        assert!(gov.admit_circuit(&peer, 0, true));
+        assert!(!gov.admit_circuit(&peer, 5, true));
         // A CREATE itself is charged by its handler, not at the gate, and
         // refusals cost the forwarding neighbour nothing more.
         assert_eq!(gov.evaluate(&peer, MessageType::CircuitCreate, &[]), Verdict::Allow);

@@ -73,6 +73,13 @@ pub struct LayerKeys {
     /// The secret the layer's first end-to-end rekey chains from (the same
     /// in both directions); later rekeys chain from their own secrets.
     rekey_seed: [u8; 32],
+    /// Authenticates a reattach of this layer (`docs/spec/multipath.md`).
+    /// The same in both directions; derived again on every rekey, so a key
+    /// stolen before a rekey can't move the circuit after it.
+    attach: [u8; 32],
+    /// Names reattach attempts. Unlike `attach` it is kept from the layer's
+    /// setup (see [`LayerKeys::attach_id_key`]).
+    attach_id: [u8; 32],
 }
 
 /// One epoch's end-layer key: the cipher's AEAD seals the body and writes
@@ -115,7 +122,22 @@ impl LayerKeys {
             prp: Arc::new(suite.cipher.prp(&key("prp"))),
             end: Ratchet::new(suite.hash, *key("end")),
             rekey_seed: *suite.hash.kdf("tarnet layer rekey seed v4", &[secret, transcript]),
+            attach: *suite.hash.kdf("tarnet reattach key v1", &[secret, transcript]),
+            attach_id: *suite.hash.kdf("tarnet reattach id v1", &[secret, transcript]),
         }
+    }
+
+    /// The key that authenticates a reattach of this layer, under its
+    /// current keys.
+    pub fn attach_key(&self) -> [u8; 32] {
+        self.attach
+    }
+
+    /// The key reattach ids are derived from. Both ends take it once, from
+    /// the layer's setup keys, and keep it across rekeys, so the receiving
+    /// end can index its layers by the ids of the next attempts.
+    pub fn attach_id_key(&self) -> [u8; 32] {
+        self.attach_id
     }
 
     /// See [`LayerKeys::rekey_seed`](Self): what a first rekey chains from.
@@ -376,6 +398,16 @@ impl HopCrypto {
         self.pending = Some(Box::new(keys));
     }
 
+    /// Keys a reattach of this layer may be tagged with: the current ones,
+    /// and staged ones from a rekey no cell has confirmed yet.
+    pub fn attach_keys(&self) -> Vec<[u8; 32]> {
+        let mut keys = vec![self.keys.attach_key()];
+        if let Some(p) = &self.pending {
+            keys.push(p.attach_key());
+        }
+        keys
+    }
+
     /// Whether staged keys were adopted since the last call: the endpoint
     /// then switches its sealing keys too.
     pub fn take_promoted(&mut self) -> bool {
@@ -546,6 +578,19 @@ impl OnionLayers {
     pub fn rekey_last(&mut self, new: HopKey) {
         self.last_pending = None;
         self.install_last(new, ReplayWindow::new(), None);
+    }
+
+    /// A circuit repair replaced the waypoint at `index`: its layer starts
+    /// over with `new` keys and fresh counters.
+    pub fn replace(&mut self, index: usize, new: HopKey) {
+        self.ensure_state();
+        if index + 1 == self.hops.len() {
+            self.last_pending = None;
+            self.last_prev = None;
+        }
+        self.hops[index] = new;
+        self.windows[index] = ReplayWindow::new();
+        self.next_counters[index] = 0;
     }
 
     /// Responder of an end-to-end rekey: keep sending under the current keys

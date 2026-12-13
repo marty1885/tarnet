@@ -433,11 +433,65 @@ const RTT_PROBE_TTL: Duration = Duration::from_secs(180);
 const RTT_STALE_AFTER: Duration = Duration::from_secs(300);
 const RTT_MAX_PENDING: usize = 4;
 
+/// Longest active-link silence bound: two of them (silence, then no answer
+/// to the probe) still end before the idle dead timeout (180 s).
+const SILENCE_BOUND_MAX: Duration = Duration::from_secs(90);
+/// Floor of the silence bound on internet transports, where silence is
+/// often congestion, bufferbloat or a roam rather than death.
+const SILENCE_FLOOR_INTERNET: Duration = Duration::from_secs(15);
+/// Floor on links that can't report their own death (radio, serial).
+const SILENCE_FLOOR_WIRE: Duration = Duration::from_secs(2);
+
+/// Active-link silence bound: `srtt + 4·rttvar` like TCP's RTO, but never
+/// below `floor`, and capped. `rto_us` is zero while there is no sample.
+fn silence_bound(rto_us: u64, floor: Duration) -> Duration {
+    Duration::from_micros(rto_us).max(floor).min(SILENCE_BOUND_MAX)
+}
+
+/// The silence floor of a transport: several frame times on a slow link,
+/// else 15 s on internet transports and 2 s on links that can't report
+/// their own death. Unknown (pluggable) transports get the aggressive one:
+/// only the known internet ones are known to have a kernel or peer to
+/// report loss.
+fn silence_floor_for(transport: &dyn Transport) -> Duration {
+    let class = match transport.name() {
+        "tcp" | "ws" | "webrtc" => SILENCE_FLOOR_INTERNET,
+        _ => SILENCE_FLOOR_WIRE,
+    };
+    let frame_plain = frame_plain_for(transport);
+    let frame = tx_time(transport, (frame_plain + SEQ_SIZE + TAG_SIZE) as u64);
+    class.max(frame * 4)
+}
+
+/// Where a link's maintenance timer is told to wake early.
+#[derive(Clone)]
+pub(crate) struct MaintenanceWake {
+    pub notify: Arc<tokio::sync::Notify>,
+    /// When the timer next fires, in ms since [`wake_base`]; `u64::MAX` if never.
+    pub armed_ms: Arc<std::sync::atomic::AtomicU64>,
+}
+
+pub(crate) fn wake_base() -> std::time::Instant {
+    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *BASE.get_or_init(std::time::Instant::now)
+}
+
+pub(crate) fn wake_ms(at: std::time::Instant) -> u64 {
+    at.saturating_duration_since(wake_base()).as_millis() as u64
+}
+
 #[derive(Default)]
 struct LinkRtt {
     pending: std::collections::VecDeque<([u8; 16], std::time::Instant)>,
     sample: Option<(u64, std::time::Instant)>,
+    /// Smoothed deviation of the samples, in microseconds.
+    var_us: u64,
     last_reply: Option<std::time::Instant>,
+    /// When the oldest frame we sent since we last heard anything left.
+    /// Keepalives don't count: a pong or an idle heartbeat asks for nothing,
+    /// so an idle link would look like it was waiting for an answer.
+    awaiting_since: Option<std::time::Instant>,
+    wake: Option<MaintenanceWake>,
 }
 
 impl LinkRtt {
@@ -463,10 +517,43 @@ impl LinkRtt {
         let (_, at) = self.pending.remove(i).unwrap();
         let us = (now.duration_since(at).as_micros() as u64).max(1);
         let smoothed = match self.sample {
-            Some((old, at)) if now.duration_since(at) < RTT_STALE_AFTER => (old * 3 + us) / 4,
-            _ => us,
+            Some((old, at)) if now.duration_since(at) < RTT_STALE_AFTER => {
+                self.var_us = (self.var_us * 3 + old.abs_diff(us)) / 4;
+                (old * 3 + us) / 4
+            }
+            _ => {
+                self.var_us = us / 2;
+                us
+            }
         };
         self.sample = Some((smoothed, now));
+    }
+
+    /// `srtt + 4·rttvar` in microseconds; zero without a fresh sample.
+    fn rto_us(&self, now: std::time::Instant) -> u64 {
+        match self.observed_us(now) {
+            0 => 0,
+            srtt => srtt.saturating_add(self.var_us.saturating_mul(4)),
+        }
+    }
+
+    /// A frame carrying more than keepalives left. Wakes the maintenance
+    /// timer only if it would otherwise fire after our silence deadline.
+    fn frame_sent(&mut self, now: std::time::Instant, bound: Duration) {
+        if self.awaiting_since.is_some() {
+            return;
+        }
+        self.awaiting_since = Some(now);
+        if let Some(w) = &self.wake {
+            let deadline = wake_ms(now + bound);
+            if w.armed_ms.load(std::sync::atomic::Ordering::Relaxed) > deadline {
+                w.notify.notify_one();
+            }
+        }
+    }
+
+    fn frame_received(&mut self) {
+        self.awaiting_since = None;
     }
 
     fn observed_us(&self, now: std::time::Instant) -> u64 {
@@ -1431,6 +1518,7 @@ impl PeerLink {
 
         let rtt = Arc::new(std::sync::Mutex::new(LinkRtt::default()));
         let task_rtt = rtt.clone();
+        let silence_floor = silence_floor_for(transport.as_ref());
         let task_reassembler = reassembler.clone();
         let repair_notify = Arc::new(tokio::sync::Notify::new());
         let task_repair_notify = repair_notify.clone();
@@ -1448,6 +1536,9 @@ impl PeerLink {
                 bytes: Vec<u8>,
                 control: bool,
                 probe: Option<[u8; 16]>,
+                /// Keepalives and repairs: they answer or ask for nothing, so they
+                /// don't start the wait for an answer.
+                quiet: bool,
             }
             impl AsRef<[u8]> for ReadyRecord {
                 fn as_ref(&self) -> &[u8] { &self.bytes }
@@ -1475,7 +1566,8 @@ impl PeerLink {
                 if records.len() > 1 {
                     task_sent.lock().unwrap().remember(&records, std::time::Instant::now());
                 }
-                let probe = (WireMessage::peek_type(&data) == Some(MessageType::Keepalive))
+                let keepalive = WireMessage::peek_type(&data) == Some(MessageType::Keepalive);
+                let probe = keepalive
                     .then(|| WireMessage::decode(&data).ok())
                     .flatten()
                     .and_then(|msg| crate::wire::KeepaliveMsg::from_bytes(&msg.payload).ok())
@@ -1489,6 +1581,7 @@ impl PeerLink {
                         bytes,
                         control,
                         probe: if i == last { probe } else { None },
+                        quiet: keepalive,
                     };
                     if defer && i > 0 {
                         background_rest.push_back(rec);
@@ -1514,6 +1607,7 @@ impl PeerLink {
                             bytes: rec,
                             control: true,
                             probe: None,
+                            quiet: true,
                         });
                     }
                 }
@@ -1560,6 +1654,7 @@ impl PeerLink {
                         bytes,
                         control: true,
                         probe: None,
+                        quiet: true,
                     }));
                 }
 
@@ -1672,9 +1767,11 @@ impl PeerLink {
                 }
 
                 let mut control = false;
+                let mut carries_data = false;
                 let mut probes = Vec::new();
                 let Some(frame) = pack_frame_with(&mut ready, frame_plain, |r| {
                     control |= r.control;
+                    carries_data |= !r.quiet;
                     if let Some(nonce) = r.probe {
                         probes.push(nonce);
                     }
@@ -1689,11 +1786,16 @@ impl PeerLink {
                     if !was_due && crypto.should_rekey() { task_rekey_notify.notify_one(); }
                     encrypted
                 };
-                if !probes.is_empty() {
+                if !probes.is_empty() || carries_data {
                     let mut rtt = task_rtt.lock().unwrap();
                     let now = std::time::Instant::now();
                     for nonce in probes {
                         rtt.sent(nonce, now);
+                    }
+                    if carries_data {
+                        // Before the write: a write that blocks is the stall.
+                        let bound = silence_bound(rtt.rto_us(now), silence_floor);
+                        rtt.frame_sent(now, bound);
                     }
                 }
                 if let Err(e) = transport.send_frame(&encrypted, control).await {
@@ -1722,6 +1824,30 @@ impl PeerLink {
             .observed_us(std::time::Instant::now())
     }
 
+    /// Route the link's "waiting for an answer" events to the maintenance
+    /// timer, so it fires at the silence deadline rather than at its next
+    /// heartbeat.
+    pub(crate) fn set_maintenance_wake(&self, wake: MaintenanceWake) {
+        self.rtt.lock().unwrap().wake = Some(wake);
+    }
+
+    /// When the oldest frame we sent since we last heard from the peer left,
+    /// if we are waiting for anything.
+    pub(crate) fn awaiting_since(&self) -> Option<std::time::Instant> {
+        self.rtt.lock().unwrap().awaiting_since
+    }
+
+    /// How long a link with frames outstanding may stay silent, and then
+    /// how long it may leave a probe unanswered, before it is declared dead.
+    pub(crate) fn silence_bound(&self) -> Duration {
+        let rto = self.rtt.lock().unwrap().rto_us(std::time::Instant::now());
+        silence_bound(rto, self.silence_floor())
+    }
+
+    fn silence_floor(&self) -> Duration {
+        silence_floor_for(self.transport.as_ref())
+    }
+
     /// Process only authenticated keepalives delivered on this exact link.
     /// Bound responses to one per second; replies never generate replies.
     pub(crate) async fn handle_keepalive(&self, ka: &crate::wire::KeepaliveMsg) {
@@ -1746,6 +1872,22 @@ impl PeerLink {
 
     /// Send a keepalive: `lazy` in the link's next frame whatever causes it
     /// (see [`send_lazy`](Self::send_lazy)), otherwise now.
+    /// Send a keepalive that must arrive: the active-link silence probe. It
+    /// goes ahead of queued data and waits for room rather than being
+    /// dropped, so a busy healthy link isn't declared dead for a probe that
+    /// never left.
+    pub(crate) async fn send_probe(&self, mut message: crate::wire::KeepaliveMsg) -> Result<()> {
+        if self.transport_name() != "bluetooth" {
+            use rand::Rng;
+            let mut rng = rand::thread_rng();
+            message.padding.resize(rng.gen_range(0..=KEEPALIVE_MAX_PADDING), 0);
+            rng.fill_bytes(&mut message.padding);
+        } else {
+            message.padding.clear();
+        }
+        self.send_message_critical(&message.to_wire().encode()).await
+    }
+
     pub(crate) async fn send_keepalive(&self, mut message: crate::wire::KeepaliveMsg, lazy: bool) -> Result<()> {
         // Bluetooth frames are already padded by the link layer. Extra
         // keepalive padding can force a second frame onto a slow radio.
@@ -1940,6 +2082,9 @@ impl PeerLink {
                 if !was_due && crypto.should_rekey() { self.rekey_notify.notify_one(); }
                 result
             };
+            if result.is_ok() {
+                self.rtt.lock().unwrap().frame_received();
+            }
             let tail = {
                 let mut tail = self.handshake_tail.lock().unwrap();
                 if result.is_ok() {
@@ -2421,6 +2566,69 @@ mod tests {
         assert!(rtt.allow_reply(now));
         assert!(!rtt.allow_reply(now));
         assert!(rtt.allow_reply(now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn silence_bound_follows_srtt_plus_four_rttvar_within_floor_and_cap() {
+        let now = std::time::Instant::now();
+        let mut rtt = LinkRtt::default();
+        assert_eq!(rtt.rto_us(now), 0, "no sample, no estimate");
+        rtt.sent([1; 16], now);
+        rtt.received([1; 16], now + Duration::from_millis(100));
+        // First sample: srtt = 100 ms, rttvar = 50 ms.
+        assert_eq!(rtt.rto_us(now + Duration::from_millis(100)), 100_000 + 4 * 50_000);
+        // The floor wins on a fast link, per transport class.
+        assert_eq!(silence_bound(300_000, SILENCE_FLOOR_INTERNET), Duration::from_secs(15));
+        assert_eq!(silence_bound(300_000, SILENCE_FLOOR_WIRE), Duration::from_secs(2));
+        // A jittery link gets more than the floor, and never more than the cap.
+        assert_eq!(silence_bound(20_000_000, SILENCE_FLOOR_INTERNET), Duration::from_secs(20));
+        assert_eq!(silence_bound(500_000_000, SILENCE_FLOOR_INTERNET), SILENCE_BOUND_MAX);
+        // Jitter raises the variance term.
+        let t = now + Duration::from_millis(200);
+        rtt.sent([2; 16], t);
+        rtt.received([2; 16], t + Duration::from_millis(300));
+        let steady = 100_000 + 4 * 50_000;
+        assert!(rtt.rto_us(t + Duration::from_millis(300)) > steady);
+    }
+
+    #[test]
+    fn silence_floor_depends_on_transport_class() {
+        let (a, _) = lossy_pair(&[], &[]);
+        let mut tcp = a;
+        tcp.name = "tcp";
+        assert_eq!(silence_floor_for(&tcp), SILENCE_FLOOR_INTERNET);
+        tcp.name = "bluetooth";
+        assert_eq!(silence_floor_for(&tcp), SILENCE_FLOOR_WIRE);
+        tcp.name = "rs232";
+        assert_eq!(silence_floor_for(&tcp), SILENCE_FLOOR_WIRE);
+        // A slow link waits for several frame times regardless of class.
+        tcp.bps = Some(10);
+        assert!(silence_floor_for(&tcp) > SILENCE_FLOOR_WIRE);
+    }
+
+    #[tokio::test]
+    async fn only_data_frames_start_the_wait_and_any_receipt_ends_it() {
+        use crate::wire::KeepaliveMsg;
+        let (ia, ib) = (Keypair::generate(), Keypair::generate());
+        let (a, b) = lossy_pair(&[], &[]);
+        let (la, lb) = tokio::join!(
+            PeerLink::initiator(Box::new(a), &ia, None),
+            PeerLink::responder(Box::new(b), &ib)
+        );
+        let (a, b) = (la.unwrap(), lb.unwrap());
+        // A keepalive asks for nothing (and a ping already has its own clock).
+        let ka = KeepaliveMsg { ping_id: None, probe_nonce: None, padding: Vec::new() };
+        a.send_deferred(&ka.to_wire().encode()).await.unwrap();
+        recv_good(&b).await;
+        assert!(a.awaiting_since().is_none(), "an idle heartbeat started a wait");
+        let msg = crate::wire::WireMessage::new(MessageType::Data, vec![7; 32]).encode();
+        a.send_message(&msg).await.unwrap();
+        recv_good(&b).await;
+        // The drain task records the send before writing it.
+        assert!(a.awaiting_since().is_some());
+        b.send_message(&msg).await.unwrap();
+        recv_good(&a).await;
+        assert!(a.awaiting_since().is_none(), "a reply did not end the wait");
     }
 
     #[tokio::test]

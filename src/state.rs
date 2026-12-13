@@ -268,6 +268,10 @@ impl StateDb {
                  bytes BLOB NOT NULL,
                  PRIMARY KEY (sid, cert_id)
              );
+             CREATE TABLE IF NOT EXISTS identity_holds (
+                 sid BLOB PRIMARY KEY,
+                 secs INTEGER NOT NULL
+             );
              DROP TABLE IF EXISTS tns_zone_records;",
         )
         .map_err(sqlite_err)?;
@@ -419,7 +423,36 @@ impl StateDb {
         // The in-memory floor stays (it guards verification); the disk keeps
         // no trace of a deleted identity.
         exec_on(&conn, "DELETE FROM cert_floors WHERE sid = ?1", params![sid.as_bytes().as_slice()])?;
+        exec_on(&conn, "DELETE FROM identity_holds WHERE sid = ?1", params![sid.as_bytes().as_slice()])?;
         Ok(())
+    }
+
+    /// Set (or with `None`, clear back to the default) how long an
+    /// identity's circuits ask relays to hold them for repair.
+    pub fn save_identity_hold(&self, sid: &tarnet_api::types::ServiceId, secs: Option<u32>) -> Result<()> {
+        match secs {
+            Some(secs) => self.exec(
+                "INSERT INTO identity_holds (sid, secs) VALUES (?1, ?2)
+                 ON CONFLICT(sid) DO UPDATE SET secs = excluded.secs",
+                params![sid.as_bytes().as_slice(), secs as i64],
+            )?,
+            None => self.exec("DELETE FROM identity_holds WHERE sid = ?1", params![sid.as_bytes().as_slice()])?,
+        };
+        Ok(())
+    }
+
+    /// Every identity's hold time that differs from the default.
+    pub fn load_identity_holds(&self) -> Result<Vec<(tarnet_api::types::ServiceId, u32)>> {
+        let rows = self.query_all("SELECT sid, secs FROM identity_holds", [], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(sid, secs)| {
+                let sid: [u8; 32] = sid.try_into().ok()?;
+                Some((tarnet_api::types::ServiceId(sid), secs.clamp(0, u32::MAX as i64) as u32))
+            })
+            .collect())
     }
 
     /// Startup sweep: delete identity-bound rows whose identity no longer
@@ -454,6 +487,11 @@ impl StateDb {
             query_rows(&conn, "SELECT DISTINCT sid FROM replaced_certs", [], |row| row.get(0))?;
         for sid in archived_sids.iter().filter(|s| <[u8; 32]>::try_from(s.as_slice()).map_or(true, |a| !sids.contains(&a))) {
             deleted += exec_on(&conn, "DELETE FROM replaced_certs WHERE sid = ?1", params![sid])?;
+        }
+        let hold_sids: Vec<Vec<u8>> =
+            query_rows(&conn, "SELECT sid FROM identity_holds", [], |row| row.get(0))?;
+        for sid in hold_sids.iter().filter(|s| <[u8; 32]>::try_from(s.as_slice()).map_or(true, |a| !sids.contains(&a))) {
+            deleted += exec_on(&conn, "DELETE FROM identity_holds WHERE sid = ?1", params![sid])?;
         }
         // Own signed records (not replicas, not unsigned content, not the
         // disposable-key TNS and pool candidates, which expire in minutes).

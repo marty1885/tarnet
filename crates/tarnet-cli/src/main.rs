@@ -391,6 +391,12 @@ enum IdentityCommand {
         /// Number of outbound hops (default: keep current)
         #[arg(long)]
         outbound_hops: Option<u8>,
+        /// Seconds a broken circuit is kept for repair before its
+        /// connections close (0-3600, or "default" for 300). Hidden
+        /// identities always ask relays for the default, so the value can't
+        /// mark their circuits
+        #[arg(long)]
+        hold: Option<String>,
         /// Skip confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
@@ -647,8 +653,29 @@ async fn cmd_identity(cli: &Cli, cmd: &IdentityCommand) {
             privacy,
             intro_points,
             outbound_hops,
+            hold,
             yes,
         } => {
+            let hold = hold.as_deref().map(|h| match h {
+                "default" => None,
+                s => Some(s.parse::<u32>().unwrap_or_else(|_| {
+                    exit_err("--hold takes a number of seconds or \"default\"")
+                })),
+            });
+            let hold_client = client.clone();
+            let set_hold = |secs: Option<u32>| async move {
+                match hold_client.set_identity_hold(label, secs).await {
+                    Ok(now) => println!("  Repair hold:   {}s", now),
+                    Err(e) => exit_err(&format!("Failed to set hold time: {}", e)),
+                }
+            };
+            if let Some(secs) = hold {
+                if privacy.is_none() && intro_points.is_none() && outbound_hops.is_none() {
+                    println!("Updated identity '{}':", label);
+                    set_hold(secs).await;
+                    return;
+                }
+            }
             // Fetch current state: unspecified fields keep their value, and
             // it is needed to detect downgrades.
             let identities = client.list_identities().await.unwrap_or_default();
@@ -715,6 +742,9 @@ async fn cmd_identity(cli: &Cli, cmd: &IdentityCommand) {
                     println!("Updated identity '{}':", label);
                     println!("  Privacy:       {:?}", privacy);
                     println!("  Outbound hops: {}", outbound_hops);
+                    if let Some(secs) = hold {
+                        set_hold(secs).await;
+                    }
                 }
                 Err(e) => exit_err(&format!("Failed to update identity: {}", e)),
             }

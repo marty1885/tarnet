@@ -8,10 +8,21 @@ use tokio::sync::{mpsc, Mutex};
 use super::{Discovery, Transport};
 use crate::types::{Error, Result};
 
+/// How long sent data may stay unacknowledged before the kernel resets the
+/// connection (`TCP_USER_TIMEOUT`). Where the link layer only declares a
+/// link dead after silence, this is what ends a connection that is
+/// black-holed while we write to it; a slow path that still acknowledges
+/// data is never cut, because every ack restarts the clock.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) const TCP_USER_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Enable TCP keepalive probes so suspend/resume or silent network drops
-/// surface as socket errors within ~30s instead of hanging indefinitely.
+/// surface as socket errors within ~30s instead of hanging indefinitely,
+/// and bound how long sent data may stay unacknowledged.
 pub(crate) fn apply_keepalive(stream: &TcpStream) -> std::io::Result<()> {
     let sock = socket2::SockRef::from(stream);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    sock.set_tcp_user_timeout(Some(TCP_USER_TIMEOUT))?;
     let ka = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(15))
         .with_interval(Duration::from_secs(3));

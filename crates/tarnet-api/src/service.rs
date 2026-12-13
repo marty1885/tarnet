@@ -201,6 +201,11 @@ pub enum NodeEvent {
     Watch(WatchEvent),
     /// Peer disconnected.
     PeerDisconnected(PeerId),
+    /// The circuit under connection `id` ([`Connection::id`]) broke and is
+    /// being repaired. The connection stays open; data waits.
+    ConnectionSuspended(u32),
+    /// Connection `id`'s circuit was repaired; waiting data goes on.
+    ConnectionResumed(u32),
 }
 
 /// Delivery semantics for a bound Tarnet port.
@@ -737,6 +742,15 @@ pub trait ServiceApi: Send + Sync {
         privacy: crate::types::PrivacyLevel,
         outbound_hops: u8,
     ) -> ApiResult<(crate::types::PrivacyLevel, u8)>;
+
+    /// Set how long identity `label`'s circuits ask relays to hold them for
+    /// repair after a break, in seconds (`None`: the default, 300; 0: no
+    /// repair, connections close when a relay goes). Returns the hold now in
+    /// force. Applies to circuits built afterwards.
+    async fn set_identity_hold(&self, label: &str, secs: Option<u32>) -> ApiResult<u32> {
+        let _ = (label, secs);
+        Err(crate::error::ApiError::Service("setting a hold time is unsupported".into()))
+    }
 
     // ── Daemon info ──
 

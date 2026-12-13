@@ -65,6 +65,10 @@ pub struct Channel {
     pub reliable: bool,
     pub ordered: bool,
     state: ChannelState,
+    /// How long unacknowledged data may go without an ACK before the
+    /// channel is dead. Longer on a circuit that can be repaired: it covers
+    /// the circuit's hold time.
+    death_timeout: Duration,
 }
 
 enum ChannelState {
@@ -141,6 +145,8 @@ struct ReliableState {
     retries_since_ack: u32,
     /// When this channel was created (for death detection before first ACK).
     created_at: Instant,
+    /// When the send buffer last went from empty to holding data.
+    busy_since: Instant,
     last_diagnostics: Instant,
     retransmits_since_diagnostics: usize,
     // Receiver — ordered mode: full reorder buffer
@@ -174,6 +180,7 @@ impl ReliableState {
             last_ack_at: now,
             retries_since_ack: 0,
             created_at: now,
+            busy_since: now,
             last_diagnostics: now,
             retransmits_since_diagnostics: 0,
             recv_next: 0,
@@ -301,7 +308,46 @@ impl Channel {
             reliable,
             ordered,
             state,
+            death_timeout: Duration::from_millis(CHANNEL_DEATH_TIMEOUT_MS),
         }
+    }
+
+    /// Let the channel go up to `timeout` without an ACK before it counts as
+    /// dead (never less than the default).
+    pub fn set_death_timeout(&mut self, timeout: Duration) {
+        self.death_timeout = timeout.max(Duration::from_millis(CHANNEL_DEATH_TIMEOUT_MS));
+    }
+
+    /// The path works again after a break: drop the backoff built up while
+    /// it was down, so outstanding packets go again at once instead of after
+    /// the longest backed-off timeout.
+    pub fn path_restored(&mut self) {
+        let Some(state) = self.state.reliable_state_mut() else { return };
+        let now = Instant::now();
+        state.rto_floor_ms = 0;
+        state.retries_since_ack = 0;
+        state.last_ack_at = now;
+        let seqs: Vec<u32> = state.send_buf.keys().copied().collect();
+        state.fast_due.extend(seqs);
+    }
+
+    /// Unacknowledged data has gone `stall` without any ACK.
+    pub fn stalled_for(&self, stall: Duration) -> bool {
+        let Some(state) = self.state.reliable_state() else { return false };
+        if state.send_buf.is_empty() {
+            return false;
+        }
+        // From the later of the last ACK and the moment data began waiting:
+        // an idle stream that just sent isn't stalled.
+        let reference = state.last_ack_at.max(state.busy_since);
+        Instant::now().duration_since(reference) >= stall
+    }
+
+    /// The current retransmission timeout, for sizing stall detection.
+    pub fn current_rto(&self) -> Duration {
+        self.state
+            .reliable_state()
+            .map_or(Duration::from_secs(1), |s| Duration::from_millis(s.base_rto_ms()))
     }
 
     /// Create a channel from a port name string.
@@ -328,6 +374,9 @@ impl Channel {
                 }
                 let seq = state.send_seq;
                 state.send_seq = state.send_seq.wrapping_add(1);
+                if state.send_buf.is_empty() {
+                    state.busy_since = Instant::now();
+                }
                 state.send_buf.insert(seq, data.clone());
                 state.send_times.insert(seq, Instant::now());
                 let rto = state.rto_with_queue_ms(state.send_buf.len());
@@ -691,7 +740,7 @@ impl Channel {
             return false; // nothing pending, not dead
         }
         let now = Instant::now();
-        let timeout = Duration::from_millis(CHANNEL_DEATH_TIMEOUT_MS);
+        let timeout = self.death_timeout;
         // Dead if we have unacked data and no ACK received within timeout.
         // Use last_ack_at if we ever got an ACK, otherwise use created_at.
         let reference = if state.last_ack_at > state.created_at {

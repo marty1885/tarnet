@@ -63,7 +63,7 @@ impl Node {
         let mut avoid = exclude.to_vec();
         avoid.push(target);
         let want = hops.saturating_sub(1);
-        let mut waypoints = self.pick_relays(want, &avoid).await;
+        let mut waypoints = self.pick_relays(want, &avoid, RelayPicks::Uniform).await;
         if waypoints.len() < want {
             return Err(Error::Protocol(format!(
                 "{} relays needed for {} hops, {} known",
@@ -82,8 +82,21 @@ impl Node {
             .first_hop_toward(&waypoints[0], &first_hints)
             .await
             .ok_or_else(|| Error::Protocol(format!("no route to {:?}", waypoints[0])))?;
-        self.build_circuit_hinted(first_hop, waypoints, target_hints)
-            .await
+        let id = self
+            .build_circuit_hinted(first_hop, waypoints, target_hints, super::circuit::HOLD_REQUEST_DEFAULT)
+            .await?;
+        // Hidden-service circuits get the conservative repair rules.
+        if let Some(c) = self.circuits.outbound.lock().await.get_mut(&id) {
+            c.hidden = true;
+        }
+        Ok(id)
+    }
+
+    /// Whether `sid` is a Hidden identity.
+    pub(super) async fn identity_is_hidden(&self, sid: &tarnet_api::types::ServiceId) -> bool {
+        self.identity_store.lock().await.get_by_service_id(sid).is_some_and(|id| {
+            matches!(id.privacy, tarnet_api::types::PrivacyLevel::Hidden { .. })
+        })
     }
 
     /// An identity's hop count (1 for unknown identities).
@@ -179,9 +192,9 @@ impl Node {
         // Rendezvous point: a random relay, preferably not the intro point.
         let mut avoid = tried.clone();
         avoid.push(intro_peer);
-        let mut rp = self.pick_relays(1, &avoid).await;
+        let mut rp = self.pick_relays(1, &avoid, RelayPicks::Uniform).await;
         if rp.is_empty() {
-            rp = self.pick_relays(1, tried).await;
+            rp = self.pick_relays(1, tried, RelayPicks::Uniform).await;
         }
         let rendezvous_peer = *rp
             .first()
@@ -562,7 +575,7 @@ impl Node {
             if want == 0 {
                 break;
             }
-            let candidates = self.pick_relays(want, &tried).await;
+            let candidates = self.pick_relays(want, &tried, RelayPicks::Uniform).await;
             if candidates.is_empty() {
                 break;
             }

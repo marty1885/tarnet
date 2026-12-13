@@ -103,6 +103,24 @@ impl Sender {
             .next_hop_hinted(dest, hints, |p| linked.contains(p) && Some(p) != from)
     }
 
+    /// [`next_hop`](Self::next_hop) for circuit setup (CREATE and EXTEND):
+    /// picks at random among the routes within 10% of the best, so one relay
+    /// doesn't carry every circuit toward a destination. Everything else
+    /// keeps the best route.
+    pub(crate) async fn next_hop_spread(
+        &self,
+        dest: &PeerId,
+        hints: &[PeerId],
+        from: Option<&PeerId>,
+    ) -> Option<PeerId> {
+        let linked: HashSet<PeerId> = self.links.lock().await.keys().copied().collect();
+        let roll: u64 = rand::random();
+        self.routing
+            .lock()
+            .await
+            .next_hop_spread(dest, hints, |p| linked.contains(p) && Some(p) != from, roll)
+    }
+
     /// Send an overlay message toward `dest`, over the link if we have one,
     /// else by the forwarding rule with `hints`.
     pub(crate) async fn routed(&self, dest: &PeerId, hints: &[PeerId], data: &[u8]) -> Result<()> {

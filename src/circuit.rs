@@ -106,6 +106,62 @@ pub struct CircuitTable {
     /// its endpoint, or as the hop answering an EXTEND), for repair. Goes
     /// with the entry.
     sent: HashMap<CircuitKey, SentRelay<()>>,
+    /// A reattached layer stays under the key it was created with
+    /// (`docs/spec/multipath.md`, "Ids at reattached nodes"). Live leg →
+    /// that key.
+    alias: HashMap<CircuitKey, CircuitKey>,
+    /// Kept key → live upstream leg, where the two differ.
+    live: HashMap<CircuitKey, CircuitKey>,
+    /// Layers whose upstream leg is gone, waiting for a reattach: since
+    /// when, and the neighbour that leg went through (for the per-neighbour
+    /// cap).
+    detached: HashMap<CircuitKey, (Instant, PeerId)>,
+    /// Layers we are the end of, by kept key.
+    attach: HashMap<CircuitKey, AttachState>,
+    /// Reattach names in use → (kept key, the epoch each names).
+    attach_names: HashMap<[u8; 16], (CircuitKey, u32)>,
+}
+
+/// What the end of a layer keeps to accept a reattach.
+#[derive(Debug, Clone)]
+pub struct AttachState {
+    pub suite: Choice,
+    /// Kept from setup; names attempts.
+    pub id_key: [u8; 32],
+    /// Reattaches accepted under the current name: the name in use is
+    /// `attach_id(epoch)`. The previous name stays accepted too, for an
+    /// initiator whose last acknowledgement was lost.
+    pub epoch: u32,
+    /// Highest attempt counter accepted (0: none yet); older ones are
+    /// replays.
+    pub last_seq: u32,
+    /// How long the layer waits for a reattach once detached.
+    pub hold: Duration,
+    /// Our downstream leg died while we were detached: the `LegLost` goes
+    /// out once the initiator reattaches.
+    pub owes_leg_lost: bool,
+}
+
+/// What a lost link did to the table ([`CircuitTable::remove_peer`]).
+#[derive(Debug, Default)]
+pub struct PeerLoss {
+    /// Removed entries, as `(circuit_id, from_peer)`.
+    pub removed: Vec<(u32, PeerId)>,
+    /// Layers whose upstream leg went through the peer, now detached.
+    pub detached: Vec<CircuitKey>,
+    /// Waypoint layers whose downstream leg went through the peer; they are
+    /// the circuit's end again and owe the initiator a `LegLost`.
+    pub downstream_lost: Vec<CircuitKey>,
+}
+
+/// A layer entry: the upstream-keyed entry of a layer we hold (an endpoint,
+/// or a waypoint's peeling entry). Its loss upstream detaches the layer.
+pub fn holds_layer(action: &CircuitAction) -> bool {
+    match action {
+        CircuitAction::Endpoint { crypto, .. } => crypto.is_some(),
+        CircuitAction::Forward { crypto: Some(c), .. } => c.op == CryptoOp::Decrypt,
+        CircuitAction::Forward { crypto: None, .. } => false,
+    }
 }
 
 impl CircuitTable {
@@ -114,7 +170,196 @@ impl CircuitTable {
             entries: HashMap::new(),
             last_used: HashMap::new(),
             sent: HashMap::new(),
+            alias: HashMap::new(),
+            live: HashMap::new(),
+            detached: HashMap::new(),
+            attach: HashMap::new(),
+            attach_names: HashMap::new(),
         }
+    }
+
+    /// The key a cell or DESTROY arriving on leg `key` belongs to: the kept
+    /// key of a reattached layer, else `key` itself.
+    pub fn resolve(&self, key: &CircuitKey) -> CircuitKey {
+        self.alias.get(key).copied().unwrap_or(*key)
+    }
+
+    /// The leg cells toward the upstream side of kept key `key` go out on;
+    /// `None` while the layer is detached.
+    pub fn live_leg(&self, key: &CircuitKey) -> Option<CircuitKey> {
+        if self.detached.contains_key(key) {
+            return None;
+        }
+        Some(self.live.get(key).copied().unwrap_or(*key))
+    }
+
+    /// Whether leg `key` is taken on its link, as an entry or as the live
+    /// leg of a reattached layer.
+    pub fn leg_taken(&self, key: &CircuitKey) -> bool {
+        self.entries.contains_key(key) || self.alias.contains_key(key)
+    }
+
+    /// Start accepting reattaches of the layer under `key`.
+    pub fn register_layer(&mut self, key: CircuitKey, suite: Choice, id_key: [u8; 32], hold: Duration) {
+        self.forget_attach(&key);
+        self.attach_names.insert(attach_id(suite, &id_key, 0), (key, 0));
+        self.attach.insert(key, AttachState { suite, id_key, epoch: 0, last_seq: 0, hold, owes_leg_lost: false });
+    }
+
+    /// The layer and epoch a reattach name stands for.
+    pub fn find_attach(&self, name: &[u8; 16]) -> Option<(CircuitKey, u32)> {
+        self.attach_names.get(name).copied()
+    }
+
+    pub fn attach_state(&self, key: &CircuitKey) -> Option<&AttachState> {
+        self.attach.get(key)
+    }
+
+    /// The attach keys a reattach of `key`'s layer may be tagged with: the
+    /// current keys', and staged ones from a rekey the initiator finished
+    /// before any cell under them reached us.
+    pub fn attach_keys(&self, key: &CircuitKey) -> Vec<[u8; 32]> {
+        let crypto = match self.entries.get(key) {
+            Some(CircuitAction::Endpoint { crypto: Some(c), .. }) => c,
+            Some(CircuitAction::Forward { crypto: Some(c), .. }) if c.op == CryptoOp::Decrypt => c,
+            _ => return Vec::new(),
+        };
+        crypto.attach_keys()
+    }
+
+    /// Accept reattach attempt `seq`, made under the name of `epoch`, of
+    /// `key`'s layer onto leg `leg`. Returns the leg it replaces, if one was
+    /// still live, so the caller can tear it down. `None` if the attempt is
+    /// a replay (its counter isn't above every accepted one).
+    pub fn accept_reattach(&mut self, key: CircuitKey, epoch: u32, seq: u32, leg: CircuitKey) -> Option<Option<CircuitKey>> {
+        let state = self.attach.get_mut(&key)?;
+        if seq <= state.last_seq {
+            return None;
+        }
+        state.last_seq = seq;
+        // A reattach under the current name moves to the next. One under
+        // the previous name comes from an initiator that missed our last
+        // acknowledgement; it moves to the current name on this one.
+        if epoch == state.epoch {
+            state.epoch += 1;
+            let (suite, id_key, now) = (state.suite, state.id_key, state.epoch);
+            self.attach_names.retain(|_, (k, _)| *k != key);
+            self.attach_names.insert(attach_id(suite, &id_key, now), (key, now));
+            self.attach_names.insert(attach_id(suite, &id_key, now - 1), (key, now - 1));
+        }
+        let old = self.live_leg(&key).filter(|old| *old != leg);
+        if let Some(prev) = self.live.remove(&key) {
+            self.alias.remove(&prev);
+        }
+        self.detached.remove(&key);
+        if leg != key {
+            self.alias.insert(leg, key);
+            self.live.insert(key, leg);
+        }
+        self.last_used.insert(key, Instant::now());
+        Some(old)
+    }
+
+    /// Detach `key`'s layer: its upstream leg is gone.
+    pub fn detach(&mut self, key: CircuitKey) {
+        let leg = self.live_leg(&key).unwrap_or(key);
+        if let Some(prev) = self.live.remove(&key) {
+            self.alias.remove(&prev);
+        }
+        self.detached.entry(key).or_insert((Instant::now(), leg.from_peer));
+    }
+
+    pub fn is_detached(&self, key: &CircuitKey) -> bool {
+        self.detached.contains_key(key)
+    }
+
+    /// Detached layers to free: those past their hold time, then the oldest
+    /// beyond `max_total` or beyond `max_per_peer` per neighbour.
+    pub fn detached_to_free(&self, now: Instant, default_hold: Duration, max_total: usize, max_per_peer: usize) -> Vec<CircuitKey> {
+        let mut free: Vec<CircuitKey> = Vec::new();
+        let mut kept: Vec<(Instant, PeerId, CircuitKey)> = Vec::new();
+        for (key, (since, peer)) in &self.detached {
+            let hold = self.attach.get(key).map_or(default_hold, |a| a.hold);
+            if now.duration_since(*since) >= hold {
+                free.push(*key);
+            } else {
+                kept.push((*since, *peer, *key));
+            }
+        }
+        // Per neighbour, newest first: its oldest are over its cap.
+        kept.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut by_peer: HashMap<PeerId, Vec<(Instant, CircuitKey)>> = HashMap::new();
+        for (since, peer, key) in kept {
+            let list = by_peer.entry(peer).or_default();
+            if list.len() < max_per_peer {
+                list.push((since, key));
+            } else {
+                free.push(key);
+            }
+        }
+        // Over the total: the neighbour holding the most gives up its oldest,
+        // so one neighbour filling the table can't evict everyone else's.
+        let mut total: usize = by_peer.values().map(Vec::len).sum();
+        while total > max_total {
+            let Some(list) = by_peer.values_mut().max_by_key(|l| l.len()) else { break };
+            if let Some((_, key)) = list.pop() {
+                free.push(key);
+            }
+            total -= 1;
+        }
+        free
+    }
+
+    /// Make the waypoint layer under `key` the circuit's end again, as
+    /// TRUNCATE does: its downstream leg is gone. Returns that leg.
+    pub fn make_end(&mut self, key: &CircuitKey) -> Option<CircuitKey> {
+        let Some(CircuitAction::Forward { next_hop, next_circuit_id, crypto: Some(crypto) }) = self.entries.get(key) else {
+            return None;
+        };
+        if crypto.op != CryptoOp::Decrypt || crypto.splice.is_some() {
+            return None;
+        }
+        let leg = CircuitKey { circuit_id: *next_circuit_id, from_peer: *next_hop };
+        let crypto = crypto.clone();
+        self.entries.insert(
+            *key,
+            CircuitAction::Endpoint {
+                assembler: Default::default(),
+                origin_hop: key.from_peer,
+                crypto: Some(crypto),
+            },
+        );
+        self.entries.remove(&leg);
+        self.last_used.remove(&leg);
+        self.sent.remove(&leg);
+        Some(leg)
+    }
+
+    /// Drop the alias of a live leg that no longer carries anything (an
+    /// initiator's old first leg).
+    pub fn forget_leg(&mut self, leg: &CircuitKey) {
+        self.alias.remove(leg);
+    }
+
+    /// Record that our own circuit `kept` (map key, first hop) now sends
+    /// and receives on `leg`.
+    pub fn alias_leg(&mut self, leg: CircuitKey, kept: CircuitKey) {
+        self.alias.insert(leg, kept);
+    }
+
+    fn forget_attach(&mut self, key: &CircuitKey) {
+        if self.attach.remove(key).is_some() {
+            self.attach_names.retain(|_, (k, _)| k != key);
+        }
+    }
+
+    /// Drop every reattach record of kept key `key`.
+    fn forget_kept(&mut self, key: &CircuitKey) {
+        if let Some(leg) = self.live.remove(key) {
+            self.alias.remove(&leg);
+        }
+        self.detached.remove(key);
+        self.forget_attach(key);
     }
 
     /// The repair cache of messages sent back on entry `key`, if it exists.
@@ -144,7 +389,11 @@ impl CircuitTable {
         loop {
             let raw: u32 = rng.gen();
             let id = if we_initiated_link { raw | 1 } else { raw & !1 };
-            if id != 0 && !self.entries.keys().any(|key| key.circuit_id == id) && !is_taken(id) {
+            if id != 0
+                && !self.entries.keys().any(|key| key.circuit_id == id)
+                && !self.alias.keys().any(|key| key.circuit_id == id)
+                && !is_taken(id)
+            {
                 return id;
             }
         }
@@ -173,6 +422,7 @@ impl CircuitTable {
     pub fn remove(&mut self, key: &CircuitKey) -> Option<CircuitAction> {
         self.last_used.remove(key);
         self.sent.remove(key);
+        self.forget_kept(key);
         self.entries.remove(key)
     }
 
@@ -200,16 +450,19 @@ impl CircuitTable {
         self.entries
             .iter()
             .filter(|(k, action)| {
+                // A detached layer waits out its hold time instead, and so
+                // does the downstream entry paired with it.
                 idle(k)
+                    && !self.detached.contains_key(*k)
                     && match action {
                         CircuitAction::Forward {
                             next_hop,
                             next_circuit_id,
                             ..
-                        } => idle(&CircuitKey {
-                            circuit_id: *next_circuit_id,
-                            from_peer: *next_hop,
-                        }),
+                        } => {
+                            let next = CircuitKey { circuit_id: *next_circuit_id, from_peer: *next_hop };
+                            idle(&next) && !self.detached.contains_key(&next)
+                        }
                         CircuitAction::Endpoint { .. } => true,
                     }
             })
@@ -217,28 +470,106 @@ impl CircuitTable {
             .collect()
     }
 
-    /// Remove all entries involving a given peer (link went down).
-    /// Returns the circuit IDs that were removed, paired with the from_peer
-    /// that keyed each entry, so callers can clean up associated state.
-    pub fn remove_peer(&mut self, peer: &PeerId) -> Vec<(u32, PeerId)> {
-        let mut removed = Vec::new();
-        self.entries.retain(|k, v| {
-            let keep = k.from_peer != *peer
-                && !matches!(v, CircuitAction::Forward { next_hop, .. } if next_hop == peer);
-            if !keep {
-                removed.push((k.circuit_id, k.from_peer));
+    /// The link to `peer` went down. Keyless entries through it are
+    /// removed, as before. A layer whose upstream leg went through it is
+    /// detached instead, and a waypoint whose downstream leg did becomes the
+    /// circuit's end again (`docs/spec/multipath.md`).
+    pub fn remove_peer(&mut self, peer: &PeerId) -> PeerLoss {
+        let mut loss = PeerLoss::default();
+        let keys: Vec<CircuitKey> = self.entries.keys().copied().collect();
+        for key in keys {
+            let Some(action) = self.entries.get(&key) else { continue };
+            if self.reattachable(&key) {
+                if self.live_leg(&key).is_some_and(|leg| leg.from_peer == *peer) {
+                    self.detach(key);
+                    loss.detached.push(key);
+                    continue;
+                }
+                // A rendezvous splice points at the other circuit's kept
+                // key; that circuit's own entry deals with its loss.
+                let downstream_lost = matches!(action, CircuitAction::Forward { next_hop, crypto: Some(c), .. }
+                    if next_hop == peer && c.splice.is_none());
+                if downstream_lost {
+                    if let Some(leg) = self.make_end(&key) {
+                        loss.removed.push((leg.circuit_id, leg.from_peer));
+                    }
+                    loss.downstream_lost.push(key);
+                }
+                continue;
             }
-            keep
-        });
-        for (circuit_id, from_peer) in &removed {
-            let key = CircuitKey {
-                circuit_id: *circuit_id,
-                from_peer: *from_peer,
-            };
-            self.last_used.remove(&key);
-            self.sent.remove(&key);
+            let goes_through = key.from_peer == *peer
+                || match action {
+                    // A waypoint's backward entry points at its layer's kept
+                    // key, which isn't necessarily the live leg: a layer
+                    // that can be reattached decides what its loss means.
+                    CircuitAction::Forward { next_hop, next_circuit_id, .. } => {
+                        next_hop == peer
+                            && !self.reattachable(&CircuitKey { circuit_id: *next_circuit_id, from_peer: *next_hop })
+                    }
+                    CircuitAction::Endpoint { .. } => false,
+                };
+            if goes_through {
+                self.entries.remove(&key);
+                self.last_used.remove(&key);
+                self.sent.remove(&key);
+                self.forget_kept(&key);
+                loss.removed.push((key.circuit_id, key.from_peer));
+            }
         }
-        removed
+        // Live legs of reattached layers through the peer are gone too.
+        self.alias.retain(|leg, _| leg.from_peer != *peer);
+        loss
+    }
+
+    /// Whether `key` is a layer we hold that a reattach can save: it
+    /// holds a layer and was granted a hold time.
+    /// The held layer an entry belongs to: itself, or for the downstream
+    /// entry paired with a waypoint layer, that layer.
+    /// A `LegLost` for `key`'s initiator: true if it can go now; if the
+    /// layer is detached it is remembered for the reattach instead.
+    pub fn leg_lost_now(&mut self, key: &CircuitKey) -> bool {
+        if !self.detached.contains_key(key) {
+            return true;
+        }
+        if let Some(a) = self.attach.get_mut(key) {
+            a.owes_leg_lost = true;
+        }
+        false
+    }
+
+    /// Whether a reattached layer owes its initiator a `LegLost`; clears it.
+    pub fn take_owed_leg_lost(&mut self, key: &CircuitKey) -> bool {
+        self.attach.get_mut(key).is_some_and(|a| std::mem::take(&mut a.owes_leg_lost))
+    }
+
+    pub fn layer_of(&self, key: &CircuitKey) -> Option<CircuitKey> {
+        if self.reattachable(key) {
+            return Some(*key);
+        }
+        match self.entries.get(key) {
+            Some(CircuitAction::Forward { next_hop, next_circuit_id, crypto: Some(c) }) if c.op == CryptoOp::Encrypt => {
+                let up = CircuitKey { circuit_id: *next_circuit_id, from_peer: *next_hop };
+                self.reattachable(&up).then_some(up)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn reattachable(&self, key: &CircuitKey) -> bool {
+        self.attach.contains_key(key) && self.entries.get(key).is_some_and(holds_layer)
+    }
+
+    /// Keyless forwarding entries: (inbound key, next hop, next circuit id).
+    pub fn keyless_legs(&self) -> Vec<(CircuitKey, PeerId, u32)> {
+        self.entries
+            .iter()
+            .filter_map(|(k, a)| match a {
+                CircuitAction::Forward { next_hop, next_circuit_id, crypto: None } => {
+                    Some((*k, *next_hop, *next_circuit_id))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Number of active circuit entries.
@@ -285,7 +616,9 @@ impl CircuitTable {
     pub fn circuits_for_peer(&self, peer: &PeerId) -> usize {
         let mut count = 0;
         for (key, action) in &self.entries {
-            if key.from_peer == *peer {
+            // A reattached layer belongs to the neighbour its live leg is on.
+            let upstream = self.live.get(key).map_or(key.from_peer, |l| l.from_peer);
+            if upstream == *peer {
                 count += 1;
             }
             if let CircuitAction::Forward { next_hop, .. } = action {
@@ -350,6 +683,12 @@ pub enum RelayCellCommand {
     /// `stream_id(u16) || msg_id(4) || have(32)`, bit `i` of `have` set for
     /// piece `i` held (0 = the first piece).
     Repair = 0x1B,
+    /// Waypoint to initiator, empty: this waypoint's downstream leg died and
+    /// it is the circuit's end again (`docs/spec/multipath.md`).
+    LegLost = 0x1C,
+    /// Initiator to any hop, empty: deliberate teardown. The hop frees its
+    /// state at once instead of holding it detached.
+    Close = 0x1D,
 }
 
 impl RelayCellCommand {
@@ -381,6 +720,8 @@ impl RelayCellCommand {
             0x19 => Ok(Self::CertRequest),
             0x1A => Ok(Self::CertData),
             0x1B => Ok(Self::Repair),
+            0x1C => Ok(Self::LegLost),
+            0x1D => Ok(Self::Close),
             _ => Err(Error::Wire(format!("unknown relay cell command: {:#x}", v))),
         }
     }
@@ -1018,6 +1359,9 @@ pub struct OutboundCircuit {
     pub created_at: Instant,
     /// Multi-cell messages arriving from the circuit's hops.
     pub assembler: RelayAssembler,
+    /// Messages from inner hops (a repair's EXTENDED, say) reassemble
+    /// apart from the last hop's: each hop numbers its own.
+    pub inner_assemblers: HashMap<usize, RelayAssembler>,
     /// Multi-cell messages sent to the circuit's hops, by hop index, for
     /// repair.
     pub sent: SentRelay<usize>,
@@ -1025,6 +1369,60 @@ pub struct OutboundCircuit {
     pub client_ready_verified: bool,
     /// End-to-end rekeys of the innermost layer.
     pub rekey: LayerRekeyState,
+    /// The leg we send on, once a repair moved it off
+    /// `(first_hop, first_hop_circuit_id)`. Those two stay the circuit's
+    /// name: the map key, stream keys and the like.
+    pub live: Option<(PeerId, CircuitId)>,
+    /// Per layer, in layer order: what a reattach of it needs.
+    pub attach: Vec<AttachSlot>,
+    /// The smallest hold time any layer granted: how long a repair may
+    /// keep trying. `None` if a layer granted none.
+    pub hold: Option<Duration>,
+    /// Set while the circuit is broken and a repair runs.
+    pub broken: Option<Instant>,
+    /// When recent repairs succeeded, for the per-circuit cap.
+    pub repairs: std::collections::VecDeque<Instant>,
+    /// Waypoints replaced so far.
+    pub replacements: u8,
+    /// Hints each waypoint was reached with, in waypoint order, for
+    /// reaching it again.
+    pub hints: Vec<Vec<PeerId>>,
+    /// A waypoint that is the circuit's end for now: its downstream leg
+    /// died (`LegLost`) or we truncated there, and a reattach behind it is
+    /// pending.
+    pub ends_at: Option<usize>,
+    /// Built for a Hidden identity: waypoint replacements are limited and
+    /// drawn uniformly.
+    pub hidden: bool,
+}
+
+/// Where an initiator knows its circuit broke.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Break {
+    /// Segment `i`: the routed path into layer `i` (0 = from us to the
+    /// first waypoint).
+    Segment(usize),
+    /// Unknown: traffic stalled. Probe each hop to find out.
+    Stalled,
+}
+
+/// What the initiator keeps per layer to reattach it.
+#[derive(Debug, Clone)]
+pub struct AttachSlot {
+    pub suite: Choice,
+    /// From the layer's setup keys ([`crate::onion::LayerKeys::attach_id_key`]).
+    pub id_key: [u8; 32],
+    /// Reattaches of this layer acknowledged so far: attempts use
+    /// `attach_id(epoch)`.
+    pub epoch: u32,
+    /// Last attempt counter used; every attempt takes a new one.
+    pub seq: u32,
+}
+
+impl AttachSlot {
+    pub fn of(hop: &HopKey) -> Self {
+        Self { suite: hop.suite(), id_key: hop.forward.attach_id_key(), epoch: 0, seq: 0 }
+    }
 }
 
 impl OutboundCircuit {
@@ -1045,10 +1443,34 @@ impl OutboundCircuit {
             last_activity: Instant::now(),
             created_at: Instant::now(),
             assembler: Default::default(),
+            inner_assemblers: HashMap::new(),
             sent: Default::default(),
             client_ready_verified: false,
             rekey: LayerRekeyState::default(),
+            live: None,
+            attach: Vec::new(),
+            hold: None,
+            broken: None,
+            repairs: Default::default(),
+            replacements: 0,
+            hints: Vec::new(),
+            ends_at: None,
+            hidden: false,
         }
+    }
+
+    /// The leg cells go out on: `(neighbour, circuit id on that link)`.
+    pub fn leg(&self) -> (PeerId, CircuitId) {
+        self.live.unwrap_or((self.first_hop, self.first_hop_circuit_id))
+    }
+
+    /// Whether a break can be repaired: the circuit is built, every layer
+    /// can be reattached, and every layer granted a hold time.
+    pub fn repairable(&self) -> bool {
+        self.state == CircuitState::Ready
+            && !self.layers.hops.is_empty()
+            && self.attach.len() == self.layers.len()
+            && self.hold.is_some_and(|h| !h.is_zero())
     }
 
     /// The secret the next end-to-end rekey chains from: the last rekey's,
@@ -1069,7 +1491,8 @@ impl OutboundCircuit {
     ) -> (PeerId, CircuitId, [u8; CELL_SIZE]) {
         let last = self.last();
         let cell = self.layers.seal_to(last, &relay_cell.to_cell());
-        (self.first_hop, self.first_hop_circuit_id, cell)
+        let (hop, id) = self.leg();
+        (hop, id, cell)
     }
 
     /// Answer a repair only from the hop the cached message was sent to.
@@ -1080,7 +1503,8 @@ impl OutboundCircuit {
             .iter()
             .map(|piece| self.layers.seal_to(origin, &piece.to_cell()))
             .collect();
-        (self.first_hop, self.first_hop_circuit_id, cells)
+        let (hop, id) = self.leg();
+        (hop, id, cells)
     }
 
     /// Send a relay message of any size to the circuit's last hop, as one
@@ -1097,7 +1521,8 @@ impl OutboundCircuit {
             .iter()
             .map(|piece| self.layers.seal_to(last, &piece.to_cell()))
             .collect();
-        Ok((self.first_hop, self.first_hop_circuit_id, cells))
+        let (hop, id) = self.leg();
+        Ok((hop, id, cells))
     }
 
     /// Receive a message from the last hop, or a single-cell repair from
@@ -1106,10 +1531,32 @@ impl OutboundCircuit {
         let (origin, body) = self.layers.open(cell)
             .ok_or_else(|| Error::Crypto("backward cell failed to open or was replayed".into()))?;
         let piece = RelayPiece::from_cell(&body)?;
-        if origin != self.last() && (piece.command != RelayCellCommand::Repair || piece.more) {
-            return Err(Error::Protocol("relay cell from an unexpected hop".into()));
+        // Inner hops answer only for themselves: repairs of what we sent
+        // them, and the commands of a circuit repair (an EXTEND or TRUNCATE
+        // we sent an inner waypoint, a probe, a lost downstream leg).
+        if origin == self.last() {
+            return Ok((origin, self.assembler.push(piece)));
         }
-        Ok((origin, self.assembler.push(piece)))
+        // Inner hops reassemble apart (an EXTENDED carries a signed CREATED
+        // reply, several cells long), and only these commands are taken
+        // from them once whole.
+        let assembler = self.inner_assemblers.entry(origin).or_default();
+        match assembler.push(piece) {
+            None => Ok((origin, None)),
+            Some(rc)
+                if matches!(
+                    rc.command,
+                    RelayCellCommand::Repair
+                        | RelayCellCommand::Extended
+                        | RelayCellCommand::Truncated
+                        | RelayCellCommand::Padding
+                        | RelayCellCommand::LegLost
+                ) =>
+            {
+                Ok((origin, Some(rc)))
+            }
+            Some(_) => Err(Error::Protocol("relay cell from an unexpected hop".into())),
+        }
     }
 }
 
@@ -1356,6 +1803,138 @@ impl CreatedReply {
 
 /// Label of the CREATE transcript hash.
 pub const CREATE_TRANSCRIPT: &str = "tarnet circuit create transcript v2";
+
+// ---------------------------------------------------------------------------
+// Reattach (`docs/spec/multipath.md`)
+// ---------------------------------------------------------------------------
+
+/// First byte of a CREATE body that reattaches an existing layer instead of
+/// creating one. Cell-crypto versions stay below it.
+pub const REATTACH_VERSION: u8 = 0x80;
+
+/// CREATE body extension: the hold time the initiator asks for, in seconds
+/// (`u32`). CREATED extension: the hold time granted.
+pub const EXT_HOLD_SECS: u16 = 0x0001;
+
+/// The name reattaches of a layer use after `epoch` successful ones, from
+/// the key it keeps from setup ([`crate::onion::LayerKeys::attach_id_key`]).
+/// A fresh name per repair, so relays on two repair paths can't tell they
+/// serve one circuit. It changes per success rather than per attempt:
+/// attempts that never arrive must not use up names the end knows.
+pub fn attach_id(suite: Choice, id_key: &[u8; 32], epoch: u32) -> [u8; 16] {
+    let full = suite.hash.kdf("tarnet reattach name v1", &[id_key, &epoch.to_be_bytes()]);
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&full[..16]);
+    id
+}
+
+/// The AEAD tag over `aad` under `key` for direction `what`, attempt `seq`:
+/// a tag only someone holding the layer's current keys can make, resting on
+/// the cipher alone.
+fn attach_tag(suite: Choice, key: &[u8; 32], what: &str, seq: u32, aad: &[u8]) -> [u8; 16] {
+    let k = suite.hash.kdf(&format!("tarnet reattach {what} v1"), &[key]);
+    let sealed = suite.cipher.seal(&k, &crate::suite::counter_nonce(seq as u64), aad, &[]);
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&sealed[..16]);
+    tag
+}
+
+/// A reattach CREATE body:
+/// `0x80 || attach_id(16) || seq(u32) || flags(u8) || ext || tag(16)`, the tag
+/// over every byte before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReattachRequest {
+    pub attach_id: [u8; 16],
+    pub seq: u32,
+    pub flags: u8,
+    pub ext: Ext,
+}
+
+impl ReattachRequest {
+    /// The body, tagged under the layer's current attach key.
+    pub fn to_body(&self, suite: Choice, attach_key: &[u8; 32]) -> Vec<u8> {
+        let mut body = vec![REATTACH_VERSION];
+        body.extend_from_slice(&self.attach_id);
+        body.extend_from_slice(&self.seq.to_be_bytes());
+        body.push(self.flags);
+        self.ext.encode(&mut body);
+        let tag = attach_tag(suite, attach_key, "request", self.seq, &body);
+        body.extend_from_slice(&tag);
+        body
+    }
+
+    /// Parse a body without checking its tag (the end looks the layer up by
+    /// `attach_id` first, then checks with [`Self::verify`]).
+    pub fn parse(body: &[u8]) -> Result<Self> {
+        if body.len() < 1 + 16 + 4 + 1 + 16 || body[0] != REATTACH_VERSION {
+            return Err(Error::Wire("not a reattach body".into()));
+        }
+        let mut r = crate::codec::Reader::new(&body[1..body.len() - 16]);
+        let attach_id = r.read_array::<16>()?;
+        let seq = r.read_u32()?;
+        let flags = r.read_u8()?;
+        let ext = r.read_ext(&[])?;
+        r.finish()?;
+        Ok(Self { attach_id, seq, flags, ext })
+    }
+
+    /// Whether `body`'s tag was made with `attach_key`.
+    pub fn verify(body: &[u8], suite: Choice, attach_key: &[u8; 32], seq: u32) -> bool {
+        if body.len() < 16 {
+            return false;
+        }
+        let (signed, tag) = body.split_at(body.len() - 16);
+        let want = attach_tag(suite, attach_key, "request", seq, signed);
+        bool::from(subtle::ConstantTimeEq::ct_eq(&want[..], tag))
+    }
+
+    /// The whole CREATE payload carrying this body toward `destination`.
+    pub fn route(body: Vec<u8>, destination: PeerId, hints: &[PeerId]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(body.len() + 64 + 32 * hints.len());
+        buf.extend_from_slice(destination.as_bytes());
+        crate::codec::write_peers(&mut buf, hints);
+        crate::codec::write_len(&mut buf, body.len());
+        buf.extend_from_slice(&body);
+        Ext::new().encode(&mut buf);
+        buf
+    }
+}
+
+/// The end's answer to a reattach, the payload of CREATED (or EXTENDED):
+/// `ack_tag(16) || ext`.
+pub fn reattach_reply(suite: Choice, attach_key: &[u8; 32], req: &ReattachRequest, ext: &Ext) -> Vec<u8> {
+    let mut out = attach_tag(suite, attach_key, "ack", req.seq, &req.attach_id).to_vec();
+    ext.encode(&mut out);
+    out
+}
+
+/// Check a reattach reply; returns its extensions.
+pub fn verify_reattach_reply(
+    suite: Choice,
+    attach_key: &[u8; 32],
+    attach_id: &[u8; 16],
+    seq: u32,
+    reply: &[u8],
+) -> Result<Ext> {
+    if reply.len() < 16 {
+        return Err(Error::Wire("reattach reply too short".into()));
+    }
+    let want = attach_tag(suite, attach_key, "ack", seq, attach_id);
+    if !bool::from(subtle::ConstantTimeEq::ct_eq(&want[..], &reply[..16])) {
+        return Err(Error::Crypto("reattach reply not from the layer's end".into()));
+    }
+    let mut r = crate::codec::Reader::new(&reply[16..]);
+    let ext = r.read_ext(&[])?;
+    r.finish()?;
+    Ok(ext)
+}
+
+/// The hold time in an extension block, if any.
+pub fn hold_secs(ext: &Ext) -> Option<u32> {
+    ext.get(EXT_HOLD_SECS)
+        .and_then(|v| <[u8; 4]>::try_from(v).ok())
+        .map(u32::from_be_bytes)
+}
 
 // ---------------------------------------------------------------------------
 // STREAM_BEGIN / STREAM_END payload helpers
@@ -2122,6 +2701,90 @@ pub fn verify_intro_register(
         "INTRO_REGISTER not signed by the service",
     )?;
     Ok(service_id)
+}
+
+#[cfg(test)]
+mod reattach_tests {
+    use super::*;
+
+    fn key(id: u32, peer: u8) -> CircuitKey {
+        CircuitKey { circuit_id: id, from_peer: PeerId([peer; 32]) }
+    }
+
+    #[test]
+    fn reattach_tags_bind_key_and_attempt() {
+        let suite = SuitePolicy::default().preferred();
+        let (k, other) = ([1u8; 32], [2u8; 32]);
+        let req = ReattachRequest { attach_id: attach_id(suite, &[3; 32], 0), seq: 5, flags: 0, ext: Ext::new() };
+        let body = req.to_body(suite, &k);
+        let parsed = ReattachRequest::parse(&body).unwrap();
+        assert_eq!((parsed.attach_id, parsed.seq), (req.attach_id, 5));
+        assert!(ReattachRequest::verify(&body, suite, &k, 5));
+        assert!(!ReattachRequest::verify(&body, suite, &other, 5), "wrong key accepted");
+        assert!(!ReattachRequest::verify(&body, suite, &k, 6), "wrong attempt accepted");
+        let reply = reattach_reply(suite, &k, &req, &Ext::new());
+        assert!(verify_reattach_reply(suite, &k, &req.attach_id, 5, &reply).is_ok());
+        assert!(verify_reattach_reply(suite, &other, &req.attach_id, 5, &reply).is_err());
+        assert!(verify_reattach_reply(suite, &k, &req.attach_id, 4, &reply).is_err());
+        // Names differ per epoch, so two repairs don't share one.
+        assert_ne!(attach_id(suite, &[3; 32], 0), attach_id(suite, &[3; 32], 1));
+    }
+
+    #[test]
+    fn reattach_names_and_counters_refuse_replays_and_survive_lost_acks() {
+        let suite = SuitePolicy::default().preferred();
+        let id_key = [9u8; 32];
+        let kept = key(10, 1);
+        let mut table = CircuitTable::new();
+        table.register_layer(kept, suite, id_key, Duration::from_secs(300));
+        let name = |e| attach_id(suite, &id_key, e);
+        assert_eq!(table.find_attach(&name(0)), Some((kept, 0)));
+        assert_eq!(table.find_attach(&name(1)), None);
+
+        // First repair, under epoch 0.
+        let leg1 = key(20, 2);
+        assert!(table.accept_reattach(kept, 0, 1, leg1).is_some());
+        assert_eq!(table.resolve(&leg1), kept);
+        assert_eq!(table.live_leg(&kept), Some(leg1));
+        // Replaying it, onto another leg, is refused.
+        assert!(table.accept_reattach(kept, 0, 1, key(21, 3)).is_none());
+        assert_eq!(table.live_leg(&kept), Some(leg1));
+
+        // The initiator missed our ack: it tries again under the old name
+        // with a new counter, and that still works.
+        assert_eq!(table.find_attach(&name(0)), Some((kept, 0)));
+        assert_eq!(table.find_attach(&name(1)), Some((kept, 1)));
+        let leg2 = key(22, 4);
+        assert!(table.accept_reattach(kept, 0, 2, leg2).is_some());
+        assert_eq!(table.live_leg(&kept), Some(leg2));
+        assert_ne!(table.resolve(&leg1), kept, "the old leg's alias should go");
+
+        // Next repair under the current name moves the names on.
+        assert!(table.accept_reattach(kept, 1, 3, key(23, 5)).is_some());
+        assert_eq!(table.find_attach(&name(0)), None);
+        assert_eq!(table.find_attach(&name(2)), Some((kept, 2)));
+    }
+
+    #[test]
+    fn detached_layers_go_at_hold_end_or_over_caps() {
+        let suite = SuitePolicy::default().preferred();
+        let mut table = CircuitTable::new();
+        let keys: Vec<_> = (0..3).map(|i| key(i, 7)).collect();
+        for k in &keys {
+            table.register_layer(*k, suite, [1; 32], Duration::from_secs(60));
+            table.detach(*k);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let now = Instant::now();
+        assert!(table.detached_to_free(now, Duration::ZERO, 10, 10).is_empty());
+        // Over two per neighbour: the oldest goes.
+        assert_eq!(table.detached_to_free(now, Duration::ZERO, 10, 2), vec![keys[0]]);
+        // Past the hold, all go.
+        let later = now + Duration::from_secs(61);
+        let mut gone = table.detached_to_free(later, Duration::ZERO, 10, 10);
+        gone.sort_by_key(|k| k.circuit_id);
+        assert_eq!(gone, keys);
+    }
 }
 
 #[cfg(test)]

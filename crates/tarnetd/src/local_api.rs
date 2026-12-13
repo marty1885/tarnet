@@ -81,6 +81,12 @@ impl LocalServiceApi {
                         tarnet::node::ChannelEvent::PeerDisconnected { peer_id } => {
                             let _ = tx.send(NodeEvent::PeerDisconnected(peer_id));
                         }
+                        tarnet::node::ChannelEvent::CircuitSuspended { circuit_id } => {
+                            let _ = tx.send(NodeEvent::ConnectionSuspended(circuit_id));
+                        }
+                        tarnet::node::ChannelEvent::CircuitResumed { circuit_id } => {
+                            let _ = tx.send(NodeEvent::ConnectionResumed(circuit_id));
+                        }
                         _ => {}
                     }
                 }
@@ -684,6 +690,14 @@ impl ServiceApi for LocalServiceApi {
         self.node
             .update_identity(label, privacy, outbound_hops)
             .await
+            .map_err(map_err)
+    }
+
+    async fn set_identity_hold(&self, label: &str, secs: Option<u32>) -> ApiResult<u32> {
+        self.node
+            .set_identity_hold(label, secs)
+            .await
+            .map(|d| d.as_secs() as u32)
             .map_err(map_err)
     }
 

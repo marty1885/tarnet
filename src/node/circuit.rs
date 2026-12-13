@@ -34,6 +34,17 @@ pub(super) const ROUTED_CREATE_TIMEOUT: Duration = Duration::from_secs(30);
 /// A relay or endpoint entry that carries no cell for this long is torn
 /// down. Live circuits send keepalive padding far more often.
 pub(super) const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+/// The longest hold time this node grants a layer it is the end of
+/// (`docs/spec/multipath.md`, "Hold time").
+pub(super) const HOLD_GRANT_MAX: Duration = Duration::from_secs(900);
+/// The hold time an identity asks for unless set otherwise.
+/// Bytes of a Padding cell's data a hop echoes: a probe's nonce.
+const PADDING_ECHO_MAX: usize = 16;
+pub const HOLD_REQUEST_DEFAULT: Duration = Duration::from_secs(300);
+/// Detached layers kept at most, per node and per neighbour their leg went
+/// through. Beyond either, the oldest is freed.
+pub(super) const MAX_DETACHED: usize = 1024;
+pub(super) const MAX_DETACHED_PER_PEER: usize = 64;
 /// How long a connection keeps trying a destination it knows how to reach
 /// (a route or an address) but can't build a circuit to yet. After a link
 /// dies, routes reconverge and addresses are republished well inside this,
@@ -613,20 +624,22 @@ impl Node {
             return Ok(());
         };
 
-        let key = CircuitKey {
+        let leg = CircuitKey {
             circuit_id,
             from_peer: from,
         };
 
         let mut table = self.circuits.table.lock().await;
+        // A reattached layer keeps its first key; the live leg maps to it.
+        let key = table.resolve(&leg);
+        let (circuit_id, from) = (key.circuit_id, key.from_peer);
         match table.lookup_mut(&key) {
             Some(CircuitAction::Forward {
                 next_hop,
                 next_circuit_id,
                 crypto,
             }) => {
-                let next_hop = *next_hop;
-                let next_id = *next_circuit_id;
+                let next = CircuitKey { circuit_id: *next_circuit_id, from_peer: *next_hop };
                 match crypto {
                     Some(hop) if hop.op == CryptoOp::Decrypt => match hop.peel(&mut cell) {
                         Peeled::Replayed => return Ok(()),
@@ -642,6 +655,8 @@ impl Node {
                         // reply never came.
                         // And REPAIR: its EXTENDED reply, sent once it began
                         // forwarding, may have lost pieces.
+                        // And probes and deliberate teardown
+                        // (`docs/spec/multipath.md`).
                         Peeled::Mine(body) => {
                             drop(table);
                             match RelayPiece::from_cell(&body) {
@@ -650,6 +665,16 @@ impl Node {
                                 }
                                 Ok(p) if p.command == RelayCellCommand::Repair && !p.more => {
                                     return self.answer_repair(from, circuit_id, &p.data).await;
+                                }
+                                Ok(p) if p.command == RelayCellCommand::Padding => {
+                                    let echo = &p.data[..p.data.len().min(PADDING_ECHO_MAX)];
+                                    return self
+                                        .send_endpoint_relay_cell(from, circuit_id, RelayCellCommand::Padding, echo)
+                                        .await;
+                                }
+                                Ok(p) if p.command == RelayCellCommand::Close => {
+                                    self.free_layer(key).await;
+                                    return Ok(());
                                 }
                                 _ => return Ok(()),
                             }
@@ -662,10 +687,15 @@ impl Node {
                     }
                     None => {}
                 }
+                // Toward a reattached layer's upstream side, the live leg;
+                // nothing while that layer is detached.
+                let Some(out) = table.live_leg(&next) else {
+                    return Ok(());
+                };
                 drop(table);
-                let encoded = encode_circuit_relay_cell(next_id, &cell);
+                let encoded = encode_circuit_relay_cell(out.circuit_id, &cell);
                 self.stats.record_relay();
-                self.send_to_peer(&next_hop, &encoded).await
+                self.send_to_peer(&out.from_peer, &encoded).await
             }
             Some(CircuitAction::Endpoint {
                 crypto: Some(hop), ..
@@ -700,9 +730,10 @@ impl Node {
                 if decoded.is_ok() {
                     circuit.last_activity = Instant::now();
                 }
+                let from_live = circuit.leg().0;
                 if let Some(watcher) = circuit.assembler.start_watching() {
                     let end = super::certs::CircuitEnd::Initiator { circuit_id };
-                    self.watch_relay_partials(end, from, watcher);
+                    self.watch_relay_partials(end, from_live, watcher);
                 }
                 if let Ok((origin, Some(rc))) = &decoded {
                     if rc.command == RelayCellCommand::Repair {
@@ -716,8 +747,8 @@ impl Node {
                 match decoded {
                     // Piece of a multi-cell message; more to come.
                     Ok((_, None)) => Ok(()),
-                    Ok((_, Some(relay_cell))) => {
-                        self.handle_initiator_cell(from, circuit_id, relay_cell).await
+                    Ok((origin, Some(relay_cell))) => {
+                        self.handle_initiator_cell(from, circuit_id, origin, relay_cell).await
                     }
                     Err(_) => {
                         log::warn!("Backward relay cell parse failed circuit={}", circuit_id);
@@ -735,12 +766,21 @@ impl Node {
 
     /// Handle a complete relay message from the far end of a circuit we
     /// initiated.
-    async fn handle_initiator_cell(&self, from: PeerId, circuit_id: u32, relay_cell: RelayCell) -> Result<()> {
+    async fn handle_initiator_cell(&self, from: PeerId, circuit_id: u32, origin: usize, relay_cell: RelayCell) -> Result<()> {
         let key = CircuitKey {
             circuit_id,
             from_peer: from,
         };
         match relay_cell.command {
+            // A probe's echo, or an idle circuit's keepalive answer.
+            RelayCellCommand::Padding => {
+                self.probe_answered(circuit_id, origin, &relay_cell.data);
+                Ok(())
+            }
+            RelayCellCommand::LegLost => {
+                self.leg_lost(circuit_id, origin).await;
+                Ok(())
+            }
             RelayCellCommand::Truncated => {
                 let mut pending = self.circuits.pending_truncates.lock().await;
                 if let Some(tx) = pending.remove(&circuit_id) {
@@ -754,6 +794,12 @@ impl Node {
             | RelayCellCommand::IntroRegistered
             | RelayCellCommand::IntroduceAck
             | RelayCellCommand::RendezvousJoined => {
+                if relay_cell.command == RelayCellCommand::Extended {
+                    if let Some(tx) = self.circuits.repair_extends.lock().await.remove(&circuit_id) {
+                        let _ = tx.send(relay_cell.data);
+                        return Ok(());
+                    }
+                }
                 let mut pending = self.circuits.pending_extends.lock().await;
                 if let Some(tx) = pending.remove(&circuit_id) {
                     let _ = tx.send(relay_cell.data);
@@ -838,8 +884,6 @@ impl Node {
                 }
                 Ok(())
             }
-            // Circuit keepalive response: activity already updated.
-            RelayCellCommand::Padding => Ok(()),
             RelayCellCommand::CertRequest => {
                 self.handle_circuit_cert_request(
                     super::certs::CircuitEnd::Initiator { circuit_id },
@@ -942,9 +986,15 @@ impl Node {
                     .await
             }
             RelayCellCommand::Padding => {
-                // Echo padding back to the initiator for circuit keepalive.
-                self.send_endpoint_relay_cell(from, circuit_id, RelayCellCommand::Padding, &[])
+                // Echo padding back to the initiator: keepalive and probes.
+                // A probe's nonce comes back with it.
+                let echo = &relay_cell.data[..relay_cell.data.len().min(PADDING_ECHO_MAX)];
+                self.send_endpoint_relay_cell(from, circuit_id, RelayCellCommand::Padding, echo)
                     .await
+            }
+            RelayCellCommand::Close => {
+                self.free_layer(key).await;
+                Ok(())
             }
             RelayCellCommand::CertRequest => {
                 self.handle_circuit_cert_request(super::certs::CircuitEnd::Endpoint { from, circuit_id }, &relay_cell.data)
@@ -1010,11 +1060,11 @@ impl Node {
 
     async fn send_backward_pieces(&self, from: PeerId, circuit_id: u32, pieces: &[crate::circuit::RelayPiece]) -> Result<()> {
         for piece in pieces {
-            let encoded = self
+            let (to, encoded) = self
                 .seal_backward(circuit_id, from, &piece.to_cell())
                 .await
-                .ok_or_else(|| Error::Protocol("no backward keys for circuit".into()))?;
-            self.send_to_peer_critical(&from, &encoded).await?;
+                .ok_or_else(|| Error::Protocol("no backward keys or live leg for circuit".into()))?;
+            self.send_to_peer_critical(&to, &encoded).await?;
         }
         Ok(())
     }
@@ -1424,8 +1474,9 @@ impl Node {
         outbound: &HashMap<u32, ManagedCircuit>,
         key: &CircuitKey,
     ) -> bool {
-        table.lookup(key).is_some()
+        table.leg_taken(key)
             || outbound.get(&key.circuit_id).is_some_and(|c| c.first_hop == key.from_peer)
+            || outbound.values().any(|c| c.leg() == (key.from_peer, key.circuit_id))
             || reserved.get(&key.circuit_id) == Some(&key.from_peer)
     }
 
@@ -1442,7 +1493,7 @@ impl Node {
         })
     }
 
-    async fn we_initiated_link(&self, peer: &PeerId) -> bool {
+    pub(super) async fn we_initiated_link(&self, peer: &PeerId) -> bool {
         self.links
             .lock()
             .await
@@ -1464,9 +1515,12 @@ impl Node {
 
     /// Admit a new circuit leg on `from`'s behalf (a CREATE from it, or an
     /// EXTEND it asked of us): its circuit cap and create rate.
-    async fn admit_circuit(&self, from: &PeerId) -> bool {
+    /// Admit a leg `from` asks us to install. A reattach (body version
+    /// `0x80`, visible to relays) draws on its own budget.
+    async fn admit_circuit(&self, from: &PeerId, body: &[u8]) -> bool {
+        let reattach = body.first() == Some(&crate::circuit::REATTACH_VERSION);
         let circuits = self.circuits.table.lock().await.circuits_for_peer(from);
-        self.governor.lock().await.admit_circuit(from, circuits)
+        self.governor.lock().await.admit_circuit(from, circuits, reattach)
     }
 
     /// Answer a refused CREATE (or tear down a leg) with DESTROY, best effort.
@@ -1475,7 +1529,7 @@ impl Node {
     }
 
     /// Send DESTROY for `circuit_id` on our link to `peer`, best effort.
-    async fn send_destroy(&self, peer: &PeerId, circuit_id: u32, queue: sender::Queue) {
+    pub(super) async fn send_destroy(&self, peer: &PeerId, circuit_id: u32, queue: sender::Queue) {
         let destroy = CircuitDestroyMsg::new(circuit_id).to_wire().encode();
         let _ = self.sender.to_peer(peer, &destroy, queue).await;
     }
@@ -1503,7 +1557,8 @@ impl Node {
         // A new segment may head back the way the circuit came: waypoints
         // are random, so the next one can lie behind us.
         let Some(next_hop) = self
-            .next_hop_toward(&req.destination, &req.hints, &self.peer_id())
+            .sender
+            .next_hop_spread(&req.destination, &req.hints, Some(&self.peer_id()))
             .await
         else {
             log::debug!("EXTEND: no route to {:?}", req.destination);
@@ -1511,7 +1566,7 @@ impl Node {
         };
         // The legs installed here are work done for `from`: the same
         // budget and circuit cap as a CREATE from it.
-        if !self.admit_circuit(&from).await {
+        if !self.admit_circuit(&from, &req.body).await {
             log::debug!("EXTEND over budget for {:?}, refusing", from);
             return fail().await;
         }
@@ -1642,7 +1697,7 @@ impl Node {
             .filter(|c| c.create_hash == create_hash)
             .map(|c| (c.reply.clone(), c.sent_at));
         if let Some((reply, sent_at)) = cached {
-            if self.circuits.table.lock().await.lookup(&key).is_some() {
+            if self.circuits.table.lock().await.leg_taken(&key) {
                 // The sender times its resends by its own link. On a slow
                 // uplink of ours the last copy may still be on air: a ~3 KB
                 // post-quantum CREATED takes seconds on an HC-12-class line,
@@ -1673,11 +1728,6 @@ impl Node {
             return self.send_to_peer_critical(&next_hop, &create).await;
         }
 
-        if !self.admit_circuit(&from).await {
-            log::debug!("CREATE over budget for {:?}, refusing", from);
-            self.refuse_create(&from, msg.circuit_id).await;
-            return Ok(());
-        }
         // Relays read only the route; the body is the destination's.
         let req = match crate::circuit::CreateRoute::from_bytes(&msg.encrypted_payload) {
             Ok(req) => req,
@@ -1686,12 +1736,20 @@ impl Node {
                 return Err(e);
             }
         };
+        if !self.admit_circuit(&from, &req.body).await {
+            log::debug!("CREATE over budget for {:?}, refusing", from);
+            self.refuse_create(&from, msg.circuit_id).await;
+            return Ok(());
+        }
         if !self.note_create_key(&req.body, key).await {
             log::debug!("CREATE from {:?} reuses a key in flight (loop), refusing", from);
             self.refuse_create(&from, msg.circuit_id).await;
             return Ok(());
         }
 
+        if req.destination == self.peer_id() && req.body.first() == Some(&crate::circuit::REATTACH_VERSION) {
+            return self.answer_reattach(key, &req.body, create_hash).await;
+        }
         if req.destination == self.peer_id() {
             let req = match CreateRequest::from_route(&req) {
                 Ok(req) => req,
@@ -1704,7 +1762,7 @@ impl Node {
             return self.answer_create(key, &req, create_hash).await;
         }
 
-        let Some(next_hop) = self.next_hop_toward(&req.destination, &req.hints, &from).await else {
+        let Some(next_hop) = self.sender.next_hop_spread(&req.destination, &req.hints, Some(&from)).await else {
             log::debug!("CREATE: no route to {:?}", req.destination);
             self.refuse_create(&from, msg.circuit_id).await;
             return Ok(());
@@ -1765,6 +1823,147 @@ impl Node {
 
     /// We are a CREATE's destination: accept the key exchange, sign the
     /// handshake and become the circuit's endpoint.
+    /// Answer a reattach CREATE arriving on leg `leg`: move the layer it
+    /// names onto that leg (`docs/spec/multipath.md`). Anything we can't
+    /// accept gets the same DESTROY as an unknown name.
+    async fn answer_reattach(&self, leg: CircuitKey, body: &[u8], create_hash: [u8; 32]) -> Result<()> {
+        let refuse = || self.refuse_create(&leg.from_peer, leg.circuit_id);
+        let Ok(req) = crate::circuit::ReattachRequest::parse(body) else {
+            refuse().await;
+            return Ok(());
+        };
+        let accepted = {
+            let reserved = self.circuits.pending_create_peers.lock().await;
+            let outbound = self.circuits.outbound.lock().await;
+            let mut table = self.circuits.table.lock().await;
+            // The id names something else on this link: not ours to take
+            // over, and not ours to DESTROY either.
+            if Self::leg_in_use(&table, &reserved, &outbound, &leg) {
+                return Err(Error::Protocol("reattach on a circuit ID already in use on this link".into()));
+            }
+            drop((reserved, outbound));
+            match table.find_attach(&req.attach_id) {
+                Some((kept, epoch)) => {
+                    let suite = table.attach_state(&kept).map(|a| a.suite);
+                    let key = suite.and_then(|suite| {
+                        table
+                            .attach_keys(&kept)
+                            .into_iter()
+                            .find(|k| crate::circuit::ReattachRequest::verify(body, suite, k, req.seq))
+                            .map(|k| (suite, k))
+                    });
+                    match key {
+                        Some((suite, attach_key)) => table
+                            .accept_reattach(kept, epoch, req.seq, leg)
+                            .map(|old| (kept, old, suite, attach_key)),
+                        None => None,
+                    }
+                }
+                None => None,
+            }
+        };
+        let Some((kept, old, suite, attach_key)) = accepted else {
+            log::debug!("Reattach on circuit {} from {:?} refused", leg.circuit_id, leg.from_peer);
+            refuse().await;
+            return Ok(());
+        };
+        log::info!(
+            "Circuit {} reattached: now via {:?} (circuit {})",
+            kept.circuit_id,
+            leg.from_peer,
+            leg.circuit_id
+        );
+        // The leg it replaces may still be up (a hung relay further on).
+        if let Some(old) = old {
+            self.circuits.relay_queues.lock().await.remove(&(old.circuit_id, old.from_peer));
+            self.refuse_create(&old.from_peer, old.circuit_id).await;
+        }
+        let reply = crate::circuit::reattach_reply(suite, &attach_key, &req, &tarnet_api::ext::Ext::new());
+        let reply = CircuitCreatedMsg {
+            circuit_id: leg.circuit_id,
+            encrypted_reply: reply,
+        }
+        .to_wire()
+        .encode();
+        self.cache_created_reply(leg, create_hash, reply.clone()).await;
+        self.send_to_peer_critical(&leg.from_peer, &reply).await?;
+        // Our downstream died while we were detached: say so now.
+        if self.circuits.table.lock().await.take_owed_leg_lost(&kept) {
+            let _ = self
+                .send_endpoint_relay_cell(kept.from_peer, kept.circuit_id, RelayCellCommand::LegLost, &[])
+                .await;
+        }
+        // Our side of the circuit's streams resends what waited, now.
+        self.streams_restored(|k| *k == kept).await;
+        Ok(())
+    }
+
+    /// Free a layer we hold, by its kept key: on `Close`, or once its hold
+    /// time ran out. Tells both neighbours, so the keyless relays on either
+    /// side go too.
+    pub(super) async fn free_layer(&self, key: CircuitKey) {
+        let (action, live, reverse) = {
+            let mut table = self.circuits.table.lock().await;
+            let live = table.live_leg(&key).filter(|l| *l != key);
+            let upstream_live = table.live_leg(&key);
+            let action = table.remove(&key);
+            let mut reverse = None;
+            if let Some(CircuitAction::Forward { next_hop, next_circuit_id, crypto }) = &action {
+                let leg = CircuitKey { circuit_id: *next_circuit_id, from_peer: *next_hop };
+                let splice = crypto.as_ref().is_some_and(|c| c.splice.is_some());
+                if splice {
+                    // A rendezvous point frees both sides: the connection
+                    // they joined is over.
+                    let other_live = table.live_leg(&leg);
+                    table.remove(&leg);
+                    reverse = Some((leg, other_live));
+                } else if table.remove(&leg).is_some() {
+                    reverse = Some((leg, Some(leg)));
+                }
+            }
+            (action, upstream_live.map(|u| (u, live)), reverse)
+        };
+        if action.is_none() {
+            return;
+        }
+        log::debug!("Freeing circuit {} from {:?}", key.circuit_id, key.from_peer);
+        if let Some((upstream, alias)) = live {
+            self.refuse_create(&upstream.from_peer, upstream.circuit_id).await;
+            if let Some(a) = alias {
+                self.circuits.relay_queues.lock().await.remove(&(a.circuit_id, a.from_peer));
+            }
+        }
+        // The other side: its state is under its own kept key; DESTROY goes
+        // on its live leg, if it has one.
+        if let Some((other, other_live)) = reverse {
+            if let Some(down) = other_live {
+                self.refuse_create(&down.from_peer, down.circuit_id).await;
+                if down != other {
+                    self.circuits.relay_queues.lock().await.remove(&(down.circuit_id, down.from_peer));
+                }
+            }
+            self.forget_hop(other.circuit_id, other.from_peer).await;
+            self.endpoints.close_stream(other).await;
+            self.forget_circuit_side_state(other).await;
+        }
+        self.endpoints.close_stream(key).await;
+        self.forget_hop(key.circuit_id, key.from_peer).await;
+        self.forget_circuit_side_state(key).await;
+        self.circuits.created_replies.lock().await.remove(&key);
+    }
+
+    /// Per-circuit state beyond the table that a freed layer leaves behind:
+    /// intro registrations, rendezvous entries, pending routed CREATEs.
+    async fn forget_circuit_side_state(&self, key: CircuitKey) {
+        self.hidden.intro_registrations.lock().await.remove(&key);
+        self.hidden.rendezvous.lock().await.retain(|_, entry| {
+            !(entry.client_circuit_id == key.circuit_id && entry.client_from == key.from_peer)
+                && !(entry.service_circuit_id == Some(key.circuit_id) && entry.service_from == Some(key.from_peer))
+        });
+        self.circuits.relay_extend_pending.lock().await.retain(|id, _| *id != key);
+        self.circuits.routed_pending.lock().await.retain(|down, p| *down != key && p.upstream != key);
+    }
+
     async fn answer_create(&self, key: CircuitKey, req: &CreateRequest, create_hash: [u8; 32]) -> Result<()> {
         // An unknown or refused KEM gets DESTROY, like a refused pair, so
         // the initiator can try another.
@@ -1787,7 +1986,14 @@ impl Node {
         };
         let (shared, kem_ct) = kex_accept(algo, &req.eph_pk, suite.hash)?;
         let shared = Zeroizing::new(shared);
-        let reply_ext = tarnet_api::ext::Ext::new();
+        let mut reply_ext = tarnet_api::ext::Ext::new();
+        // The hold time we grant this layer once its upstream leg breaks.
+        let hold = crate::circuit::hold_secs(&req.ext)
+            .map(|secs| Duration::from_secs(secs as u64).min(HOLD_GRANT_MAX))
+            .unwrap_or(Duration::ZERO);
+        if !hold.is_zero() {
+            reply_ext.set(crate::circuit::EXT_HOLD_SECS, (hold.as_secs() as u32).to_be_bytes().to_vec());
+        }
         let raw = req.raw_transcript(&kem_ct, &reply_ext);
         let transcript = crate::circuit::transcript_hash(crate::circuit::CREATE_TRANSCRIPT, &raw);
         let hop_keys = HopKey::derive(suite, &shared, &transcript);
@@ -1812,6 +2018,9 @@ impl Node {
                 crypto: Some(HopCrypto::new(hop_keys.forward.clone(), CryptoOp::Decrypt)),
             },
         );
+        if !hold.is_zero() {
+            table.register_layer(key, suite, hop_keys.forward.attach_id_key(), hold);
+        }
         drop(table);
         drop(outbound);
         drop(reserved);
@@ -1857,18 +2066,36 @@ impl Node {
     /// doesn't hold state forever.
     pub(super) async fn expire_idle_relay_entries(&self, max_idle: Duration) {
         let now = Instant::now();
-        let idle = {
+        let (idle, expired) = {
             let mut table = self.circuits.table.lock().await;
             table.prune_repair_caches(now);
-            table.idle_entries(max_idle)
+            let expired = table.detached_to_free(now, Duration::ZERO, MAX_DETACHED, MAX_DETACHED_PER_PEER);
+            (table.idle_entries(max_idle), expired)
         };
+        // Detached layers whose hold ran out, or over a cap.
+        for key in expired {
+            log::debug!("Detached circuit {} from {:?} not reattached, freeing", key.circuit_id, key.from_peer);
+            self.free_layer(key).await;
+        }
         for circuit in self.circuits.outbound.lock().await.values_mut() {
             circuit.sent.prune(now);
             circuit.assembler.prune_completed(now);
         }
         for key in idle {
             // Tearing down one direction of a pair removes the other too.
-            if self.circuits.table.lock().await.lookup(&key).is_none() {
+            let held = {
+                let table = self.circuits.table.lock().await;
+                if table.lookup(&key).is_none() {
+                    continue;
+                }
+                table.layer_of(&key)
+            };
+            // A layer held for repair that nothing used for this long: its
+            // initiator is gone. Free it by its kept key (its live leg may
+            // differ, so a DESTROY on the kept key wouldn't match it).
+            if let Some(layer) = held {
+                log::debug!("Held circuit {} from {:?} idle, freeing", layer.circuit_id, layer.from_peer);
+                self.free_layer(layer).await;
                 continue;
             }
             log::debug!(
@@ -1965,20 +2192,104 @@ impl Node {
     }
 
     /// Handle CircuitDestroy — teardown a circuit hop.
+    ///
+    /// DESTROY isn't authenticated, so a layer we hold never ends on one
+    /// (`docs/spec/multipath.md`): from upstream it detaches the layer to
+    /// wait for a reattach, from a waypoint's downstream side it makes the
+    /// waypoint the circuit's end again. Keyless entries go as before. On
+    /// our own circuit's first leg it starts a repair.
     pub(super) async fn handle_circuit_destroy(&self, from: PeerId, payload: &[u8]) -> Result<()> {
         let msg = CircuitDestroyMsg::from_bytes(payload)?;
-        let key = CircuitKey {
+        let leg = CircuitKey {
             circuit_id: msg.circuit_id,
             from_peer: from,
         };
+
+        enum Held {
+            Detached(CircuitKey),
+            DownstreamLost(CircuitKey),
+            Ignore,
+            NotHeld,
+        }
+        let held = {
+            let mut table = self.circuits.table.lock().await;
+            let kept = table.resolve(&leg);
+            match table.lookup(&kept) {
+                Some(_) if table.reattachable(&kept) => {
+                    if table.live_leg(&kept) == Some(leg) {
+                        table.detach(kept);
+                        Held::Detached(kept)
+                    } else {
+                        // A leg a reattach replaced, or a repeat.
+                        Held::Ignore
+                    }
+                }
+                Some(CircuitAction::Forward { next_hop, next_circuit_id, crypto: Some(c) })
+                    if c.op == CryptoOp::Encrypt =>
+                {
+                    let up = CircuitKey { circuit_id: *next_circuit_id, from_peer: *next_hop };
+                    let points_back = matches!(table.lookup(&up), Some(CircuitAction::Forward { next_hop, next_circuit_id, .. })
+                        if *next_hop == leg.from_peer && *next_circuit_id == leg.circuit_id);
+                    if points_back && table.reattachable(&up) && table.make_end(&up).is_some() {
+                        Held::DownstreamLost(up)
+                    } else {
+                        Held::NotHeld
+                    }
+                }
+                _ => Held::NotHeld,
+            }
+        };
+        match held {
+            Held::Detached(kept) => {
+                log::debug!(
+                    "Circuit {} lost its upstream leg (DESTROY from {:?}), detached",
+                    kept.circuit_id,
+                    from
+                );
+                self.circuits.relay_queues.lock().await.remove(&(leg.circuit_id, leg.from_peer));
+                return Ok(());
+            }
+            Held::DownstreamLost(up) => {
+                log::debug!("Circuit {} lost its downstream leg (DESTROY from {:?})", up.circuit_id, from);
+                self.circuits.relay_queues.lock().await.remove(&(leg.circuit_id, leg.from_peer));
+                self.circuits.relay_extend_pending.lock().await.remove(&leg);
+                if self.circuits.table.lock().await.leg_lost_now(&up) {
+                    let _ = self
+                        .send_endpoint_relay_cell(up.from_peer, up.circuit_id, RelayCellCommand::LegLost, &[])
+                        .await;
+                }
+                return Ok(());
+            }
+            Held::Ignore => return Ok(()),
+            Held::NotHeld => {}
+        }
+
+        // Our own circuit: the map key and first hop name it; the DESTROY
+        // came on its live leg.
+        let key = self.circuits.table.lock().await.resolve(&leg);
+        {
+            let mut outbound = self.circuits.outbound.lock().await;
+            if let Some(circuit) = outbound
+                .get_mut(&key.circuit_id)
+                .filter(|c| c.first_hop == key.from_peer && c.leg() == (from, msg.circuit_id))
+            {
+                if circuit.repairable() {
+                    circuit.broken.get_or_insert(Instant::now());
+                    drop(outbound);
+                    log::debug!("Circuit {} lost its first leg (DESTROY from {:?}), repairing", key.circuit_id, from);
+                    self.start_circuit_repair(key.circuit_id, crate::circuit::Break::Segment(0));
+                    return Ok(());
+                }
+            }
+        }
 
         let local_attempt = self
             .circuits
             .outbound
             .lock()
             .await
-            .get(&msg.circuit_id)
-            .is_some_and(|c| c.first_hop == from)
+            .get(&key.circuit_id)
+            .is_some_and(|c| c.first_hop == key.from_peer)
             || self
                 .circuits
                 .pending_create_peers
@@ -1989,7 +2300,7 @@ impl Node {
 
         let action = {
             let mut table = self.circuits.table.lock().await;
-            let action = table.remove(&key);
+            let action = table.remove(&leg);
             if let Some(CircuitAction::Forward {
                 next_hop,
                 next_circuit_id,
@@ -2039,10 +2350,10 @@ impl Node {
             // an outbound circuit or its application's receive channel.
             let mut outbound = self.circuits.outbound.lock().await;
             let owns_outbound = outbound
-                .get(&msg.circuit_id)
-                .is_some_and(|c| c.first_hop == from);
+                .get(&key.circuit_id)
+                .is_some_and(|c| c.first_hop == key.from_peer && c.leg() == (from, msg.circuit_id));
             if owns_outbound {
-                outbound.remove(&msg.circuit_id);
+                outbound.remove(&key.circuit_id);
             }
             drop(outbound);
             let mut pending = self.circuits.pending_create_peers.lock().await;
@@ -2072,15 +2383,15 @@ impl Node {
             .relay_extend_pending
             .lock()
             .await
-            .retain(|id, (peer, cid)| *id != key && !(*peer == from && *cid == msg.circuit_id));
+            .retain(|id, (peer, cid)| *id != leg && !(*peer == from && *cid == msg.circuit_id));
         self.circuits
             .routed_pending
             .lock()
             .await
-            .retain(|down, p| *down != key && p.upstream != key);
+            .retain(|down, p| *down != leg && p.upstream != leg);
         self.forget_hop(msg.circuit_id, from).await;
         // Clean up intro point registration if this circuit was an intro point.
-        self.hidden.intro_registrations.lock().await.remove(&key);
+        self.hidden.intro_registrations.lock().await.remove(&leg);
         // Clean up rendezvous entries where this circuit was a participant.
         self.hidden.rendezvous.lock().await.retain(|_, entry| {
             !(entry.client_circuit_id == msg.circuit_id && entry.client_from == from)
@@ -2382,14 +2693,19 @@ impl Node {
 
     /// Seal a cell at our layer of a circuit for its initiator, taking the
     /// next backward counter. `None` once the circuit is gone.
+    /// Seal a cell we send back on circuit `(circuit_id, from_peer)` (its
+    /// kept key) and encode it for its live leg. Returns the neighbour to
+    /// send it to; `None` without keys, or while the layer is detached.
     pub(super) async fn seal_backward(
         &self,
         circuit_id: u32,
         from_peer: PeerId,
         body: &[u8; CELL_BODY_SIZE],
-    ) -> Option<Vec<u8>> {
+    ) -> Option<(PeerId, Vec<u8>)> {
+        let live = self.circuits.table.lock().await.live_leg(&CircuitKey { circuit_id, from_peer })?;
         let mut map = self.circuits.hop_backward_keys.lock().await;
-        map.get_mut(&(circuit_id, from_peer))?.seal(circuit_id, body)
+        let encoded = map.get_mut(&(circuit_id, from_peer))?.seal(live.circuit_id, body)?;
+        Some((live.from_peer, encoded))
     }
 
     /// How long to wait for one EXTEND step: a floor, plus per built hop an
@@ -2462,7 +2778,8 @@ impl Node {
         first_hop: PeerId,
         waypoint: &PeerId,
         hints: &[PeerId],
-    ) -> Result<(HopKey, [u8; 32], tarnet_api::types::KemAlgo)> {
+        hold: Duration,
+    ) -> Result<(HopKey, [u8; 32], tarnet_api::types::KemAlgo, Option<Duration>)> {
         // Links the routed CREATE may cross, as far as our table can tell.
         let segment = self
             .routing_table
@@ -2477,7 +2794,8 @@ impl Node {
             // hello advertised: each retry tries the next candidate.
             let (suite, kem_algo) = candidates[(attempt - 1) % candidates.len()];
             let kex = KexOffer::new(kem_algo);
-            let request = CreateRequest::new(suite, kex.algo_byte(), kex.pubkey_bytes(), *waypoint, hints.to_vec());
+            let mut request = CreateRequest::new(suite, kex.algo_byte(), kex.pubkey_bytes(), *waypoint, hints.to_vec());
+            ask_hold(&mut request, hold);
             let extend_cell = RelayCell {
                 command: RelayCellCommand::Extend,
                 stream_id: 0,
@@ -2509,13 +2827,13 @@ impl Node {
                     );
                 }
                 Ok(Ok(data)) => {
-                    let (hop, transcript) = Self::complete_hop(suite, &kex, &request, &data)?;
+                    let (hop, transcript, granted) = Self::complete_hop(suite, &kex, &request, &data)?;
                     // Remember the candidate that worked, so the next build
                     // starts there instead of failing on the first again.
                     if attempt > 1 {
                         let _ = self.circuits.suite_fallback.lock().unwrap().upsert(*waypoint, skip + attempt - 1);
                     }
-                    return Ok((hop, transcript, kem_algo));
+                    return Ok((hop, transcript, kem_algo, granted));
                 }
                 Ok(Err(_)) => {
                     self.circuits.pending_extends.lock().await.remove(&circuit_id);
@@ -2541,16 +2859,20 @@ impl Node {
 
     /// Check a CREATED (or EXTENDED) reply against our request and derive
     /// the new layer. Fails unless the destination itself answered.
+    /// The new layer, its transcript, and the hold time it granted.
     fn complete_hop(
         suite: crate::suite::Choice,
         kex: &KexOffer,
         request: &CreateRequest,
         reply: &[u8],
-    ) -> Result<(HopKey, [u8; 32])> {
+    ) -> Result<(HopKey, [u8; 32], Option<Duration>)> {
         let reply = CreatedReply::from_bytes(reply)?;
         let transcript = reply.verify(request)?;
         let shared = Zeroizing::new(kex.complete(&reply.kem_ct, suite.hash)?);
-        Ok((HopKey::derive(suite, &shared, &transcript), transcript))
+        let hold = crate::circuit::hold_secs(&reply.ext)
+            .filter(|s| *s > 0)
+            .map(|s| Duration::from_secs(s as u64));
+        Ok((HopKey::derive(suite, &shared, &transcript), transcript, hold))
     }
 
     /// The pair for a layer at `waypoint`: the best our policy accepts from
@@ -2570,7 +2892,7 @@ impl Node {
     /// primitive we have a second of, so one refused primitive is skipped
     /// by the next try. Starts later in the list after recent failures
     /// there.
-    async fn hop_candidates(&self, waypoint: &PeerId) -> Vec<(crate::suite::Choice, tarnet_api::types::KemAlgo)> {
+    pub(super) async fn hop_candidates(&self, waypoint: &PeerId) -> Vec<(crate::suite::Choice, tarnet_api::types::KemAlgo)> {
         let policy = crate::suite::policy();
         let first = (self.hop_suite(waypoint).await, self.hop_kem(waypoint).await);
         let skip = self.circuits.suite_fallback.lock().unwrap().get(waypoint).copied().unwrap_or(0);
@@ -2644,7 +2966,7 @@ impl Node {
     }
 
     pub async fn build_circuit(&self, first_hop: PeerId, waypoints: Vec<PeerId>) -> Result<u32> {
-        self.build_circuit_hinted(first_hop, waypoints, &[]).await
+        self.build_circuit_hinted(first_hop, waypoints, &[], HOLD_REQUEST_DEFAULT).await
     }
 
     /// Hints for the CREATE to waypoint `i`: `target_hints` for the last one
@@ -2663,6 +2985,7 @@ impl Node {
         first_hop: PeerId,
         waypoints: Vec<PeerId>,
         target_hints: &[PeerId],
+        hold: Duration,
     ) -> Result<u32> {
         if waypoints.is_empty() {
             return Err(Error::Protocol("circuit waypoints are empty".into()));
@@ -2700,13 +3023,15 @@ impl Node {
         // the next one (see `hop_candidates`).
         let (suite, kem_algo) = self.hop_candidates(&waypoints[0]).await[0];
         let kex = KexOffer::new(kem_algo);
-        let request = CreateRequest::new(
+        let first_hints = self.waypoint_hints(&waypoints, 0, target_hints).await;
+        let mut request = CreateRequest::new(
             suite,
             kex.algo_byte(),
             kex.pubkey_bytes(),
             waypoints[0],
-            self.waypoint_hints(&waypoints, 0, target_hints).await,
+            first_hints.clone(),
         );
+        ask_hold(&mut request, hold);
         let create_payload = request.to_bytes();
 
         // Register pending extend before sending
@@ -2763,7 +3088,8 @@ impl Node {
 
         // Success keeps whatever candidate offset got us here (it expires
         // after 30 minutes, and the hello choice comes first again).
-        let (first_layer, first_transcript) = Self::complete_hop(suite, &kex, &request, &reply)?;
+        let (first_layer, first_transcript, first_hold) = Self::complete_hop(suite, &kex, &request, &reply)?;
+        let first_slot = crate::circuit::AttachSlot::of(&first_layer);
         hop_keys.push(first_layer);
         log::debug!("Circuit hop 1 ({:?}) established", waypoints[0]);
 
@@ -2779,6 +3105,9 @@ impl Node {
             );
             circuit.transcripts.push(first_transcript);
             circuit.rekey.kem = Some(kem_algo);
+            circuit.attach.push(first_slot);
+            circuit.hints.push(first_hints);
+            circuit.hold = first_hold;
             let managed = self.manage_circuit(circuit_id, circuit);
             self.circuits
                 .outbound
@@ -2795,14 +3124,18 @@ impl Node {
         // --- Each further waypoint: one EXTEND step ---
         for (i, waypoint) in waypoints.iter().enumerate().skip(1) {
             let hints = self.waypoint_hints(&waypoints, i, target_hints).await;
-            let (hop, transcript, kem) = self
-                .extend_step(circuit_id, first_hop, waypoint, &hints)
+            let (hop, transcript, kem, granted) = self
+                .extend_step(circuit_id, first_hop, waypoint, &hints, hold)
                 .await?;
             let hops_built = {
                 let mut circuits = self.circuits.outbound.lock().await;
                 let circuit = circuits
                     .get_mut(&circuit_id)
                     .ok_or_else(|| Error::Protocol("circuit gone during extension".into()))?;
+                circuit.attach.push(crate::circuit::AttachSlot::of(&hop));
+                circuit.hints.push(hints);
+                // The repair window is the shortest hold any layer granted.
+                circuit.hold = circuit.hold.zip(granted).map(|(a, b)| a.min(b));
                 circuit.layers.push(hop);
                 circuit.transcripts.push(transcript);
                 // Rekeys of the innermost layer use the KEM its peer took.
@@ -3196,8 +3529,13 @@ impl Node {
             || !self.routing_table.lock().await.is_complete()
             || !self.relay_hints(dest_peer).await.is_empty();
         loop {
+            let picks = if self.identity_is_hidden(&source.identity.service_id()).await {
+                RelayPicks::Uniform
+            } else {
+                RelayPicks::Stable
+            };
             let (waypoints, first_hops) =
-                self.plan_circuit_path(dest_peer, min_hops, connected).await;
+                self.plan_circuit_path(dest_peer, min_hops, connected, picks).await;
 
             // No route to try.
             if first_hops.is_empty() {
@@ -3265,9 +3603,24 @@ impl Node {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(200 << attempt)).await;
             }
+            let sid = source.identity.service_id();
+            let hidden = self.identity_is_hidden(&sid).await;
+            // The hold is in every CREATE, readable by each hop: a Hidden
+            // identity asks what everyone asks, so a custom value can't tag
+            // its circuits.
+            let hold = if hidden { HOLD_REQUEST_DEFAULT } else { self.identity_hold(&sid) };
             for first_hop in first_hops {
-                match self.build_circuit(*first_hop, waypoints.to_vec()).await {
+                match self.build_circuit_hinted(*first_hop, waypoints.to_vec(), &[], hold).await {
                     Ok(circuit_id) => {
+                        if let Some(c) = self.circuits.outbound.lock().await.get_mut(&circuit_id) {
+                            c.hidden = hidden;
+                        }
+                        // Relays that carried a build are working.
+                        if !hidden {
+                            for w in &waypoints[..waypoints.len().saturating_sub(1)] {
+                                self.record_relay_success(w);
+                            }
+                        }
                         failure = ConnectFailure::StreamFailed;
                         match self
                             .setup_circuit_connection(service_id, mode, port, circuit_id, source)
@@ -3314,6 +3667,7 @@ impl Node {
         dest: &PeerId,
         min_hops: usize,
         connected: &[PeerId],
+        picks: RelayPicks,
     ) -> (Vec<PeerId>, Vec<PeerId>) {
         // --- Choose waypoints ---
         let waypoints = if min_hops <= 1 {
@@ -3321,7 +3675,9 @@ impl Node {
         } else {
             // Never fewer hops than asked for: a circuit that quietly
             // skips waypoints gives its user less privacy than they chose.
-            let mut wps = self.pick_relays(min_hops - 1, &[*dest]).await;
+            // Public identities favour relays that stay up; Hidden ones pick
+            // uniformly, so nothing about them depends on traffic.
+            let mut wps = self.pick_relays(min_hops - 1, &[*dest], picks).await;
             if wps.len() < min_hops - 1 {
                 log::info!(
                     "plan_circuit_path: {} hops asked, only {} relays known",
@@ -3442,7 +3798,7 @@ impl Node {
         const MAX_TIMEOUT_MS: u64 = 4000;
         // Never retry before the message has had time to go out.
         let airtime_ms = {
-            let first_hop = self.circuits.outbound.lock().await.get(&circuit_id).map(|c| c.first_hop);
+            let first_hop = self.circuits.outbound.lock().await.get(&circuit_id).map(|c| c.leg().0);
             let link = match first_hop {
                 Some(p) => self.links.lock().await.get(&p).cloned(),
                 None => None,
@@ -3548,5 +3904,15 @@ impl Node {
         )
         .await
         .0
+    }
+}
+
+/// Ask the layer a CREATE sets up to hold it for `hold` once its upstream
+/// leg breaks (`docs/spec/multipath.md`, "Hold time").
+pub(super) fn ask_hold(request: &mut CreateRequest, hold: Duration) {
+    if !hold.is_zero() {
+        request
+            .ext
+            .set(crate::circuit::EXT_HOLD_SECS, (hold.as_secs().min(u32::MAX as u64) as u32).to_be_bytes().to_vec());
     }
 }
