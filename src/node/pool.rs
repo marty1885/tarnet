@@ -3,7 +3,7 @@
 //! (the publish/resolve logic) plus the local pool store and the active-claim
 //! registry that the lease-refresh timer drives. See memory `project_resource_pool.md`.
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use tarnet_api::service::{PoolClaim, PoolEndpoint, PoolKind, PoolRegisterOptions};
 use tarnet_api::types::ServiceId;
@@ -42,6 +42,7 @@ impl Node {
 
     /// Import a pool under a local name (persisted). Returns the pool root.
     pub async fn pool_join(&self, name: &str, kind: PoolKind) -> ServiceId {
+        let _publishing = self.pool_publish.lock().await;
         if let Some(db) = &self.db {
             match &kind {
                 PoolKind::Closed { key } => {
@@ -54,6 +55,7 @@ impl Node {
 
     /// Forget a pool by local name; also drops any active claims for it.
     pub async fn pool_leave(&self, name: &str) -> bool {
+        let _publishing = self.pool_publish.lock().await;
         if let Some(db) = &self.db {
             let _ = db.delete_pool(name);
         }
@@ -89,6 +91,7 @@ impl Node {
         opts: PoolRegisterOptions,
     ) -> Result<PoolClaim> {
         check_service_name(service)?;
+        let _publishing = self.pool_publish.lock().await;
         let root = self.require_pool_root(pool_name).await?;
         let keypair = self
             .pool_keypair(identity)
@@ -132,12 +135,12 @@ impl Node {
 
     /// Withdraw a claim: publish a tombstone and stop refreshing it.
     pub async fn pool_withdraw(&self, claim: &PoolClaim) -> Result<()> {
+        let _publishing = self.pool_publish.lock().await;
         let root = self.require_pool_root(&claim.pool).await?;
         let key = (claim.pool.clone(), claim.service.clone());
         // Out of the refresh set first, under the publish lock, so a
         // refresh can't publish a live claim with a sequence above the
         // tombstone's. Put back on failure.
-        let _publishing = self.pool_publish.lock().await;
         let held = self.pool_claims.lock().await.remove(&key);
         let identity_label = held.as_ref().and_then(|c| c.identity_label.clone());
         let withdrawn = async {
@@ -188,42 +191,50 @@ impl Node {
 
     /// Refresh all active pool claims (driven by the lease timer). Returns count refreshed.
     pub async fn refresh_pool_claims(&self) -> usize {
-        let claims: Vec<ActiveClaim> =
-            self.pool_claims.lock().await.values().cloned().collect();
+        let keys: Vec<_> = self.pool_claims.lock().await.keys().cloned().collect();
         let mut refreshed = 0;
-        // The catalog record outlives only `CATALOG_TTL_SECS`, so it is
-        // re-published with the claims, once per pool.
-        let mut catalogs: Vec<(String, ServiceId, Keypair)> = Vec::new();
-        for c in claims {
+        for key in keys {
+            let _publishing = self.pool_publish.lock().await;
+            let Some(c) = self.pool_claims.lock().await.get(&key).cloned() else {
+                continue;
+            };
             let Some(root) = self.pool_root_for(&c.pool).await else {
                 continue;
             };
             let Some(kp) = self.pool_keypair(c.identity_label.as_deref()).await else {
                 continue;
             };
-            let publishing = self.pool_publish.lock().await;
-            // Withdrawn since the snapshot: leave its tombstone standing.
-            let key = (c.pool.clone(), c.service.clone());
-            if !self.pool_claims.lock().await.contains_key(&key) {
-                continue;
-            }
             let published = pool::publish_claim(
                 self, &root, &kp, &c.service, &c.port, c.weight, c.meta.clone(), c.ttl_secs,
             )
             .await
             .is_ok();
-            drop(publishing);
             if published {
                 refreshed += 1;
             }
-            if !catalogs.iter().any(|(name, _, _)| *name == c.pool) {
-                catalogs.push((c.pool, root, kp));
-            }
-        }
-        for (name, root, kp) in catalogs {
-            self.republish_pool_catalog(&name, &root, &kp).await;
         }
         refreshed
+    }
+
+    pub(super) async fn refresh_pool_catalogs(&self) {
+        let pools: BTreeSet<_> =
+            self.pool_claims.lock().await.keys().map(|(pool, _)| pool.clone()).collect();
+        for name in pools {
+            let _publishing = self.pool_publish.lock().await;
+            let Some(root) = self.pool_root_for(&name).await else {
+                continue;
+            };
+            let identities: BTreeSet<_> = self.pool_claims.lock().await.values()
+                .filter(|claim| claim.pool == name)
+                .map(|claim| claim.identity_label.clone())
+                .collect();
+            for identity in identities {
+                if let Some(keypair) = self.pool_keypair(identity.as_deref()).await {
+                    self.republish_pool_catalog(&name, &root, &keypair).await;
+                    break;
+                }
+            }
+        }
     }
 
     /// (Re)publish this node's catalog contribution for the pool: the services it offers.

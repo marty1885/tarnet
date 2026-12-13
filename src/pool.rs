@@ -106,9 +106,9 @@ impl Default for PoolStore {
 
 /// Domain separator for the inner master signature that authenticates a record
 /// set to its namespace owner.
-const TNS_RECORD_DOMAIN: &[u8] = b"tarnet tns record v2";
+const TNS_RECORD_DOMAIN: &[u8] = b"tarnet tns record v3";
 /// Version byte for the authenticity bundle wire format.
-const TNS_BUNDLE_VERSION: u8 = 2;
+const TNS_BUNDLE_VERSION: u8 = 3;
 
 /// Location of one lane of a pool label: a name every member computes
 /// alone, so `H`. Each lane is its own location, as in TNS, so a location

@@ -312,6 +312,7 @@ const HIDDEN_SERVICE_CHECK_INTERVAL: std::ops::Range<Duration> =
 /// well under the claim TTL (default 45s) so a single missed refresh is tolerated
 /// while a crashed node's claims still expire promptly. See `project_resource_pool`.
 const POOL_CLAIM_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+const POOL_CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(45);
 
 
 /// Rendezvous point state entry.
@@ -810,17 +811,8 @@ pub struct Node {
     started_at: std::time::Instant,
     /// TNS resolution cache: avoids repeated DHT lookups for recently resolved names.
     tns_cache: Arc<Mutex<crate::tns::TnsCache>>,
-    /// In-memory working set of each owned zone's published records, keyed by
-    /// zone ServiceId then label (serialized TnsRecord set). The durable source
-    /// of truth a zone root is rebuilt and re-signed from on every change; the
-    /// single funnel for ALL publishers (user labels, hidden-service intro/peer)
-    /// so the rebuilt root always carries the whole zone. Hydrated lazily per
-    /// zone from the published local labels.
-    zone_published: Arc<
-        Mutex<
-            HashMap<tarnet_api::types::ServiceId, std::collections::BTreeMap<String, Vec<u8>>>,
-        >,
-    >,
+    /// Published label sets and withdrawal deadlines, loaded lazily per zone.
+    zone_published: Arc<Mutex<HashMap<tarnet_api::types::ServiceId, dht::PublishedZone>>>,
     pub(crate) zone_publication: Arc<Mutex<()>>,
     /// DHT records (key, signer) published for throwaway identities, so
     /// dropping one forgets them. They are never persisted.
@@ -1636,6 +1628,9 @@ impl Node {
             if n > 0 {
                 log::debug!("Refreshed {} pool claim(s)", n);
             }
+        });
+        self.spawn_periodic(POOL_CATALOG_REFRESH_INTERVAL, None, |node| async move {
+            node.refresh_pool_catalogs().await;
         });
 
         // Hidden service maintenance: periodically ensure all Hidden identities
@@ -4403,6 +4398,7 @@ mod recertify_tests {
         let ttl = std::time::Duration::from_secs(60);
         let records = crate::dht::VerifiedRecord::new_zone_descriptors(&moved, 2, ttl, &old);
         let archive = records.iter().find(|r| r.record().record_type == crate::types::RecordType::CertArchive).unwrap();
+        assert!(archive.record().remaining_ttl() > crate::dht::MIN_CERT_ARCHIVE_TTL - Duration::from_secs(1));
         let certs = crate::identity::CertStore::new();
         certs.insert(&c.bytes).unwrap();
         assert!(crate::dht::VerifiedRecord::verify_incoming(archive.record().clone(), &certs).is_ok());

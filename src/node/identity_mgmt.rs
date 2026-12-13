@@ -764,7 +764,7 @@ mod lifecycle_tests {
         let gsid = ghost.identity.service_id();
         db.label_set(&tarnet_api::types::encode_base32(gsid.as_bytes()), "www", &[], true)
             .unwrap();
-        db.set_tns_tombstone(&gsid, "old", true).unwrap();
+        db.set_tns_tombstone(&gsid, "old", Some(u64::MAX)).unwrap();
         node.dht_put_signed_content_as(&ghost, b"orphan", 600).await.unwrap();
         // ... and live state that must survive.
         node.dht_put_signed_content(b"default's", 600).await.unwrap();

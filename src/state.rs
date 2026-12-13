@@ -283,13 +283,13 @@ impl StateDb {
         &self,
         sid: &tarnet_api::types::ServiceId,
         label: &str,
-        retired: bool,
+        refresh_until: Option<u64>,
     ) -> Result<()> {
         let key = [sid.as_bytes().as_slice(), label.as_bytes()].concat();
         self.write(|tx| {
             let mut t = tx.open_table(TNS_TOMBSTONES).map_err(db_err)?;
-            if retired {
-                t.insert(key.as_slice(), [].as_slice()).map_err(db_err)?;
+            if let Some(refresh_until) = refresh_until {
+                t.insert(key.as_slice(), refresh_until.to_be_bytes().as_slice()).map_err(db_err)?;
             } else {
                 t.remove(key.as_slice()).map_err(db_err)?;
             }
@@ -397,11 +397,14 @@ impl StateDb {
         })
     }
 
-    pub(crate) fn tns_tombstones(&self, sid: &tarnet_api::types::ServiceId) -> Result<Vec<String>> {
+    pub(crate) fn tns_tombstones(&self, sid: &tarnet_api::types::ServiceId) -> Result<Vec<(String, Option<u64>)>> {
         self.read(TNS_TOMBSTONES, |t| {
             Ok(prefix_rows(t, sid.as_bytes())?
                 .into_iter()
-                .filter_map(|(k, _)| String::from_utf8(k[32..].to_vec()).ok())
+                .filter_map(|(k, v)| {
+                    let label = String::from_utf8(k[32..].to_vec()).ok()?;
+                    Some((label, v.as_slice().try_into().ok().map(u64::from_be_bytes)))
+                })
                 .collect())
         })
     }

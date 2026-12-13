@@ -275,10 +275,16 @@ impl CircuitEnd {
     }
 }
 
+struct PublishedCertificate {
+    id: [u8; 32],
+    descriptor_at: Instant,
+    archives_at: Option<Instant>,
+}
+
 pub(crate) struct CertFetchState {
     /// When each of our identities last published its certificate, and
     /// which one.
-    published: tokio::sync::Mutex<HashMap<tarnet_api::types::ServiceId, ([u8; 32], Instant)>>,
+    published: tokio::sync::Mutex<HashMap<tarnet_api::types::ServiceId, PublishedCertificate>>,
     permits: Arc<Semaphore>,
     failed: StdMutex<crate::bounded::BoundedMap<RootedRef, ()>>,
     /// Replaced certificates a DHT archive search recently failed to find.
@@ -437,10 +443,12 @@ impl Node {
             return;
         }
         let (_, sequence) = self.zone_signing_snapshot(&sid).await;
-        let replaced = self.replaced_certs(&sid).await;
-        let descriptor = crate::dht::VerifiedRecord::new_zone_descriptors(kp, sequence, ttl, &replaced);
+        let replaced = self.cert_archives_due(kp).await;
+        let descriptor = crate::dht::VerifiedRecord::new_zone_descriptors(
+            kp, sequence, ttl, replaced.as_deref().unwrap_or_default(),
+        );
         match self.dht_publish_tns_batch(&sid, descriptor).await {
-            Ok(()) => self.note_cert_published(kp).await,
+            Ok(()) => self.note_cert_published(kp, replaced.is_some()).await,
             Err(e) => log::debug!("publishing the certificate of {:?} failed: {}", sid, e),
         }
     }
@@ -458,24 +466,45 @@ impl Node {
             .lock()
             .await
             .get(&kp.identity.service_id())
-            .is_some_and(|(id, at)| *id == cert.id() && at.elapsed() < ttl / 2)
+            .is_some_and(|last| last.id == cert.id() && last.descriptor_at.elapsed() < ttl / 2)
     }
 
     /// Record that `kp`'s current certificate was just published. Not while
     /// isolated: the descriptor then went no further than our own store, and
     /// counting it would keep the certificate off the network for half a
     /// record lifetime after the first link comes up.
-    pub(crate) async fn note_cert_published(&self, kp: &crate::identity::Keypair) {
+    pub(crate) async fn note_cert_published(&self, kp: &crate::identity::Keypair, sent_archives: bool) {
         if self.links.lock().await.is_empty() {
             return;
         }
         if let Some(cert) = kp.identity.signing.cert() {
-            self.cert_fetch
-                .published
-                .lock()
-                .await
-                .insert(kp.identity.service_id(), (cert.id(), Instant::now()));
+            let mut published = self.cert_fetch.published.lock().await;
+            let sid = kp.identity.service_id();
+            let id = cert.id();
+            let now = Instant::now();
+            let archives_at = if sent_archives {
+                Some(now)
+            } else {
+                published.get(&sid).filter(|last| last.id == id).and_then(|last| last.archives_at)
+            };
+            published.insert(sid, PublishedCertificate { id, descriptor_at: now, archives_at });
         }
+    }
+
+    /// Archives change on certificate rotation. Between rotations, renew
+    /// them on the first descriptor publication after a third of their TTL.
+    pub(crate) async fn cert_archives_due(&self, kp: &crate::identity::Keypair) -> Option<Vec<Vec<u8>>> {
+        let cert = kp.identity.signing.cert()?;
+        let sid = kp.identity.service_id();
+        let ttl = self.record_ttl().max(crate::dht::MIN_CERT_ARCHIVE_TTL);
+        let fresh = self.cert_fetch.published.lock().await.get(&sid).is_some_and(|last| {
+            last.id == cert.id()
+                && last.archives_at.is_some_and(|at| at.elapsed() < ttl / 3)
+        });
+        if fresh {
+            return None;
+        }
+        Some(self.replaced_certs(&sid).await)
     }
 
     /// Certificates identity `sid` replaced, to publish beside its

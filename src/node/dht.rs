@@ -1,6 +1,18 @@
 use super::*;
 use crate::dht::VerifiedRecord;
 use crate::types::ContentHandle;
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+pub(super) struct PublishedZone {
+    labels: BTreeMap<String, Vec<u8>>,
+    withdrawal_deadlines: BTreeMap<String, u64>,
+}
+
+fn withdrawal_deadline() -> u64 {
+    crate::dht::unix_secs() + u64::from(crate::tns::publication::MAX_TTL)
+        + crate::tns::publication::CLOCK_SKEW
+}
 
 /// What launching DHT walks needs.
 #[derive(Clone)]
@@ -961,7 +973,8 @@ impl Node {
                 RecordType::Hello
                 | RecordType::ZoneRoot
                 | RecordType::ZoneKey
-                | RecordType::TnsLabel => false,
+                | RecordType::TnsLabel
+                | RecordType::CertArchive => false,
                 RecordType::Content => true,
                 _ => signers.contains(&r.signer),
             })
@@ -1147,12 +1160,19 @@ impl Node {
         sid: &tarnet_api::types::ServiceId,
         label: &str,
         retired: bool,
-    ) -> Result<()> {
-        // A throwaway's intent dies with it: nothing of it reaches disk.
+    ) -> Result<bool> {
+        let mut zones = self.zone_published.lock().await;
+        let zone = self.zone_working_set(&mut zones, sid).await;
+        let deadline = if retired {
+            Some(*zone.withdrawal_deadlines.entry(label.to_owned()).or_insert_with(withdrawal_deadline))
+        } else {
+            zone.withdrawal_deadlines.remove(label);
+            None
+        };
         if let Some(db) = self.db_for(sid).await {
-            db.set_tns_tombstone(sid, label, retired)?;
+            db.set_tns_tombstone(sid, label, deadline)?;
         }
-        Ok(())
+        Ok(deadline.is_some_and(|end| end >= crate::dht::unix_secs()))
     }
 
     /// The database for state bound to identity `sid`: none for a throwaway
@@ -1205,7 +1225,7 @@ impl Node {
         records: Option<Vec<u8>>,
     ) -> Option<Option<Vec<u8>>> {
         let mut map = self.zone_published.lock().await;
-        let entry = self.zone_working_set(&mut map, zone_sid).await;
+        let entry = &mut self.zone_working_set(&mut map, zone_sid).await.labels;
         let previous = match records {
             Some(blob) => entry.insert(label.to_string(), blob),
             None => {
@@ -1232,12 +1252,12 @@ impl Node {
             return;
         };
         let tombstone = crate::tns::serialize_record_set(&[]);
-        if entry.get(label).map(Vec::as_slice) != Some(applied.unwrap_or(&tombstone)) {
+        if entry.labels.get(label).map(Vec::as_slice) != Some(applied.unwrap_or(&tombstone)) {
             return;
         }
         match previous {
-            Some(blob) => entry.insert(label.to_string(), blob),
-            None => entry.remove(label),
+            Some(blob) => entry.labels.insert(label.to_string(), blob),
+            None => entry.labels.remove(label),
         };
     }
 
@@ -1262,7 +1282,7 @@ impl Node {
             }
         }
         let map = self.zone_published.lock().await;
-        let set = map.get(zone_sid)?.get(label)?;
+        let set = map.get(zone_sid)?.labels.get(label)?;
         crate::tns::deserialize_record_set(set).ok()
     }
 
@@ -1278,9 +1298,14 @@ impl Node {
     pub(crate) async fn zone_signing_snapshot(
         &self,
         zone_sid: &tarnet_api::types::ServiceId,
-    ) -> (std::collections::BTreeMap<String, Vec<u8>>, u64) {
+    ) -> (BTreeMap<String, Vec<u8>>, u64) {
         let mut map = self.zone_published.lock().await;
-        let snapshot = self.zone_working_set(&mut map, zone_sid).await.clone();
+        let zone = self.zone_working_set(&mut map, zone_sid).await;
+        let now = crate::dht::unix_secs();
+        let snapshot = zone.labels.iter()
+            .filter(|(label, _)| zone.withdrawal_deadlines.get(*label).is_none_or(|end| *end >= now))
+            .map(|(label, set)| (label.clone(), set.clone()))
+            .collect();
         let sequence = self.sequence_for(zone_sid, self.held_zone_sequence(zone_sid).await).await;
         (snapshot, sequence)
     }
@@ -1292,7 +1317,7 @@ impl Node {
         label: &str,
     ) -> Option<Vec<u8>> {
         let mut map = self.zone_published.lock().await;
-        self.zone_working_set(&mut map, zone_sid).await.get(label).cloned()
+        self.zone_working_set(&mut map, zone_sid).await.labels.get(label).cloned()
     }
 
     /// Snapshot one label and allocate its publication sequence under the same lock.
@@ -1302,7 +1327,7 @@ impl Node {
         label: &str,
     ) -> (Option<Vec<u8>>, u64) {
         let mut map = self.zone_published.lock().await;
-        let snapshot = self.zone_working_set(&mut map, zone_sid).await.get(label).cloned();
+        let snapshot = self.zone_working_set(&mut map, zone_sid).await.labels.get(label).cloned();
         let sequence = self.sequence_for(zone_sid, self.held_zone_sequence(zone_sid).await).await;
         (snapshot, sequence)
     }
@@ -1311,9 +1336,9 @@ impl Node {
     /// loaded from the published local labels if not yet held.
     async fn zone_working_set<'a>(
         &self,
-        map: &'a mut HashMap<tarnet_api::types::ServiceId, std::collections::BTreeMap<String, Vec<u8>>>,
+        map: &'a mut HashMap<tarnet_api::types::ServiceId, PublishedZone>,
         zone_sid: &tarnet_api::types::ServiceId,
-    ) -> &'a mut std::collections::BTreeMap<String, Vec<u8>> {
+    ) -> &'a mut PublishedZone {
         if !map.contains_key(zone_sid) {
             let loaded = self.published_labels(zone_sid).await;
             map.insert(*zone_sid, loaded);
@@ -1339,8 +1364,8 @@ impl Node {
     async fn published_labels(
         &self,
         zone_sid: &tarnet_api::types::ServiceId,
-    ) -> std::collections::BTreeMap<String, Vec<u8>> {
-        let mut out = std::collections::BTreeMap::new();
+    ) -> PublishedZone {
+        let mut out = PublishedZone::default();
         let Some(db) = &self.db else {
             return out;
         };
@@ -1353,11 +1378,19 @@ impl Node {
                     .iter()
                     .filter_map(|b| crate::tns::tns_record_from_bytes(b).ok().map(|(r, _)| r))
                     .collect();
-                out.insert(label, crate::tns::serialize_record_set(&records));
+                out.labels.insert(label, crate::tns::serialize_record_set(&records));
             }
         }
-        for label in db.tns_tombstones(zone_sid).unwrap_or_default() {
-            out.insert(label, crate::tns::serialize_record_set(&[]));
+        for (label, deadline) in db.tns_tombstones(zone_sid).unwrap_or_default() {
+            let deadline = deadline.unwrap_or_else(|| {
+                let end = withdrawal_deadline();
+                if let Err(error) = db.set_tns_tombstone(zone_sid, &label, Some(end)) {
+                    log::warn!("Could not save TNS withdrawal deadline: {error}");
+                }
+                end
+            });
+            out.labels.insert(label.clone(), crate::tns::serialize_record_set(&[]));
+            out.withdrawal_deadlines.insert(label, deadline);
         }
         out
     }

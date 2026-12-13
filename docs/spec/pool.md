@@ -38,10 +38,10 @@ it. All four lanes are written even when the policy's lists make two lanes
 share a pair, so no lane a reader searches is empty.
 
 ```
-bundle = version(u8) = 2 || algo(u8) || pk_len(u32) || author_bundle ||
+bundle = version(u8) = 3 || algo(u8) || pk_len(u32) || author_bundle ||
          sequence(u64) || expires_at(u64) || recs_len(u32) || records || ext ||
          sig_len(u32) || signature
-signed = "tarnet tns record v2" || pool_root(32) || len(label)(u16) || label ||
+signed = "tarnet tns record v3" || pool_root(32) || len(label)(u16) || label ||
          sequence(u64) || expires_at(u64) || recs_len(u32) || records || ext
 ```
 
@@ -118,7 +118,7 @@ once.
 
 1. For each, `unseal`: parse `hash || cipher || salt || aead`, refuse a pair
    its policy refuses, derive `key` as above, open the AEAD with `AAD`.
-2. Parse the bundle (version must be 2) and verify `signature` over `signed`
+2. Parse the bundle (version must be 3) and verify `signature` over `signed`
    with the author's key; a rooted author's certificate is fetched first if
    unknown. No owner check: any author verifies.
 3. **Deduplicate by author:** for each author ServiceId keep only the set

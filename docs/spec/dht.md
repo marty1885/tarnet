@@ -315,7 +315,7 @@ protocol marker for a direct identity or the certificate for a rooted one
 (inline when the record fits in one message, else a certificate pointer;
 see [TNS](tns.md), "Identity key discovery"),
 and independent encrypted `TnsLabel` candidates (type 5). Legacy zone roots (type 3) are rejected.
-A rooted identity also publishes, with its descriptor, a `CertArchive`
+A rooted identity also publishes, with its descriptor after rotation, a `CertArchive`
 record (type 6) for each certificate it replaced (its newest 8), so
 signatures made under them can still be checked ([identity](identity.md),
 "Replaced certificates"). It lives at
@@ -326,7 +326,9 @@ signer's own). A storage node holds at most 32 per signer
 (`STORE_MAX_ARCHIVED_CERTS`, four times the 8 an owner publishes, so a later
 release can keep more history and today's nodes store it); it is signed by the identity
 under its current certificate, mutable by sequence like the descriptor,
-and capped at the TNS lifetime. A label has four separately
+and capped at the maximum TNS lifetime. The publisher gives archives at
+least 30 minutes to live and renews them on the first descriptor publication
+after a third of that lifetime. A label has four separately
 addressed lanes and the TTL its publisher chose (10 minutes by default, 1 minute to 6 hours). Its outer sequence is zero and its signer
 slot identifies immutable ciphertext, not an identity. The admission gate checks
 the blinded ECC key's location, candidate digest, size-weighted hash puzzle,

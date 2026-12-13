@@ -35,9 +35,11 @@ pub const READ_MAX_VALUE_BYTES: usize = 160 * 1024;
 /// The value of a direct identity's ZoneKey descriptor. A rooted identity's
 /// descriptor carries its certificate instead.
 pub const KEY_MARKER: &[u8] = b"tarnet tns public key v3";
-/// Envelope version. From 5 the sealed blob is
+/// Outer envelope version. From 5 the sealed blob is
 /// `hash(u16) || cipher(u16) || salt(32) || aead`, naming its pair.
 const VERSION: u8 = 5;
+/// Signed plaintext format with 32-bit record framing and field lengths.
+const RECORDS_VERSION: u8 = 6;
 const WORK_HEADER: usize = 1 + 8;
 const PAIR_LEN: usize = 4;
 const SALT_LEN: usize = 32;
@@ -45,7 +47,7 @@ const MIN_BLOB: usize = PAIR_LEN + SALT_LEN + 16;
 /// Associated-data prefix of the lane seal.
 const SEAL_AAD: &[u8] = b"tarnet tns envelope v5";
 const WORK_BASE_BITS: u32 = 14;
-const INNER_DOMAIN: &[u8] = b"tarnet tns label records v5\0";
+const INNER_DOMAIN: &[u8] = b"tarnet tns label records v6\0";
 /// How far past its signed expiry a candidate is still accepted, for
 /// clocks that disagree.
 pub const CLOCK_SKEW: u64 = 300;
@@ -333,7 +335,7 @@ fn build_expiring(
     let sig = owner
         .identity
         .sign(&inner_message(&sid, label, lane, sequence, expires_at, set, &tarnet_api::ext::Ext::new()));
-    let mut plaintext = vec![VERSION, owner.identity.signing_algo() as u8];
+    let mut plaintext = vec![RECORDS_VERSION, owner.identity.signing_algo() as u8];
     crate::codec::write_vec(&mut plaintext, &pk);
     plaintext.extend_from_slice(&sequence.to_be_bytes());
     plaintext.extend_from_slice(&expires_at.to_be_bytes());
@@ -470,7 +472,7 @@ fn open_inner(
     }
     let pt = open_lane(sid, label, lane, &q, blob(&record.value)?)?;
     let mut r = crate::codec::Reader::new(&pt);
-    if r.read_u8().ok()? != VERSION {
+    if r.read_u8().ok()? != RECORDS_VERSION {
         return None;
     }
     let algo = r.read_u8().ok()?;

@@ -1002,7 +1002,8 @@ async fn publish_label_snapshot(
     // The descriptor carries the certificate: once it is out, labels
     // published soon after need not repeat it.
     let descriptor = descriptor && !node.cert_recently_published(owner).await;
-    let replaced = if descriptor { node.replaced_certs(&owner.identity.service_id()).await } else { Vec::new() };
+    let replaced = if descriptor { node.cert_archives_due(owner).await } else { None };
+    let sent_archives = replaced.is_some();
     let ttl = node.record_ttl();
     // Mining and private signing do not block the async executor. Bound the
     // job to one label's four candidates; the zone map stays local.
@@ -1012,7 +1013,9 @@ async fn publish_label_snapshot(
         tokio::task::spawn_blocking(move || -> Result<Vec<crate::dht::VerifiedRecord>> {
             let mut records = Vec::new();
             if descriptor {
-                records.extend(crate::dht::VerifiedRecord::new_zone_descriptors(&signer, sequence, ttl, &replaced));
+                records.extend(crate::dht::VerifiedRecord::new_zone_descriptors(
+                    &signer, sequence, ttl, replaced.as_deref().unwrap_or_default(),
+                ));
             }
             for lane in 0..publication::LANES {
                 records.push(publication::build(&signer, &label, lane, sequence, &set, ttl)?);
@@ -1024,13 +1027,13 @@ async fn publish_label_snapshot(
     node.dht_publish_tns_batch(&owner.identity.service_id(), records)
         .await?;
     if descriptor {
-        node.note_cert_published(owner).await;
+        node.note_cert_published(owner, sent_archives).await;
     }
     Ok(())
 }
 
 /// Refresh the local working set as independent label publications, including
-/// persistent tombstones. No uploaded object contains the whole zone.
+/// withdrawals whose previous values could still be live.
 pub async fn refresh_zone(node: &Node, zone_keypair: &Keypair) -> Result<()> {
     refresh_zone_except(node, zone_keypair, None).await
 }
@@ -1046,11 +1049,13 @@ pub(crate) async fn refresh_zone_except(node: &Node, zone_keypair: &Keypair, ski
     // out there is fresh. A throwaway's is small and always refreshed.
     let mut result = Ok(());
     if !node.cert_recently_published(zone_keypair).await {
-        let replaced = node.replaced_certs(&sid).await;
-        let descriptor = crate::dht::VerifiedRecord::new_zone_descriptors(zone_keypair, sequence, node.record_ttl(), &replaced);
+        let replaced = node.cert_archives_due(zone_keypair).await;
+        let descriptor = crate::dht::VerifiedRecord::new_zone_descriptors(
+            zone_keypair, sequence, node.record_ttl(), replaced.as_deref().unwrap_or_default(),
+        );
         result = node.dht_publish_tns_batch(&sid, descriptor).await;
         if result.is_ok() {
-            node.note_cert_published(zone_keypair).await;
+            node.note_cert_published(zone_keypair, replaced.is_some()).await;
         }
     }
     for (label, set) in map {
@@ -1118,13 +1123,9 @@ pub(crate) async fn set_zone_label(
     let _guard = node.zone_publication.lock().await;
     let sid = zone_keypair.identity.service_id();
     let Some(previous) = node.zone_published_update(&sid, label, set.clone()).await else {
-        // A previous publication may have succeeded while its durable intent
-        // write failed. Retrying withdrawal must retry that write as well.
-        if set.is_none() {
-            let (current, _) = node.zone_label_signing_snapshot(&sid, label).await;
-            if current.is_some() {
-                node.persist_zone_tombstone(&sid, label, true).await?;
-            }
+        // A publication can succeed before its durable intent is saved.
+        if node.zone_label_current(&sid, label).await.is_some() {
+            node.persist_zone_tombstone(&sid, label, set.is_none()).await?;
         }
         return Ok(false);
     };
@@ -1156,7 +1157,9 @@ pub(crate) async fn retire_zone_label(
     if current.is_none() {
         return Ok(());
     }
-    node.persist_zone_tombstone(&sid, label, true).await?;
+    if !node.persist_zone_tombstone(&sid, label, true).await? {
+        return Ok(());
+    }
     publish_label_snapshot(
         node,
         zone_keypair,
@@ -1306,10 +1309,13 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("tns-retire-{}.redb", rand::random::<u64>()));
         let db = std::sync::Arc::new(crate::state::StateDb::open(&path).unwrap());
-        let owner = Keypair::generate_throwaway();
+        let owner = Keypair::generate_light_identity();
         let sid = owner.identity.service_id();
+        db.save_identity(&crate::state::PersistedIdentity::from_keypair(
+            "default", &owner, tarnet_api::types::PrivacyLevel::Public, 1, true,
+        )).unwrap();
         let node = Node::with_db(
-            Keypair::generate_light_identity(),
+            owner.clone(),
             db.clone(),
             crate::state::StorageLimits::default(),
         );
@@ -1325,15 +1331,31 @@ mod tests {
             .await
             .unwrap();
         unpublish(&node, &owner, "ssh").await.unwrap();
-        assert_eq!(db.tns_tombstones(&sid).unwrap(), vec!["ssh"]);
+        let withdrawals = db.tns_tombstones(&sid).unwrap();
+        assert_eq!(withdrawals.len(), 1);
+        assert_eq!(withdrawals[0].0, "ssh");
+        assert!(withdrawals[0].1.unwrap() > crate::dht::unix_secs());
+        unpublish(&node, &owner, "ssh").await.unwrap();
+        assert_eq!(db.tns_tombstones(&sid).unwrap(), withdrawals);
         drop(node);
         let restarted = Node::with_db(
-            Keypair::generate_light_identity(),
+            owner.clone(),
             db.clone(),
             crate::state::StorageLimits::default(),
         );
         refresh_zone(&restarted, &owner).await.unwrap();
         assert!(held_label(&restarted, &owner, "ssh").await.is_empty());
+        let (snapshot, _) = restarted.zone_signing_snapshot(&sid).await;
+        assert!(snapshot.contains_key("ssh"));
+        drop(restarted);
+        db.set_tns_tombstone(&sid, "ssh", Some(0)).unwrap();
+        let restarted = Node::with_db(
+            owner.clone(),
+            db.clone(),
+            crate::state::StorageLimits::default(),
+        );
+        let (snapshot, _) = restarted.zone_signing_snapshot(&sid).await;
+        assert!(!snapshot.contains_key("ssh"));
         publish(&restarted, &owner, "ssh", &[TnsRecord::Text("new".into())])
             .await
             .unwrap();

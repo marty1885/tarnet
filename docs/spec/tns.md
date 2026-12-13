@@ -276,7 +276,7 @@ AES, Serpent, by default).
 **Plaintext** (what `aead` seals):
 
 ```
-version(u8) = 5 || signer_kind(u8) || pk_len(u32) || signer_bundle ||
+version(u8) = 6 || signer_kind(u8) || pk_len(u32) || signer_bundle ||
 sequence(u64) || expires_at(u64) || set_len(u32) || record_set || ext ||
 sig_len(u32) || signature
 ```
@@ -287,7 +287,7 @@ sig_len(u32) || signature
 (post-quantum for rooted zones) over
 
 ```
-"tarnet tns label records v5\0" || sid(32) || len(label)(u16) || label ||
+"tarnet tns label records v6\0" || sid(32) || len(label)(u16) || label ||
 lane(u8) || sequence(u64) || expires_at(u64) || set_len(u32) || record_set || ext
 ```
 
@@ -355,6 +355,9 @@ or sending them, so capacity or size rejection does not partially publish an
 edit. Refreshes produce fresh ciphertext and a higher signed inner sequence.
 
 Withdrawals publish signed tombstones and retain their intent across restarts.
+Publishers refresh a withdrawal for the maximum label lifetime plus the
+clock-skew allowance. The saved withdrawal still suppresses the previously
+published label after that window.
 Petnames that have never been published remain local. Hidden identities refresh
 on their existing intro timer; link changes must not expose their publications.
 
@@ -419,11 +422,10 @@ no fallback to the old SID-encrypted whole-zone root.
 * **Pools** follow the same rules: one location per label and lane,
   `H("tarnet pool location v2", zone || len(label)(u16) || label || lane, 64)`,
   and pool record sets are sealed like envelopes; see [pool](pool.md).
-* **Extensions.** The sealed label bundle gains an extension block after the
-  record set, inside the zone's signature (`"tarnet tns label records
-  v5\0"`), and so does the pool bundle (version 2, signed over `"tarnet tns
-  record v2" || ... || recs_len(u32) || records || ext`; the records gained
-  a length prefix so the split between them and `ext` is signed).
+* **Signed bundles.** Version 6 labels and version 3 pools carry the 32-bit
+  record framing and field lengths. The signatures cover the record-set
+  length, the records, and the following extension block. Label storage
+  nodes still admit the outer version 5 envelope.
 * Publishers republish every label under the new locations on start; nothing
   is re-entered by hand.
 

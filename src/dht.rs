@@ -12,6 +12,7 @@ use tarnet_api::types::{ServiceId, SigningAlgo};
 /// Replaced certificates a storage node keeps per signer: four times what
 /// an identity publishes today (`crate::state::MAX_REPLACED_CERTS`).
 pub const STORE_MAX_ARCHIVED_CERTS: usize = 4 * crate::state::MAX_REPLACED_CERTS;
+pub(crate) const MIN_CERT_ARCHIVE_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// A 64-byte name in the DHT keyspace: `H(label, parts, 64)`. Locations are
 /// names every node computes alone, so they use `H`, the identity layer's
@@ -905,10 +906,16 @@ impl VerifiedRecord {
     /// The identity's descriptor ([`new_zone_key`](Self::new_zone_key))
     /// followed by the records keeping each certificate in `replaced`
     /// fetchable ([`new_cert_archive`](Self::new_cert_archive)).
-    pub fn new_zone_descriptors(zone_keypair: &Keypair, sequence: u64, ttl: Duration, replaced: &[Vec<u8>]) -> Vec<Self> {
+    pub fn new_zone_descriptors(
+        zone_keypair: &Keypair,
+        sequence: u64,
+        ttl: Duration,
+        replaced: &[Vec<u8>],
+    ) -> Vec<Self> {
+        let archive_ttl = ttl.max(MIN_CERT_ARCHIVE_TTL);
         let mut out = Self::new_zone_key(zone_keypair, sequence, ttl);
         for old in replaced {
-            out.extend(Self::new_cert_archive(zone_keypair, old, sequence, ttl));
+            out.extend(Self::new_cert_archive(zone_keypair, old, sequence, archive_ttl));
         }
         out
     }
