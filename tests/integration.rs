@@ -642,7 +642,7 @@ async fn node_db_restores_sequences_and_records() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let path = std::env::temp_dir().join(format!("tarnet-integ-restore-{}.sqlite3", nanos));
+    let path = std::env::temp_dir().join(format!("tarnet-integ-restore-{}.redb", nanos));
     let db = Arc::new(StateDb::open(&path).unwrap());
 
     let node_key = Keypair::generate();
@@ -1366,6 +1366,48 @@ async fn pool_register_resolve_roundtrip() {
     node.pool_withdraw(&claim).await.expect("withdraw");
     let eps = node.pool_resolve("mycluster", "payment", 1).await.unwrap();
     assert!(eps.is_empty(), "endpoint should be gone after withdraw");
+}
+
+/// Republishing members don't crowd each other out: each member's claim is
+/// signed by its own stable disposable key, so a refresh replaces its copy
+/// and six members publishing three times stay under the 16 records a key
+/// holds (18 copies would not).
+#[tokio::test]
+async fn many_members_republishing_all_stay_resolvable() {
+    use tarnet_api::service::{PoolKind, PoolRegisterOptions};
+    use tarnet_api::types::{IdentityScheme, PrivacyLevel};
+
+    let node = Arc::new(Node::new(Keypair::generate()));
+    node.pool_join("cluster", PoolKind::Closed { key: [9u8; 32] }).await;
+    let mut owners = Vec::new();
+    for i in 0..6 {
+        let label = format!("m{i}");
+        owners.push(
+            node.create_identity(&label, PrivacyLevel::Public, 1, IdentityScheme::DEFAULT)
+                .await
+                .unwrap(),
+        );
+    }
+    for _round in 0..3 {
+        for i in 0..6 {
+            let label = format!("m{i}");
+            node.pool_register(
+                "cluster",
+                "svc",
+                Some(&label),
+                "svc",
+                PoolRegisterOptions { weight: 1, meta: Vec::new(), ttl_secs: 300 },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("round {_round} member {i}: {e:?}"));
+        }
+    }
+    let eps = node.pool_resolve("cluster", "svc", 1).await.unwrap();
+    let mut got: Vec<[u8; 32]> = eps.iter().map(|e| e.owner.0).collect();
+    got.sort();
+    let mut owners: Vec<[u8; 32]> = owners.iter().map(|o| o.0).collect();
+    owners.sort();
+    assert_eq!(got, owners, "every member resolvable after republishing");
 }
 
 #[tokio::test]

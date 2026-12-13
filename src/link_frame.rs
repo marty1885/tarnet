@@ -55,8 +55,9 @@ pub(crate) enum Record<'a> {
     },
 }
 
-/// Parse a frame's records until `END` or the end of the frame. A malformed
-/// or unknown record drops the rest of the frame.
+/// Parse a frame's records until `END` or the end of the frame. An unknown
+/// kind (0x04 and up) is skipped by its length; a malformed record drops the
+/// rest of the frame.
 pub(crate) fn parse_frame(mut buf: &[u8]) -> Vec<Record<'_>> {
     let mut out = Vec::new();
     while let Some((&kind, rest)) = buf.split_first() {
@@ -105,7 +106,19 @@ pub(crate) fn parse_frame(mut buf: &[u8]) -> Vec<Record<'_>> {
                 out.push(Record::Nack { msg_id, missing });
                 buf = &rest[3 + 2 * n..];
             }
-            _ => break,
+            // A later record kind (0x04 and up) always has the shape
+            // `kind || len(u16) || body`, so a node that doesn't know it
+            // skips it and keeps the records behind it.
+            _ => {
+                if rest.len() < 2 {
+                    break;
+                }
+                let len = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+                if rest.len() < 2 + len {
+                    break;
+                }
+                buf = &rest[2 + len..];
+            }
         }
     }
     out
@@ -662,6 +675,15 @@ impl SentFragments {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_record_kind_is_skipped_not_fatal() {
+        let mut frame = vec![0x40, 0, 3, 9, 9, 9];
+        frame.extend_from_slice(&[REC_MESSAGE, 0, 2, 0xAA, 0xBB]);
+        frame.push(REC_END);
+        let recs = parse_frame(&frame);
+        assert!(matches!(recs.as_slice(), [Record::Message(b)] if *b == [0xAA, 0xBB]));
+    }
 
     fn records_of(frame: &[u8]) -> Vec<Record<'_>> {
         parse_frame(frame)

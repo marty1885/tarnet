@@ -511,7 +511,7 @@ impl Node {
                 node.dht_store.lock().await.put_record(record.clone(), RecordSource::Peer(from));
                 node.dht_put_seen(&consume_put, Some(record), Some(&from)).await;
             },
-            |reason| log::warn!("DHT PUT from {:?}: {}, dropping", from, reason),
+            |reason| log::debug!("DHT PUT from {:?}: {}, dropping", from, reason),
         )
         .await;
     }
@@ -632,7 +632,7 @@ impl Node {
                 RecordType::TnsLabel => (1, incumbent != Some(r.signer)),
                 _ => (2, false),
             });
-            let mut size = 32 + 64 + 2; // token + key + count
+            let mut size = 32 + 64 + 2 + 1; // token + key + count + empty ext
             let mut out = Vec::new();
             for r in records {
                 // Every signed field (incl. the signer pubkey the requester
@@ -720,7 +720,7 @@ impl Node {
                     move |_, verified| async move {
                         let _ = tx.try_send(verified);
                     },
-                    |reason| log::warn!("DhtGetResponse from {:?}: {}, dropping record", from, reason),
+                    |reason| log::debug!("DhtGetResponse from {:?}: {}, dropping record", from, reason),
                 )
                 .await;
             }
@@ -805,7 +805,7 @@ impl Node {
                         async move { node.verify_put(&put, Some(from)).await }
                     },
                     |node, record| async move { node.tell_app(record).await },
-                    |reason| log::warn!("DhtWatchNotify from {:?}: {}, dropping", from, reason),
+                    |reason| log::debug!("DhtWatchNotify from {:?}: {}, dropping", from, reason),
                 )
                 .await;
             });

@@ -93,6 +93,12 @@ prp(key, block(16)), prp⁻¹       a permutation on 128-bit blocks
   with a registry hash was rejected: a broken hash would then break Serpent's
   AEAD too. The pairing has no published test vectors; ours are
   cross-checked against Botan's `Serpent/GCM`.
+* **Sizes the cipher interface assumes today:** a 12-byte nonce, a 16-byte
+  tag and a 32-byte key (`crates/tarnet-crypto/src/suite.rs`; `TAG_SIZE` in
+  `src/link.rs`). This is not a freeze. A cipher is used only between nodes
+  that both know it, so a later cipher with other sizes needs code in the
+  release that adds it (frame overhead taken from the cipher instead of a
+  constant), and never a change that old nodes see.
 * **Nonces are never random.** Every AEAD key is used either once, with a
   zero nonce, or with a counter nonce `0⁴ ‖ seq(u64)`. A use that wants a
   random nonce instead draws a 32-byte random `salt`, sends it, and uses the
@@ -355,33 +361,33 @@ context.
 | Site | v12 | v13 | Code |
 |---|---|---|---|
 | Link handshake th1–th3, hs, session, confirm | BLAKE3 | link | `src/link.rs` |
-| Link signatures | over `th ‖ BLAKE3(bundle)` | over raw messages and bundles | `src/link.rs:584-623` |
-| Link frames, handshake seals | XChaCha20-Poly1305, nonce `0¹⁶ ‖ seq` | link `aead`, nonce `0⁴ ‖ seq` | `src/link.rs:289,316,653` |
-| Link rekey binding and chain | BLAKE3 | link; signature over raw bytes | `src/link.rs:197-206,558` |
-| Epoch ratchet | BLAKE3 | context's hash | `src/crypto.rs:63` |
-| Route digest | BLAKE3 | `H` (both ends compute it alike) | `src/wire.rs:561,575` |
-| CREATE transcript, hop keys | BLAKE3 | transcript digest `H`, keys hop; CREATED signs raw | `src/circuit.rs:1363` |
+| Link signatures | over `th ‖ BLAKE3(bundle)` | over raw messages and bundles | `src/link.rs` (`verify_rekey`, link auth) |
+| Link frames, handshake seals | XChaCha20-Poly1305, nonce `0¹⁶ ‖ seq` | link `aead`, nonce `0⁴ ‖ seq` | `src/link.rs` |
+| Link rekey binding and chain | BLAKE3 | link; signature over raw bytes | `src/link.rs` (`rekey_secret`, `rekey_tag`) |
+| Epoch ratchet | BLAKE3 | context's hash | `src/crypto.rs` (`ratchet_step`, `message_key`) |
+| Route digest | BLAKE3 | `H` (both ends compute it alike) | `src/wire.rs` (`RouteDigestMsg::of`, `of_with_degree`) |
+| CREATE transcript, hop keys | BLAKE3 | transcript digest `H`, keys hop; CREATED signs raw | `src/circuit.rs` (`raw_transcript`, `transcript_hash`) |
 | Cell keystream, tag, trailer | XChaCha20, keyed BLAKE3, AES-256 | hop `stream`, end-layer `aead`, hop `prp` | `src/onion.rs`, `src/circuit.rs` |
-| Relay message id | BLAKE3 | `H` (`"tarnet relay message id v2"`) | `src/circuit.rs:557` |
-| Layer rekey transcript | BLAKE3 | transcript `H`, keys hop | `src/circuit.rs:1804` |
-| Rendezvous transcript, secret, confirm | BLAKE3 | transcript `H`; secret and confirm chosen | `src/circuit.rs:1747-1758` |
-| INTRODUCE seal | XChaCha20-Poly1305 | chosen | `src/circuit.rs:1640-1696` |
-| Client auth binding | a transcript digest | a transcript digest under `H` | `src/circuit.rs:1507` |
-| Tunnel transcript, session, frames | BLAKE3, XChaCha20-Poly1305 | transcript `H`; session and frames tunnel | `src/tunnel.rs:64,99,155,212` |
-| KEM combiner | BLAKE3, fixed in KEM id `0x100` | context's hash | `src/identity/mod.rs:433` |
-| App KEM decapsulation | BLAKE3 | hash named by the caller | `src/node/identity_mgmt.rs:563` |
-| DHT id of a peer | BLAKE3 XOF | `H("tarnet dht id v1", peer, 64)` | `src/identity/mod.rs:905` |
+| Relay message id | BLAKE3 | `H` (`"tarnet relay message id v2"`) | `src/circuit.rs` (`message_id`) |
+| Layer rekey transcript | BLAKE3 | transcript `H`, keys hop | `src/circuit.rs` (`layer_rekey_keys`) |
+| Rendezvous transcript, secret, confirm | BLAKE3 | transcript `H`; secret and confirm chosen | `src/circuit.rs` (`rendezvous_keys`) |
+| INTRODUCE seal | XChaCha20-Poly1305 | chosen | `src/circuit.rs` (`build_introduce_payload`, `parse_introduce_payload`) |
+| Client auth binding | a transcript digest | a transcript digest under `H` | `src/circuit.rs` (`client_auth_signed`) |
+| Tunnel transcript, session, frames | BLAKE3, XChaCha20-Poly1305 | transcript `H`; session and frames tunnel | `src/tunnel.rs` (`kex_transcript`, `Tunnel::encrypt`, `Tunnel::decrypt`) |
+| KEM combiner | BLAKE3, fixed in KEM id `0x100` | context's hash | `src/identity/mod.rs` (KEM combiner) |
+| App KEM decapsulation | BLAKE3 | hash named by the caller | `src/node/identity_mgmt.rs` (`identity_kem_decap`) |
+| DHT id of a peer | BLAKE3 XOF | `H("tarnet dht id v1", peer, 64)` | `src/identity/mod.rs` (`dht_id_from_peer_id`) |
 | DHT bloom index | BLAKE3 | `H` | `src/dht.rs` |
-| Content key, `chk`, `enc_key` | BLAKE3 | `H`, `H`, object | `src/dht.rs:2064-2126` |
-| `zone_key` | BLAKE3 | `H` | `src/dht.rs:2139` |
-| Signed-record obfuscation | BLAKE3 + XChaCha20 | removed | `src/dht.rs:2163-2200` |
-| Other 64-byte DHT keys (`hash_64`) | BLAKE3 | `H` | `src/dht.rs:15` |
+| Content key, `chk`, `enc_key` | BLAKE3 | `H`, `H`, object | `src/dht.rs` (`content_address_put_with`, `content_chk`, `content_key`) |
+| `zone_key` | BLAKE3 | `H` | `src/dht.rs` (`zone_key`) |
+| Signed-record obfuscation | BLAKE3 + XChaCha20 | removed | `src/dht.rs` (signed-record obfuscation) |
+| Other 64-byte DHT keys (`hash_64`) | BLAKE3 | `H` | `src/dht.rs` (`h64`) |
 | TNS lane location, lane scalar, candidate id, work | BLAKE3 | `H` | `src/tns/publication.rs` |
-| TNS lane encryption | BLAKE3 + XChaCha20, random nonce | object, salt | `src/tns/publication.rs:145` |
-| Pool location, seal | BLAKE3 + XChaCha20 | `H`, object | `src/tns.rs:465-556`, `src/pool.rs` |
-| Directory placement, landmark tie | BLAKE3 | `H` | `src/directory.rs:65,73`, `src/node/directory.rs:212` |
-| Port id, vhost port, WebRTC signaling port | BLAKE3 | `H("tarnet port v1", name)`; `H("tarnet vhost port v2", H("tarnet vhost label v2", label) ‖ port)`; `H("tarnet webrtc signaling port v2", secret)` | `src/wire.rs:2526`, `crates/tarnet-api/src/service.rs:159`, `src/node/webrtc.rs:11` |
-| Local digests: `check_id`, dedup and replay sets, test keys | BLAKE3 | unchanged; local | `src/identity/certs.rs:225`, `src/node/dht.rs:1728`, `src/node/hidden_service.rs:998`, `src/node/circuit.rs:1347,1519`, `src/circuit.rs:1881` |
+| TNS lane encryption | BLAKE3 + XChaCha20, random nonce | object, salt | `src/tns/publication.rs` (`seal`, `seal_lane`) |
+| Pool location, seal | BLAKE3 + XChaCha20 | `H`, object | `src/pool.rs` (`pool_location`, `with_pool_domain`) |
+| Directory placement, landmark tie | BLAKE3 | `H` | `src/directory.rs` (`placement_key`, `landmark_key`), `src/node/directory.rs` (landmark tie) |
+| Port id, vhost port, WebRTC signaling port | BLAKE3 | `H("tarnet port v1", name)`; `H("tarnet vhost port v2", H("tarnet vhost label v2", label) ‖ port)`; `H("tarnet webrtc signaling port v2", secret)` | `src/wire.rs` (`hash_port_name`), `crates/tarnet-api/src/service.rs` (`vhost_wire_port`), `src/node/webrtc.rs` (`signaling_port_hash`) |
+| Local digests: `check_id`, dedup and replay sets, test keys | BLAKE3 | unchanged; local | `src/identity/certs.rs` (`check_id`), `src/node/dht.rs`, `src/node/hidden_service.rs`, `src/node/circuit.rs`, `src/circuit.rs` |
 | Addresses, bundles, certificates, signatures | SHAKE256 and the signature algorithms | unchanged | `crates/tarnet-api/src/bundle.rs` |
 
 `crypto::kdf`, `crypto::mac_16` and the direct `blake3::` calls become calls
@@ -452,8 +458,12 @@ breaks.
 
 * `WIRE_VERSION_MIN = WIRE_VERSION_MAX = 13`. Every node needs the new
   build, relays included.
-* **Kept:** identity files and `state.db` identities, certificates, SIDs,
-  PeerIds, petnames, TNS label configuration, pool keys.
+* **Kept:** the machine key file (`identity.key`), so the PeerId stays.
+* **Not carried over:** the v12 SQLite state (`state.sqlite3`). v13 keeps its
+  state in `state.redb` (pure Rust, no C library) and starts it empty:
+  service identities, petnames, TNS labels and pool memberships are made
+  again. The old file is left in place, untouched, with a warning on start,
+  since it still holds the old identity seeds.
 * **Recomputed automatically:** DHT ids, record locations, TNS lanes and pool
   locations (republished from local state on start), directory placement,
   port ids.
@@ -476,7 +486,7 @@ breaks.
 What exists (wire v13):
 
 * Known-answer and cross-implementation tests for every registry entry
-  (`src/suite.rs`): AEADs, streams and block permutations against
+  (`crates/tarnet-crypto/src/suite.rs`): AEADs, streams and block permutations against
   independent implementations (Serpent against Botan), the ChaCha Feistel
   `prp` against a frozen vector, both hashes against their definitions,
   policy ranking and refusal.
@@ -541,7 +551,7 @@ per-node policy):
   larger fit; raising the cap is a release, not a format change, once
   enough nodes accept the larger size.
   Below that, the receive-side caps sit above what this release writes so
-  later releases have room: DHT storage admits values up to 64,000 bytes
+  later releases have room: DHT storage admits values up to 160 KiB
   (this release writes at most 60 KiB) and certificates up to 1 MiB (today's
   are about 40 KB; larger ones travel as chunks behind a pointer).
 

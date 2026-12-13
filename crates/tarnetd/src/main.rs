@@ -125,9 +125,10 @@ async fn daemon() {
         eprintln!("Failed to create data dir {}: {}", data_dir.display(), e);
         std::process::exit(1);
     });
-    // The data directory holds every identity's seed (state.db, its WAL)
-    // and the machine key: only this user may enter it.
+    // The data directory holds every identity's seed (state.redb) and the
+    // machine key: only this user may enter it.
     private_dir(&data_dir);
+    tarnet::state::warn_retired_state(&data_dir);
     std::fs::create_dir_all(&config_dir).unwrap_or_else(|e| {
         eprintln!(
             "Failed to create config dir {}: {}",
@@ -904,7 +905,7 @@ fn print_usage() {
     eprintln!("  --no-bluetooth          Disable Bluetooth LE peer links");
     eprintln!("  --identity <file>       Identity key file (default: <data-dir>/identity.key)");
     eprintln!(
-        "  --state <file>          Persistent SQLite state DB (default: <data-dir>/state.sqlite3)"
+        "  --state <file>          Persistent state database (default: <data-dir>/state.redb)"
     );
     eprintln!("  --bootstrap <uri>       Bootstrap peer transport URI (repeatable):");
     eprintln!(
@@ -1007,7 +1008,14 @@ fn write_private(path: &PathBuf, bytes: &[u8]) -> std::io::Result<()> {
     f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
-    std::fs::rename(&tmp, path)
+    std::fs::rename(&tmp, path)?;
+    // The rename itself must reach the disk, or a power cut right after the
+    // first start loses the new machine key (and with it the PeerId).
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

@@ -231,8 +231,6 @@ pub struct RoutingTable {
     landmarks: HashSet<PeerId>,
     /// Cost of the farthest destination in the local area, while evicting.
     radius: Option<u32>,
-    /// Next hops whose landmark flags toggled too fast, for strikes.
-    flag_strikes: Vec<PeerId>,
 }
 
 impl RoutingTable {
@@ -258,7 +256,6 @@ impl RoutingTable {
             flags: HashMap::new(),
             landmarks: HashSet::new(),
             radius: None,
-            flag_strikes: Vec::new(),
         };
         t.advertise_self();
         t
@@ -345,12 +342,6 @@ impl RoutingTable {
         self.landmarks()
             .iter()
             .any(|(_, r)| r.cost <= radius)
-    }
-
-    /// Next hops that advertised a landmark flag toggling too fast since the
-    /// last call.
-    pub fn take_flag_strikes(&mut self) -> Vec<PeerId> {
-        std::mem::take(&mut self.flag_strikes)
     }
 
     /// Network size estimate: the table plus us while it is a complete view,
@@ -932,9 +923,11 @@ impl RoutingTable {
             if st.flag == flag {
                 continue;
             }
+            // Ignored, not punished: the relay that forwarded the route
+            // isn't the landmark, and an honest landmark can sit right at
+            // the limit (or a later release may elect on other timings).
             if st.changed.is_some_and(|t| now.duration_since(t) < gap) {
                 st.ignored_until = Some(now + gap);
-                self.flag_strikes.push(routes[0].next_hop);
             }
             st.flag = flag;
             st.changed = Some(now);
@@ -1707,7 +1700,7 @@ mod tests {
     }
 
     #[test]
-    fn a_toggling_landmark_flag_is_ignored_and_struck() {
+    fn a_toggling_landmark_flag_is_ignored() {
         let mut a = RoutingTable::with_budget(pid(1), 1);
         a.neighbour_up(pid(2), COST_FAST);
         a.apply_update(&pid(2), &update(vec![landmark_entry(9, 1, 1)]));
@@ -1715,11 +1708,9 @@ mod tests {
         // One change is fine.
         a.apply_update(&pid(2), &update(vec![entry(9, 1, 1)]));
         assert!(a.landmarks().is_empty());
-        assert!(a.take_flag_strikes().is_empty());
         // A second within the rate limit is not.
         a.apply_update(&pid(2), &update(vec![landmark_entry(9, 1, 1)]));
         assert!(a.landmarks().is_empty(), "toggling landmark accepted");
-        assert_eq!(a.take_flag_strikes(), vec![pid(2)]);
     }
 
     #[test]

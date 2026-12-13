@@ -18,7 +18,12 @@ pub use linux::BluetoothDiscovery;
 #[cfg(target_os = "macos")]
 pub use macos::{BluetoothDiscovery, CHILD_MODE};
 
+/// Link frame size on Bluetooth (what `mtu()` reports).
 const MTU: usize = 65535;
+/// Largest message accepted or sent: any wire message, so a handshake of a
+/// later release (bigger keys and signatures) still crosses Bluetooth. The
+/// caller's buffer bounds what is actually read.
+const MAX_MESSAGE: usize = crate::wire::HEADER_SIZE + crate::wire::MAX_PAYLOAD;
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
 
 struct BluetoothTransport<R, W, C> {
@@ -48,12 +53,12 @@ where
     async fn send(&self, data: &[u8]) -> Result<()> {
         let mut writer = self.writer.lock().await;
         // Small writes: the controller's credit-based backpressure works per write.
-        super::write_frame(&mut *writer, data, MTU, 64).await
+        super::write_frame(&mut *writer, data, MAX_MESSAGE, 64).await
     }
 
     async fn recv(&self, buf: &mut [u8]) -> Result<usize> {
         let mut reader = self.reader.lock().await;
-        super::read_frame(&mut *reader, buf, MTU).await
+        super::read_frame(&mut *reader, buf, MAX_MESSAGE).await
     }
 
     fn mtu(&self) -> usize {
@@ -115,8 +120,8 @@ mod tests {
         let (left_rx, left_tx) = tokio::io::split(left);
         let transport = BluetoothTransport::new(left_rx, left_tx, ());
 
-        assert!(transport.send(&vec![0; MTU + 1]).await.is_err());
-        right.write_u32(MTU as u32 + 1).await.unwrap();
+        assert!(transport.send(&vec![0; MAX_MESSAGE + 1]).await.is_err());
+        right.write_u32(MAX_MESSAGE as u32 + 1).await.unwrap();
         assert!(transport.recv(&mut [0; 32]).await.is_err());
     }
 }

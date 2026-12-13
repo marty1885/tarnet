@@ -9,7 +9,7 @@ use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
-use tarnet_api::error::ApiResult;
+use tarnet_api::error::{ApiError, ApiResult};
 use tarnet_api::ipc::*;
 use tarnet_api::service::{Connection, Listener, NodeEvent, PortMode, ServiceApi};
 use tarnet_api::types::{ContentHandle, DhtId, IdentityScheme, PeerId, PrivacyLevel, ServiceId};
@@ -76,6 +76,11 @@ struct ClientState {
     watched: std::sync::Mutex<std::collections::HashSet<DhtId>>,
     /// Throwaway identities this client created.
     ephemerals: std::sync::Mutex<std::collections::HashSet<ServiceId>>,
+    /// The IPC version agreed with this client: what a later release checks
+    /// before sending it a value (event, record type) an older client can't
+    /// decode.
+    #[allow(dead_code)]
+    ipc_version: std::sync::atomic::AtomicU16,
 }
 
 impl ClientState {
@@ -294,9 +299,11 @@ async fn handle_client(
         raw: Default::default(),
         watched: Default::default(),
         ephemerals: Default::default(),
+        ipc_version: Default::default(),
     });
     // Version handshake before splitting the stream
-    let _negotiated_version = tarnet_api::ipc::handshake_server(&mut stream).await?;
+    let negotiated = tarnet_api::ipc::handshake_server(&mut stream).await?;
+    client.ipc_version.store(negotiated, std::sync::atomic::Ordering::Relaxed);
 
     let (mut reader, writer) = stream.into_split();
     let writer = Arc::new(Mutex::new(writer));
@@ -338,7 +345,7 @@ async fn handle_client(
                         } else {
                             EVENT_CONN_RESUMED
                         };
-                        (kind, encode_payload(&handle))
+                        (kind, encode_payload(&ConnEvent { conn_id: handle }))
                     }
                 };
                 let frame = IpcFrame::Event {
@@ -570,7 +577,7 @@ fn spawn_conn_recv_relay(
                     conns.lock().await.remove(&conn_id);
                     let frame = IpcFrame::Event {
                         event_type: EVENT_CONN_CLOSED,
-                        payload: encode_payload(&conn_id),
+                        payload: encode_payload(&ConnEvent { conn_id }),
                     };
                     let mut w = writer.lock().await;
                     let _ = send_frame(&mut *w, &frame).await;
@@ -602,7 +609,9 @@ async fn dispatch_request(
         () => {
             match decode_payload(payload) {
                 Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
+                // An argument this build can't read (a newer option or
+                // enum value, say): clients see `Unsupported` and can fall back.
+                Err(e) => return unsupported_response(request_id, &e.to_string()),
             }
         };
     }
@@ -819,6 +828,9 @@ async fn dispatch_request(
                 Err(e) => err_response(request_id, &e.to_string()),
             }
         }
+
+        METHOD_CRYPTO_POLICY => reply(request_id, api.crypto_policy().await),
+        METHOD_DAEMON_INFO => reply(request_id, api.daemon_info().await),
 
         METHOD_DHT_PUT_SIGNED_AS => {
             let req: DhtPutSignedAsReq = decode!();
@@ -1152,7 +1164,17 @@ async fn dispatch_request(
             reply(request_id, api.pool_catalog(&pool, timeout).await)
         }
 
-        _ => err_response(request_id, &format!("unknown method: 0x{:04x}", method)),
+        _ => unsupported_response(request_id, &format!("unknown method 0x{method:04x}")),
+    }
+}
+
+/// The daemon doesn't offer this (an unknown method, or one this build
+/// lacks): clients see `ApiError::Unsupported`.
+fn unsupported_response(request_id: u32, what: &str) -> IpcFrame {
+    IpcFrame::Response {
+        request_id,
+        status: STATUS_UNSUPPORTED,
+        payload: what.as_bytes().to_vec(),
     }
 }
 
@@ -1168,6 +1190,7 @@ fn ok_response(request_id: u32, payload: &[u8]) -> IpcFrame {
 fn reply<T: serde::Serialize>(request_id: u32, result: ApiResult<T>) -> IpcFrame {
     match result {
         Ok(v) => ok_response(request_id, &encode_payload(&v)),
+        Err(ApiError::Unsupported(m)) => unsupported_response(request_id, &m),
         Err(e) => err_response(request_id, &e.to_string()),
     }
 }
@@ -1176,6 +1199,7 @@ fn reply<T: serde::Serialize>(request_id: u32, result: ApiResult<T>) -> IpcFrame
 fn reply_unit(request_id: u32, result: ApiResult<()>) -> IpcFrame {
     match result {
         Ok(()) => ok_response(request_id, &[]),
+        Err(ApiError::Unsupported(m)) => unsupported_response(request_id, &m),
         Err(e) => err_response(request_id, &e.to_string()),
     }
 }
@@ -1207,6 +1231,7 @@ mod tests {
             raw: Default::default(),
             watched: Default::default(),
             ephemerals: Default::default(),
+            ipc_version: Default::default(),
         }
     }
 

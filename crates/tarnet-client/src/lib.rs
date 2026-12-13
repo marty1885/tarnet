@@ -116,12 +116,12 @@ impl IpcServiceApi {
                             }
                         }
                         EVENT_CONN_CLOSED => {
-                            if let Ok(conn_id) = decode_payload::<u32>(&payload) {
+                            if let Ok(ConnEvent { conn_id, .. }) = decode_payload::<ConnEvent>(&payload) {
                                 conn_data_clone.lock().await.remove(&conn_id);
                             }
                         }
                         EVENT_CONN_SUSPENDED | EVENT_CONN_RESUMED => {
-                            if let Ok(conn_id) = decode_payload::<u32>(&payload) {
+                            if let Ok(ConnEvent { conn_id, .. }) = decode_payload::<ConnEvent>(&payload) {
                                 let _ = event_tx_clone.send(if event_type == EVENT_CONN_SUSPENDED {
                                     NodeEvent::ConnectionSuspended(conn_id)
                                 } else {
@@ -350,6 +350,7 @@ impl IpcServiceApi {
                 let msg = String::from_utf8_lossy(payload).to_string();
                 Err(ApiError::Service(msg))
             }
+            STATUS_UNSUPPORTED => Err(ApiError::Unsupported(String::from_utf8_lossy(payload).to_string())),
             _ => Err(ApiError::Protocol(format!("unknown status: {}", status))),
         }
     }
@@ -563,6 +564,14 @@ impl ServiceApi for IpcServiceApi {
         let req = IdentityKemPubkeyReq { identity, kem: kem.as_u8() };
         let pk: serde_bytes::ByteBuf = self.call(METHOD_IDENTITY_KEM_PUBKEY, &req).await?;
         Ok(pk.into_vec())
+    }
+
+    async fn daemon_info(&self) -> ApiResult<DaemonInfo> {
+        self.query(METHOD_DAEMON_INFO).await
+    }
+
+    async fn crypto_policy(&self) -> ApiResult<tarnet_api::suite::Offer> {
+        self.query(METHOD_CRYPTO_POLICY).await
     }
 
     async fn create_ephemeral_identity(&self, options: tarnet_api::service::EphemeralOptions) -> ApiResult<ServiceId> {

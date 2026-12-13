@@ -4,8 +4,8 @@ Status: **draft, mostly implemented**. Not yet: the full per-transport
 link-death table (active-link silence is implemented) and Hidden-identity
 lookups over circuits. Replaces the routing part of wire
 v4 (`RouteAdvertisement`, `RouteProbe`, `RouteProbeFound`) and changes link
-framing, `Data` and circuit `EXTEND`. Ships as wire version 7, a hard break
-(`WIRE_VERSION_MIN = WIRE_VERSION_MAX = 7`); after it the wire is frozen or
+framing, `Data` and circuit `EXTEND`. Shipped as wire version 7, a hard break;
+the wire is now version 13 (`WIRE_VERSION_MIN = WIRE_VERSION_MAX = 13`). After the v7 break it the wire is frozen or
 extensible. Everything under "Local policy" may change between releases
 without a compatibility break. Open decisions are collected at the end.
 
@@ -43,7 +43,10 @@ over the overlay was rejected as an extra dependency. So:
   meaningfully, stores never let a copy extend a record they hold, and never
   store again a record that expired with them unless its owner signed a higher
   sequence (DHT records and directory address records alike).
-* Sequences are counters persisted by their owner, never times.
+* Sequences are counters persisted by their owner, never checked against a
+  clock. On first use after a start an owner raises its sequence to at least
+  its wall-clock seconds (DHT records and address records alike), so a node
+  that lost its state but kept its key still outranks its old records.
 * A node's own wall clock is used only locally and fails safe: persisted DHT
   records are dropped at start-up if the clock reads earlier than when they
   were written.
@@ -117,15 +120,24 @@ record:
     0x01  MESSAGE    len(u16) || wire_message(len)
     0x02  FRAGMENT   msg_id(u16) || index(u16) || count(u16) || len(u16) || bytes(len)
     0x03  NACK       msg_id(u16) || n(u8) || n × index(u16)   fragments still missing
+    0x04..0xFF       len(u16) || body(len)                    reserved for later kinds
 ```
 
-* The receiver parses records until `END` or the end of the frame. Unknown
-  `kind` drops the rest of the frame.
+* The receiver parses records until `END` or the end of the frame. Every
+  kind from `0x04` up has the shape `kind || len(u16) || body`, so a node
+  skips a kind it doesn't know and keeps reading; a later release adds a
+  record kind without breaking older peers. A record that runs past the
+  frame ends parsing.
 * **Fragments.** A wire message larger than one frame is split into fragments
   sharing `msg_id`. Index and count are 16-bit: a maximum-size wire message
-  (256 KiB plus the 7-byte header) needs about 1060 fragments in a 256 B frame. Receivers reject empty
-  fragments and counts above the maximum at the 64-byte minimum frame
-  size, allowing for a short first fragment. The receiver reassembles per `(link,
+  (256 KiB plus the 7-byte header) needs about 1060 fragments in a 256 B frame.
+  Receivers reject empty fragments and counts above the maximum at the 64-byte
+  minimum frame size (55 payload bytes per fragment, allowing for a short
+  first fragment): 4767 fragments for today's 256 KiB cap. The format itself
+  allows up to 65535 fragments, so the message cap could rise to roughly
+  65535 × 55 bytes (about 3.4 MiB) without a format change, not without
+  bound. Today's receivers refuse counts above 4767, so a higher cap still
+  needs a new wire version. The receiver reassembles per `(link,
   msg_id)`; a partial message is dropped after a timeout or when too many are in
   progress. Without repair, a lost fragment loses the whole message.
 * **Fragment repair (NACK).** Best effort, for lossy paths where resending
@@ -159,6 +171,18 @@ record:
   into each frame. On a slow link this batches naturally: while one frame is on
   the air the queue fills, and the next frame carries all of it. Padding is
   wasted only when the link is idle.
+
+### Transports
+
+* **Every transport must carry any single wire message up to 256 KiB plus
+  the 7-byte header**, whatever its frame or MTU size. Handshake messages
+  are sent unfragmented, so a transport that can't carry one whole can't
+  carry a handshake. TCP and Bluetooth do this (Bluetooth's link frame stays
+  65535 bytes; any wire message is accepted).
+* **Known limit: WebRTC.** A data-channel message is bounded by the SCTP
+  maximum message size the two ends negotiate, usually far below 256 KiB.
+  Check it before handshake messages grow past about 64 KiB (the handshake
+  deadline already assumes 64 KB).
 
 ### Link handshake
 
@@ -560,8 +584,9 @@ first time it uses that landmark for directory placement, and caches the
 result. Verification searches the DHT for the newest hello rather than
 trusting a stored copy, which may predate the promotion. A hello without
 `LANDMARK` is checked again 60 s later; if it still says no, the landmark is
-left out of placement for 10 minutes and the neighbour advertising the flag
-earns a governor strike. If no hello is found, the landmark is used and
+left out of placement for 10 minutes. The neighbour advertising the flag
+is not punished: it only relayed the route, the hello may be stale, and a
+later release may signal the role differently. If no hello is found, the landmark is used and
 checked again after 5 minutes. Routing via an unverified flag is allowed;
 the damage a lying neighbour can do is bounded by the fair share below, and
 it could lie about any route anyway.
@@ -575,7 +600,8 @@ few physical links.
   accepted via any one next hop (d = number of links), and at most `LM_MAX` in
   total.
 * A destination whose `LANDMARK` flag toggles faster than the rate limit is
-  ignored as a landmark and earns a strike.
+  ignored as a landmark for a while. Nothing is struck: the next hop isn't
+  the landmark, and an honest node can sit at the limit.
 
 ## Addresses and the directory
 
@@ -591,7 +617,7 @@ also use a throwaway node key, since your SID is independent of the node key.
 
 ```
 address_record:
-  peer(32) || seq(u32) || ttl_secs(u32) || count(u8) ||
+  peer(32) || seq(u64) || ttl_secs(u32) || count(u8) ||
   count × ( landmark(32) || path_len(u8) || path(32 × path_len) ) || ext ||
   signer_algo(u8) || pk_len(u32) || signer_pubkey ||
   sig_len(u32) || signature
@@ -605,9 +631,10 @@ signature over "tarnet address v3" || peer || seq || count || entries || ext (TT
   reachable only by route search.
 * The signer key must hash to `peer`. Directory nodes and resolvers verify.
   Newest `seq` wins. Publishers count `seq` up by one per publish and
-  persist it with their other sequences, so a restarted node's record is
-  never older than the one it left behind. No clock is involved (see
-  "Clock-free").
+  persist it with their other sequences. On first use after a start `seq`
+  is raised to at least the wall-clock seconds, so a restarted node's record
+  (even after its state was lost) is never older than the one it left
+  behind. No receiver checks it against a clock (see "Clock-free").
 * A landmark's own record lists itself first, with an empty path.
 
 Status: **implemented**.
@@ -772,7 +799,9 @@ stream is refused ends the attempt.
   between. Messages are capped at 256 KiB, the wire's message cap (wire
   v13; was 16 KB): a handshake or EXTEND carrying the HQC fallback KEM or a
   hash-based backup signature doesn't fit in 16 KB, and the cap leaves room
-  for larger algorithms. The format (u32 length, u16 index) allows more.
+  for larger algorithms. The format (u32 length, u16 index) allows more. At
+  467 payload bytes in the first cell and 469 in each `Continue`, a 256 KiB
+  message is at most 559 cells.
 * **Repair of multi-cell messages** (wire v12). Post-quantum sizes put most
   control messages over one cell (EXTEND/EXTENDED, STREAM_BEGIN and READY
   with a signature, INTRODUCE, certificate slices of ~9 cells), and
@@ -781,7 +810,7 @@ stream is refused ends the attempt.
   * `Repair` (relay cell 0x1B) is `stream_id(u16) || msg_id(4) ||
     have(128)`, a 1024-bit set, most significant bit first, bit `i` set for
     each piece `i` held (0 = the first piece; a 256 KiB message is at most
-    536 pieces; wire v13, was `have(u64)`; bytes after `have` are ignored,
+    559 pieces; wire v13, was `have(u64)`; bytes after `have` are ignored,
     so it can grow). It goes back the way the message
     came: from an endpoint or extending hop to the initiator, or from the
     initiator to the hop the message came from (a hop already forwarding
@@ -804,9 +833,9 @@ stream is refused ends the attempt.
   * At 50% loss a 9-cell message completes in two or three round trips;
     whole-message retries needed every cell in one attempt (one in 512).
 * **Stream message framing.** A stream's channel packet is `kind(u8) ||
-  body`: `0` a whole application message, `1` FIN, `2` a fragment
-  `msg_id(u16) || index(u16) || count(u16) || bytes` of a message larger than
-  one cell. Fragments are reassembled in any order, so unordered and
+  body`: `0` DATA, a whole application message; `1` FIN, empty body; `2`
+  FRAGMENT, `msg_id(u16) || index(u16) || count(u16) || bytes` of a message
+  larger than one cell; `3` PROBE, the persist probe (below). Fragments are reassembled in any order, so unordered and
   unreliable streams keep message boundaries. A reliable stream closes
   when it drops acknowledged fragments or reaches FIN with incomplete messages.
   A DATA cell carries `seq(u32) || timestamp(u16) || packet`, the timestamp
@@ -821,6 +850,30 @@ stream is refused ends the attempt.
   PROBE are ignored. An ACK owed when a DATA packet with room for it goes out rides in
   the same cell: `StreamDataAck` (relay cell 0x18) is `ack_len(u16) ||
   StreamAck || DATA`, and the receiver handles the ACK first.
+* **Stream semantics both ends rely on** (not signalled; a change needs a new
+  wire version or a signalled extension):
+  * Initial receive credit is 1024 packets (`RECEIVE_WINDOW`), on reliable
+    streams. Unreliable streams have no credit.
+  * The first DATA packet of a direction has `seq` 0. `seq` wraps at 2^32.
+  * FIN occupies a sequence number like any other packet. A PROBE (the
+    persist probe sent while the sender is out of credit) carries the next
+    sequence to be sent but does not consume it, takes no credit and is not
+    delivered.
+  * `ack_seq` is cumulative: the next sequence the receiver expects, so
+    everything before it (wrapping) is acknowledged. Selective acks name
+    later sequences it holds.
+  * `receive_limit` is an exclusive, wrapping boundary: the receiver accepts
+    `seq` only while it is before `receive_limit`, and the limit only moves
+    forward as the application takes packets. A DATA packet at or past it is
+    dropped and the current window is re-sent.
+  * The timestamp and `echo` are `u16` milliseconds on the sender's own
+    clock, wrapping, only ever compared with the same clock.
+* **Moving a stream later.** Resuming or migrating a stream over another
+  circuit can be added without breaking this release: on a direct path as a
+  critical `StreamBegin` extension, on the hidden-service path as an
+  Introduction or join extension, with `stream_id != 0` reserved for it. A
+  node that doesn't know the extension refuses it (critical) rather than
+  opening a plain stream.
 * A waypoint is `(peer, hints)`. The initiator includes the segment's hints in
   each EXTEND. Relays only ever see hints for the segment they are extending.
 * **Onion layers only at waypoints, and waypoints are authenticated.** See
@@ -839,6 +892,31 @@ stream is refused ends the attempt.
   sends `TRUNCATE` to the last built hop. That hop destroys whatever it started
   downstream, answers `TRUNCATED`, and the initiator retries the step from
   there. A failed step no longer discards the whole circuit.
+
+### Fixed by wire v13
+
+Both ends rely on these protocol constants and nothing signals them. A change
+to any of them needs a new wire version or a signalled extension.
+
+* **Ratchet epoch** (`src/crypto.rs`): `EPOCH_BITS = 16`, so a key covers
+  65536 messages before it is ratcheted; a receiver advances at most
+  `MAX_EPOCH_JUMP = 4` epochs for one message.
+* **Link liveness.** The heartbeat gap is at most `HEARTBEAT_MAX` = 120 s
+  (`src/peer_transport.rs`; mean 60 s). A node cuts a link that received
+  nothing for `KEEPALIVE_DEAD_TIMEOUT` = 180 s (`src/node/mod.rs`), and the
+  transport read gives up after 210 s (`src/transport/mod.rs`). A sender
+  that stays silent longer than 120 s risks being cut.
+* **Circuit idle timeout.** A relay or endpoint entry that carries no cell
+  for `RELAY_IDLE_TIMEOUT` = 600 s (`src/node/circuit.rs`) is torn down. An
+  initiator sends circuit padding after 30 s of no activity (checked every
+  15 s) and declares a circuit dead after 90 s, so a live circuit is far
+  inside the relay's limit.
+* **Cell size** is 512 bytes (475 payload bytes per relay cell), the same on
+  every circuit.
+* **Padding echo.** A hop echoes the first 16 bytes of a Padding cell's data
+  (`PADDING_ECHO_MAX`); a probe nonce is at most 16 bytes.
+* **Stream semantics** listed under "Stream semantics both ends rely on",
+  above.
 
 ### Onion circuits
 
@@ -913,9 +991,15 @@ under the hop's negotiated cipher ([agility](agility.md), "Ciphers"):
 cell   = region(496) || trailer(16)            512 B, as before
 region = body(480) || tag(16)                  encrypted by every layer
 body   = command(1) || stream_id(2) || length(2) || payload || zero padding
+length = more(1 bit, bit 15) || flags(6 bits, bits 9-14) || payload length(9 bits)
 tag    = the end layer's AEAD tag over body, nonce = counter, trailer as AAD
 ```
 
+* **The length field.** Bit 15 is "more pieces follow". The payload length
+  is the low 9 bits (`LENGTH_MASK = 0x01FF`; a cell holds at most 475). Bits
+  9-14 are flags reserved for later releases: a receiver ignores the ones it
+  doesn't know, and senders set them to 0, so a per-cell flag can be added
+  without a break.
 * Every layer applies the cipher's keystream (`apply_stream`) over the
   whole region (body and tag). Its nonce is the 16-byte trailer as it
   arrives.
@@ -1091,6 +1175,14 @@ the intro or rendezvous point. Hidden identities should use at least 3.
   someone looked up this intro point, see "Privacy"). `ext` holds typed
   extensions the intro point and service ignore when unknown, so
   proof-of-work can be added later without a break.
+* **An old service silently drops an INTRODUCE it can't read** (an unknown
+  port mode or an unknown critical `ext`), after the intro point has
+  acknowledged it, so the client sees only a timeout. A new hidden-service
+  feature or port mode must therefore be advertised in the service's
+  published introduction records (TNS record tags are skippable; see
+  [tns](tns.md)) before clients use it. The same goes for any future
+  requirement at an intro point or rendezvous point, such as proof of work:
+  advertise first, require later.
 * **At the service (fixes B5):** INTRODUCE is handled off the circuit's message
   queue, at most 8 at a time per node; more are dropped. A replay cache, keyed
   by the hash of `sealed` and kept for twice the descriptor lifetime, drops
@@ -1309,11 +1401,11 @@ Accepted residuals:
   unlinkability. Bytes still change at every waypoint. They learn the next
   waypoint from the routed CREATE, as they learned it from EXTEND in v4.
 
-## Wire format (version 7)
+## Wire format (version 13; written for version 7)
 
 All multi-byte integers are big-endian. `peer` is 32 bytes. The wire message
 header is `VER(u8) | TYPE(u16) | LEN(u32)`, with `VER` the wire version (7
-when this section was written; 13 now). Wire v13 widened `LEN` from u16 and
+when this section was written; 13 now, `WIRE_VERSION_MIN = WIRE_VERSION_MAX = 13`). Wire v13 widened `LEN` from u16 and
 caps it at 256 KiB on receipt; every variable-size field holding keys,
 ciphertexts, signatures or nested records (the `*_len` fields below) is a
 u32 capped the same way, so a later release can raise the cap without a
@@ -1408,6 +1500,7 @@ RouteUpdate        (0x0110)
   count(u16)
   count × ( dest(32) || seqno(u16) || metric(u16) || eflags(u8) )
                      metric 0xFFFF = retraction; eflags bit0 LANDMARK, others reserved
+  ext                extension block (sent empty; read leniently)
 
 RouteDigest        (0x0111)
   digest(16)         H("tarnet route digest degree v2",
@@ -1418,10 +1511,12 @@ RouteDigest        (0x0111)
                      peers using the older entry-only digest cannot synchronize.
                      Wire v13: the link's negotiated hash in place of BLAKE3.
   count(u16)         number of entries covered
+  ext                extension block (sent empty; read leniently; not part of the digest)
 
 RouteRequest       (0x0112)
   flags(u8)          bit0 FULL_DUMP, bit1 SEQNO
   [dest(32) || seqno(u16) || hop_count(u8)]      present iff SEQNO
+  ext                extension block (sent empty; read leniently)
 
 Every message below ends with `ext`, which forwarding nodes pass on
 unchanged (wire v13), so a field added later reaches nodes beyond an old
@@ -1431,7 +1526,10 @@ DirPublish         (0x0130)
   landmark(32) || replica(u8) || rec_len(u32) || address_record || ext
 
 DirLookup          (0x0131)
-  flags(u8)          bit0 WALKING; bits 1-3 must be 0
+  flags(u8)          bit0 WALKING; bits 1-3 required, bits 4-7 advisory.
+                     Hops pass every bit on unchanged; only the node that
+                     answers (the landmark, or the target itself) drops a
+                     lookup carrying a required bit it doesn't know.
   lookup_token(32) || target(32) || replica(u8) ||
   landmark(32)       all zero while WALKING; set by the node that ends the walk
   || ext
@@ -1552,10 +1650,15 @@ StreamDataAck (relay cell 0x18)  ack_len(u16) || StreamAck || DATA
 #### Relay cell commands
 
 A relay cell body is `command(u8) || stream_id(u16) || length(u16) || payload
-|| zero padding` (480 bytes; bit 15 of `length` marks "more pieces follow").
-`stream_id` is 0 in every message this release sends (one stream per
-circuit); it is hashed into a multi-cell message's `msg_id`, and a receiver
-keys partial messages by `(stream_id, msg_id)`. A command byte outside this
+|| zero padding` (480 bytes; bit 15 of `length` marks "more pieces follow",
+the low 9 bits are the payload length, bits 9-14 are reserved flags: see
+"Cell crypto").
+`stream_id` is 0 in every message this release sends and the only one it
+accepts: a circuit has one stream, and a relay message with `stream_id != 0`
+is ignored at both circuit ends. Other ids are reserved for several streams
+per circuit and for resumed streams. It is hashed into a multi-cell
+message's `msg_id`, and a receiver keys partial messages by
+`(stream_id, msg_id)`. A command byte outside this
 table is a protocol error and the cell is dropped. Lengths are `u32` and
 counts `u16` unless shown; `ext` is an extension block.
 
@@ -1564,7 +1667,7 @@ counts `u16` unless shown; `ext` is an extension block.
 | `0x01` | Data | both | `seq(u32) \|\| timestamp(u16) \|\| kind(u8) \|\| body` (stream packet, "Stream message framing") |
 | `0x02` | (reserved) | — | an old SENDME, removed; never reassign. A receiver drops it as an unknown command (flow control is `StreamAck`) |
 | `0x03` | StreamBegin | initiator to end | `service_id(32) \|\| mode(u8) \|\| port_len(u16) \|\| port \|\| auth_len(u32) \|\| client_auth \|\| ext` |
-| `0x04` | StreamEnd | both | empty |
+| `0x04` | StreamEnd | both | empty to send; the payload is ignored on receipt |
 | `0x05` | Extend | initiator to waypoint | the routed CREATE after its `circuit_id`: `destination(32) \|\| hint_count(u8) \|\| hints \|\| body_len(u32) \|\| body \|\| route_ext` |
 | `0x06` | Extended | waypoint to initiator | the CREATED payload: `kem_ct_len(u32) \|\| kem_ct \|\| pk_len(u32) \|\| signing_pk \|\| sig_len(u32) \|\| sig \|\| ext`; empty means the step failed |
 | `0x07` | Introduce | client to intro point; intro point to service | to the intro point `service_id(32) \|\| ext \|\| hash(u16) \|\| cipher(u16) \|\| sealed`; to the service `ext \|\| hash(u16) \|\| cipher(u16) \|\| sealed` (the intro point's own, empty, `ext`) |
@@ -1574,8 +1677,8 @@ counts `u16` unless shown; `ext` is an extension block.
 | `0x0B` | RendezvousJoined | rendezvous point to client | `join` = `ct_len(u32) \|\| kem_ct \|\| ext \|\| confirm(16)` |
 | `0x0C` | IntroRegister | service to intro point | `service_id(32) \|\| pk_len(u32) \|\| signing_pk \|\| sig_len(u32) \|\| sig \|\| ext` |
 | `0x0D` | IntroRegistered | intro point to service | empty |
-| `0x0E` | StreamConnected | end to initiator | empty |
-| `0x0F` | StreamRefused | end to initiator | empty |
+| `0x0E` | StreamConnected | end to initiator | empty to send; the payload is ignored on receipt |
+| `0x0F` | StreamRefused | end to initiator | `reason(u8) \|\| rest`; an empty payload is allowed |
 | `0x10` | Padding | both | empty, or a probe nonce; any hop it is addressed to echoes it with the first 16 bytes of its data (keepalive, repair probe) |
 | `0x11` | StreamAck | both | `StreamAck` (below) |
 | `0x12` | RendezvousReady | client to service | `client_auth` ([identity](identity.md), "Client authentication") |
@@ -1597,6 +1700,14 @@ counts `u16` unless shown; `ext` is an extension block.
   `H("tarnet relay message id v2", command(u8) || stream_id(u16) || data)`.
 * `mode` in StreamBegin: 0 reliable ordered, 1 reliable unordered, 2
   unreliable unordered; other values get `StreamRefused`.
+* `StreamRefused` reasons: 1 = refused by the service's firewall
+  (`FIREWALL_REFUSAL`); an empty payload or any other reason is a generic
+  refusal. Bytes after the reason are ignored, so a later release can add
+  reasons and detail. `StreamConnected` and `StreamEnd` payloads are ignored
+  by receivers, which leaves room for fields.
+* A repeated `StreamBegin` (the first one's answer was lost) is answered
+  `StreamConnected` again only if it asks for the same service, mode and
+  port as the first; any other is ignored.
 * `StreamAck` = `receive_limit(u32) || ack_seq(u32) || count(u16) || count ×
   seq(u32) || flags(u8) || [echo(u16) if bit 0] || ext`. Flag bits 1-3 are
   refused, 4-7 ignored.
@@ -1709,6 +1820,9 @@ Loss is handled at the ends, with no per-message state in the tunnel:
   message.
 * **Unknown address scopes** in a hello record are skipped (each address
   carries its length); unknown transports were already kept as opaque.
+* **Keepalive flags.** Unknown flag bits are ignored and trailing bytes are
+  padding, so any field added to Keepalive later must be optional: an old
+  receiver can't tell it from padding.
 * **Status bytes** take only their defined values (0 or 1); others are
   rejected. CREATE's flags byte follows the flags rule below.
 * **Extensions (wire v13).** Exact decoding means a field can't be added to
@@ -1741,10 +1855,15 @@ Loss is handled at the ends, with no per-message state in the tunnel:
     walk header and record body (signed), every multi-hop message (the
     directory, path trace, route search and sample messages, Data and
     EncryptedData), address records, and the TNS bundle.
-    Messages small and frequent enough that two bytes matter (cells, link
-    frames, route updates) don't. Link-local ones
+    Route updates, digests and requests carry an empty block too: it is
+    sent empty, read leniently (an unknown critical entry is not refused)
+    and, for RouteDigest, not part of the digest. Messages small and
+    frequent enough that two bytes matter (cells, link frames) don't. Link-local ones
     change through the link version range; cells through the cell-crypto
     version.
+  * **Limits.** A block has at most 255 entries and each value is at most
+    65535 bytes. Larger data belongs in a message field (the `u32` lengths)
+    or in chunks, not in an extension.
   * **Forwarders keep `ext`.** A node passing a message on re-sends the
     block it received, so a new field is not lost at the first old hop.
   * **Never bump a version byte that readers compare for equality**
@@ -1934,7 +2053,7 @@ link.
 
 ### Address lifetime correction (wire v6)
 
-Address signatures use the domain `tarnet address v2` and cover the peer,
+Address signatures use the domain `tarnet address v3` (`v2` when wire v6 introduced the rule; the label has changed since) and cover the peer,
 sequence and entries, excluding the remaining TTL. Stores and caches clamp
 TTL, never extend a held version, and replies carry only its remaining
 whole seconds. Wire v6 rejects earlier peers because v5 signed the TTL.

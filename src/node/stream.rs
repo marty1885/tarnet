@@ -8,6 +8,9 @@ pub(super) struct StreamState {
     pub channel: Mutex<Channel>,
     pub notify: tokio::sync::Notify,
     pub accepted: std::sync::atomic::AtomicBool,
+    /// What the STREAM_BEGIN that opened this stream asked for (service,
+    /// mode, port); a repeat is confirmed only if it asks for the same.
+    pub begun: std::sync::OnceLock<Vec<u8>>,
     remote_fin: std::sync::Mutex<Option<u32>>,
     remote_closed: std::sync::atomic::AtomicBool,
     /// Packet delivery runs separately from the circuit's receive/ACK lane.
@@ -95,7 +98,8 @@ const KIND_FIN: u8 = 1;
 /// Part of an application message too large for one cell:
 /// `msg_id(u16) || index(u16) || count(u16) || bytes`.
 const KIND_FRAGMENT: u8 = 2;
-/// Unsequenced persist probe. Does not occupy channel state or receive credit.
+/// Persist probe: carries the next sequence number without consuming it, and
+/// occupies no channel state or receive credit.
 const KIND_PROBE: u8 = 3;
 /// A fragment's fields after its kind byte: msg_id, index, count.
 const FRAGMENT_FIELDS: usize = 6;
@@ -418,6 +422,7 @@ impl Node {
             )),
             notify: tokio::sync::Notify::new(),
             accepted: std::sync::atomic::AtomicBool::new(false),
+            begun: std::sync::OnceLock::new(),
             remote_fin: std::sync::Mutex::new(None),
             remote_closed: std::sync::atomic::AtomicBool::new(false),
             delivery_tx,
@@ -865,8 +870,10 @@ impl Node {
             .map(|l| u16::from_be_bytes([l[0], l[1]]) as usize)
             .filter(|&len| data.len() >= 2 + len)
             .ok_or_else(|| Error::Wire("truncated stream DATA+ACK".into()))?;
-        self.handle_stream_ack(key, &data[2..2 + len]).await?;
-        self.handle_stream_data(key, &data[2 + len..]).await
+        // An ACK this release can't read doesn't cost the packet with it.
+        let acked = self.handle_stream_ack(key, &data[2..2 + len]).await;
+        self.handle_stream_data(key, &data[2 + len..]).await?;
+        acked
     }
 
     pub(super) async fn handle_stream_ack(&self, key: CircuitKey, data: &[u8]) -> Result<()> {

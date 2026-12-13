@@ -110,31 +110,14 @@ const TNS_RECORD_DOMAIN: &[u8] = b"tarnet tns record v2";
 /// Version byte for the authenticity bundle wire format.
 const TNS_BUNDLE_VERSION: u8 = 2;
 
-/// Shared-namespace location used by closed resource pools: a name every
-/// member computes alone, so `H`. Published TNS labels use
-/// `label_lookup_keys` and blinded keys instead.
-pub fn tns_dht_key(zone: &ServiceId, label: &str) -> DhtId {
+/// Location of one lane of a pool label: a name every member computes
+/// alone, so `H`. Each lane is its own location, as in TNS, so a location
+/// holds one record per member (a DHT key holds 16).
+pub fn pool_location(zone: &ServiceId, label: &str, lane: u8) -> DhtId {
     DhtId(crate::dht::h64(
-        "tarnet pool location v1",
-        &[zone.as_bytes(), &(label.len() as u16).to_be_bytes(), label.as_bytes()],
+        "tarnet pool location v2",
+        &[zone.as_bytes(), &(label.len() as u16).to_be_bytes(), label.as_bytes(), &[lane]],
     ))
-}
-
-/// Mint a fresh **disposable** DHT signing key for a record.
-///
-/// This key signs the DHT record but is NOT a trust root — authenticity is the
-/// inner master signature in the bundle. Its only jobs are (a) carrying a signer
-/// pubkey that reveals nothing about the zone owner and (b) preventing anyone
-/// else from overwriting this record at the storage layer.
-///
-/// It MUST be post-quantum (default FalconEd25519 scheme): the disposable pubkey
-/// is published in clear, so a non-PQ key would let a quantum adversary forge its
-/// signature and overwrite the legitimate record with junk — a denial-of-
-/// resolution. Falcon has no deterministic keygen from a seed, so this is random
-/// per publish; republishes therefore land in new slots (bounded by TTL/LRU) and
-/// readers dedup by author taking the max sequence.
-pub(crate) fn disposable_record_key() -> Keypair {
-    Keypair::generate_disposable()
 }
 
 // ── Confidentiality layer (seal/unseal) ──
@@ -144,26 +127,26 @@ pub(crate) fn disposable_record_key() -> Keypair {
 // anyone who knows the name derives the same key. Authentication is the inner
 // master signature (see the bundle layer below).
 
-/// Run `f` with the pool seal's domain: the name is namespace and label, and
-/// the associated data binds the record's location.
-fn with_pool_domain<T>(namespace: &ServiceId, label: &str, f: impl FnOnce(&SealDomain) -> T) -> T {
+/// Run `f` with the pool seal's domain: the name is namespace, label and
+/// lane, and the associated data binds the record's location.
+fn with_pool_domain<T>(namespace: &ServiceId, label: &str, lane: u8, f: impl FnOnce(&SealDomain) -> T) -> T {
     f(&SealDomain {
-        name_kdf: "tarnet pool encryption v1",
-        seal_kdf: "tarnet pool seal v1",
-        name: &[namespace.as_bytes(), &(label.len() as u16).to_be_bytes(), label.as_bytes()],
-        aad: tns_dht_key(namespace, label).as_bytes(),
+        name_kdf: "tarnet pool encryption v2",
+        seal_kdf: "tarnet pool seal v2",
+        name: &[namespace.as_bytes(), &(label.len() as u16).to_be_bytes(), label.as_bytes(), &[lane]],
+        aad: pool_location(namespace, label, lane).as_bytes(),
     })
 }
 
 /// Seal plaintext under the name-derived key and `suite`. Returns
 /// `hash(u16) || cipher(u16) || salt(32) || aead`.
-pub(crate) fn seal_with(suite: crate::suite::Choice, namespace: &ServiceId, label: &str, plaintext: &[u8]) -> Vec<u8> {
-    with_pool_domain(namespace, label, |d| publication::seal(suite, d, plaintext))
+pub(crate) fn seal_with(suite: crate::suite::Choice, namespace: &ServiceId, label: &str, lane: u8, plaintext: &[u8]) -> Vec<u8> {
+    with_pool_domain(namespace, label, lane, |d| publication::seal(suite, d, plaintext))
 }
 
 /// Reverse of [`seal_with`]; refuses a pair our policy refuses.
-pub(crate) fn unseal(namespace: &ServiceId, label: &str, blob: &[u8]) -> Result<Vec<u8>> {
-    with_pool_domain(namespace, label, |d| publication::open_sealed(d, blob))
+pub(crate) fn unseal(namespace: &ServiceId, label: &str, lane: u8, blob: &[u8]) -> Result<Vec<u8>> {
+    with_pool_domain(namespace, label, lane, |d| publication::open_sealed(d, blob))
         .ok_or_else(|| Error::Crypto("pool record could not be opened".into()))
 }
 
@@ -175,12 +158,13 @@ pub(crate) fn unseal(namespace: &ServiceId, label: &str, blob: &[u8]) -> Result<
 // No homomorphic key-blinding is used, so this is fully PQ (the master signature
 // is Falcon when the zone is PQ).
 
-/// A parsed bundle: `ver(1) || algo(1) || pk_len(2) || master_pubkey || seq(8) ||
-/// recs_len(4) || records || ext || sig_len(2) || master_sig`.
+/// A parsed bundle: `ver(1) || algo(1) || pk_len(4) || master_pubkey || seq(8) ||
+/// expires_at(8) || recs_len(4) || records || ext || sig_len(4) || master_sig`.
 struct Bundle {
     algo: u8,
     pubkey: Vec<u8>,
     sequence: u64,
+    expires_at: u64,
     records: Vec<u8>,
     ext: tarnet_api::ext::Ext,
     sig: Vec<u8>,
@@ -193,9 +177,9 @@ impl Bundle {
             return None;
         }
         let algo = r.read_u8().ok()?;
-        let pk_len = r.read_u16().ok()? as usize;
-        let pubkey = r.read_bytes(pk_len).ok()?;
+        let pubkey = r.read_vec().ok()?;
         let sequence = r.read_u64().ok()?;
+        let expires_at = r.read_u64().ok()?;
         let recs_len = r.read_u32().ok()? as usize;
         // Bound before Reader's pos+n arithmetic, including on 32-bit clients.
         if recs_len > r.remaining() {
@@ -203,22 +187,24 @@ impl Bundle {
         }
         let records = r.read_bytes(recs_len).ok()?;
         let ext = r.read_ext(&[]).ok()?;
-        let sig_len = r.read_u16().ok()? as usize;
-        let sig = r.read_bytes(sig_len).ok()?;
+        let sig = r.read_vec().ok()?;
         r.finish().ok()?;
-        Some(Self { algo, pubkey, sequence, records, ext, sig })
+        Some(Self { algo, pubkey, sequence, expires_at, records, ext, sig })
     }
 }
 
 /// Canonical message the master signature covers. Binds namespace + label +
-/// sequence so a record can't be replayed into another name or rolled within one.
-fn bundle_signable(namespace: &ServiceId, label: &str, sequence: u64, records_ser: &[u8], ext: &tarnet_api::ext::Ext) -> Vec<u8> {
-    let mut m = Vec::with_capacity(TNS_RECORD_DOMAIN.len() + 32 + 2 + label.len() + 8 + 4 + records_ser.len() + ext.encoded_len());
+/// sequence so a record can't be replayed into another name or rolled within
+/// one, and the expiry, so a storage node can't keep serving it past its life
+/// (the DHT TTL isn't signed).
+fn bundle_signable(namespace: &ServiceId, label: &str, sequence: u64, expires_at: u64, records_ser: &[u8], ext: &tarnet_api::ext::Ext) -> Vec<u8> {
+    let mut m = Vec::with_capacity(TNS_RECORD_DOMAIN.len() + 32 + 2 + label.len() + 16 + 4 + records_ser.len() + ext.encoded_len());
     m.extend_from_slice(TNS_RECORD_DOMAIN);
     m.extend_from_slice(namespace.as_bytes());
     m.extend_from_slice(&(label.len() as u16).to_be_bytes());
     m.extend_from_slice(label.as_bytes());
     m.extend_from_slice(&sequence.to_be_bytes());
+    m.extend_from_slice(&expires_at.to_be_bytes());
     m.extend_from_slice(&(records_ser.len() as u32).to_be_bytes());
     m.extend_from_slice(records_ser);
     ext.encode(&mut m);
@@ -232,25 +218,25 @@ pub(crate) fn build_bundle(
     namespace: &ServiceId,
     label: &str,
     sequence: u64,
+    expires_at: u64,
     records: &[TnsRecord],
 ) -> Vec<u8> {
     let records_ser = serialize_record_set(records);
     let pubkey = owner.identity.signing.signing_pubkey_bytes();
     let algo = owner.identity.signing_algo() as u8;
     let ext = tarnet_api::ext::Ext::new();
-    let sig = owner.identity.sign(&bundle_signable(namespace, label, sequence, &records_ser, &ext));
+    let sig = owner.identity.sign(&bundle_signable(namespace, label, sequence, expires_at, &records_ser, &ext));
 
-    let mut b = Vec::with_capacity(1 + 1 + 2 + pubkey.len() + 8 + 4 + records_ser.len() + 2 + sig.len());
+    let mut b = Vec::with_capacity(1 + 1 + 4 + pubkey.len() + 16 + 4 + records_ser.len() + ext.encoded_len() + 4 + sig.len());
     b.push(TNS_BUNDLE_VERSION);
     b.push(algo);
-    b.extend_from_slice(&(pubkey.len() as u16).to_be_bytes());
-    b.extend_from_slice(&pubkey);
+    crate::codec::write_vec(&mut b, &pubkey);
     b.extend_from_slice(&sequence.to_be_bytes());
+    b.extend_from_slice(&expires_at.to_be_bytes());
     b.extend_from_slice(&(records_ser.len() as u32).to_be_bytes());
     b.extend_from_slice(&records_ser);
     ext.encode(&mut b);
-    b.extend_from_slice(&(sig.len() as u16).to_be_bytes());
-    b.extend_from_slice(&sig);
+    crate::codec::write_vec(&mut b, &sig);
     b
 }
 
@@ -272,7 +258,11 @@ pub(crate) fn open_bundle(
     require_owner: bool,
 ) -> Option<(Vec<TnsRecord>, u64, ServiceId)> {
     let b = Bundle::parse(plaintext)?;
-    let signable = bundle_signable(namespace, label, b.sequence, &b.records, &b.ext);
+    // Past its signed expiry (with the TNS clock-skew allowance): gone.
+    if crate::dht::unix_secs() > b.expires_at.saturating_add(publication::CLOCK_SKEW) {
+        return None;
+    }
+    let signable = bundle_signable(namespace, label, b.sequence, b.expires_at, &b.records, &b.ext);
     // The author is whoever holds the key; owners are checked below.
     if !crate::identity::verify_signed(certs, crate::identity::SignedBy::AnyIdentity, Some(b.algo), &b.pubkey, &signable, &b.sig) {
         return None;
@@ -287,7 +277,8 @@ pub(crate) fn open_bundle(
 
 // ── Claim publish / resolve (closed pool) ──
 //
-// A claim is published at `tns_dht_key(pool_root, service)` as a SignedContent
+// A claim is published at `pool_location(pool_root, service, lane)` for every
+// lane as a SignedContent
 // record carrying a TNS authenticity bundle: the record SET is sealed under the
 // pool-root-derived key (so only members holding K, from which the unguessable
 // pool_root is derived, can locate and read it) and the bundle is signed by the
@@ -334,14 +325,16 @@ pub async fn publish_claim(
 }
 
 /// Withdraw this member's claim by publishing an empty (tombstone) record set with a
-/// fresh (higher) sequence and short TTL, so consumers drop it immediately.
+/// fresh (higher) sequence. It lives as long as a claim can, so a storage node the
+/// withdraw missed can't bring the claim back after the tombstone expired elsewhere.
 pub async fn withdraw_claim(
     node: &Node,
     pool_root: &ServiceId,
     member_keypair: &Keypair,
     service: &str,
 ) -> Result<()> {
-    publish_record_set(node, pool_root, member_keypair, service, &[], 1).await
+    let ttl = crate::dht::MAX_RECORD_TTL.as_secs() as u32;
+    publish_record_set(node, pool_root, member_keypair, service, &[], ttl).await
 }
 
 /// Low-level: seal a member's authenticity bundle under the pool key and put it
@@ -357,19 +350,25 @@ async fn publish_record_set(
     records: &[TnsRecord],
     ttl_secs: u32,
 ) -> Result<()> {
-    let dht_key = tns_dht_key(pool_root, label);
     let sequence = node.next_dht_sequence().await;
-    let bundle = build_bundle(member_keypair, pool_root, label, sequence, records);
-    // One copy per distinct lane pair, as TNS does, so members whose
-    // policies refuse any one hash and one cipher still read it. Readers
-    // keep one set per member (the same sequence on every copy).
+    let expires_at = crate::dht::unix_secs().saturating_add(ttl_secs as u64);
+    let bundle = build_bundle(member_keypair, pool_root, label, sequence, expires_at, records);
+    // One copy per lane, each at its own location, as TNS does, so members
+    // whose policies refuse any one hash and one cipher still read it.
+    // Every lane, even when two share a pair, so no lane a reader searches
+    // is empty. Readers keep one set per member (the same sequence on every
+    // copy).
     let policy = crate::suite::policy();
-    let pairs = publication::distinct_lane_pairs(&policy);
     let mut result = Ok(());
-    for pair in pairs {
-        let value = seal_with(pair, pool_root, label, &bundle);
-        let record_key = disposable_record_key();
-        if let Err(e) = node.dht_put_signed_at_key(&record_key, dht_key, &value, sequence, ttl_secs).await {
+    for lane in 0..publication::LANES {
+        let pair = publication::lane_pair(&policy, lane);
+        let value = seal_with(pair, pool_root, label, lane, &bundle);
+        // Per member, pool, label and lane, derived from the member's key:
+        // a republish replaces this member's copy instead of piling up next
+        // to it, and storage nodes still never see who the member is.
+        let record_key = member_keypair.derive_disposable(&[b"pool", pool_root.as_bytes(), label.as_bytes(), &[lane]]);
+        let location = pool_location(pool_root, label, lane);
+        if let Err(e) = node.dht_put_signed_at_key(&record_key, location, &value, sequence, ttl_secs).await {
             result = Err(e);
         }
     }
@@ -380,22 +379,24 @@ async fn publish_record_set(
 /// member. `require_owner` is false: any member's master signature is accepted,
 /// since pool authority is membership (knowing K), bound to `pool_root`.
 ///
-/// Records are signed by disposable (random, non-deterministic) DHT keys, so a
-/// member's republishes appear as distinct slots until they expire; we dedup by
-/// author (the member's master identity), keeping each member's highest-sequence
-/// set, so a stale slot can't shadow a fresh one or double-count an endpoint.
+/// Records are signed by disposable DHT keys derived per member, label and
+/// lane, so a republish replaces the member's copy; every lane carries the
+/// same set, and a copy under an older algorithm can linger until it
+/// expires, so we dedup by author (the member's master identity), keeping
+/// each member's highest-sequence set, so a stale slot can't shadow a fresh
+/// one or double-count an endpoint.
 fn decrypt_all_sets(
     certs: &crate::identity::CertStore,
-    node_records: &[crate::dht::DhtRecord],
+    node_records: &[(u8, crate::dht::DhtRecord)],
     pool_root: &ServiceId,
     label: &str,
 ) -> Vec<(ServiceId, Vec<TnsRecord>)> {
     let mut latest: HashMap<ServiceId, (u64, Vec<TnsRecord>)> = HashMap::new();
-    for record in node_records {
+    for (lane, record) in node_records {
         if record.record_type != crate::types::RecordType::SignedContent {
             continue;
         }
-        let plaintext = match unseal(pool_root, label, &record.value) {
+        let plaintext = match unseal(pool_root, label, *lane, &record.value) {
             Ok(v) => v,
             Err(_) => continue,
         };
@@ -445,30 +446,50 @@ fn record_set_to_endpoint(certs: &crate::identity::CertStore, author: &ServiceId
     })
 }
 
-/// The record sets members published under `label`, searched for until
-/// `timeout`: everything that has arrived once the first set has.
+/// The record sets members published under `label`, searched for at every
+/// lane until `timeout`. Once one lane has its records, the others get as
+/// long again as it took, then the search stops with what has arrived.
 async fn search_sets(node: &Node, pool_root: &ServiceId, label: &str, timeout: Duration) -> Vec<(ServiceId, Vec<TnsRecord>)> {
-    let deadline = Instant::now() + timeout;
-    let mut search = node.dht_search(tns_dht_key(pool_root, label), deadline).await;
-    let mut records = Vec::new();
-    let mut sets = Vec::new();
-    while let Some(rec) = search.next().await {
-        // A member's rooted identity signs its set: fetch its certificate
-        // if this node hasn't seen it.
-        if let Ok(plaintext) = unseal(pool_root, label, &rec.record().value) {
-            if let Some(r) = bundle_signer_ref(&plaintext) {
-                // Within the search's own deadline: a fetch can take a DHT
-                // walk, and several in a row mustn't overrun it.
-                let _ = tokio::time::timeout_at(deadline.into(), node.fetch_cert(r, None)).await;
+    use futures_util::stream::{FuturesUnordered, StreamExt as _};
+    let start = Instant::now();
+    let deadline = start + timeout;
+    let found = std::sync::Mutex::new(Vec::new());
+    let found = &found;
+    // Each lane collects until its search ends; the grace cutoff below
+    // decides when to stop waiting for the rest.
+    let mut lanes: FuturesUnordered<_> = (0..publication::LANES)
+        .map(|lane| async move {
+            let mut search = node.dht_search(pool_location(pool_root, label, lane), deadline).await;
+            while let Some(rec) = search.next().await {
+                found.lock().unwrap().push((lane, rec.into_inner()));
             }
+        })
+        .collect();
+    let mut cutoff = deadline;
+    loop {
+        // Wake at least every 50 ms to notice the first record arriving.
+        let wake = cutoff.min(Instant::now() + Duration::from_millis(50));
+        match tokio::time::timeout_at(wake.into(), lanes.next()).await {
+            Ok(None) => break,
+            _ if Instant::now() >= cutoff => break,
+            _ => {}
         }
-        records.push(rec.into_inner());
-        sets = decrypt_all_sets(node.certs(), &records, pool_root, label);
-        if !sets.is_empty() && search.is_idle() {
-            break;
+        if cutoff == deadline && !found.lock().unwrap().is_empty() {
+            cutoff = (Instant::now() + start.elapsed().max(Duration::from_secs(1))).min(deadline);
         }
     }
-    sets
+    drop(lanes);
+    let records = std::mem::take(&mut *found.lock().unwrap());
+    // Members' rooted identities sign their sets: fetch certificates this
+    // node hasn't seen, all at once, within what is left of the deadline.
+    let refs: std::collections::HashSet<_> = records
+        .iter()
+        .filter_map(|(lane, rec)| unseal(pool_root, label, *lane, &rec.value).ok())
+        .filter_map(|pt| bundle_signer_ref(&pt))
+        .collect();
+    let fetches = refs.into_iter().map(|r| node.fetch_cert(r, None));
+    let _ = tokio::time::timeout_at(deadline.max(Instant::now() + Duration::from_secs(1)).into(), futures_util::future::join_all(fetches)).await;
+    decrypt_all_sets(node.certs(), &records, pool_root, label)
 }
 
 /// Resolve the live endpoint set for `service` in the pool. One endpoint per member.
@@ -547,8 +568,9 @@ mod tests {
             TnsRecord::Identity(ServiceId::from_signing_pubkey(&[1; 32])),
             TnsRecord::Identity(ServiceId::from_signing_pubkey(&[2; 32])),
         ];
-        let blob = seal_with(crate::suite::policy().preferred(), &zone, label, &serialize_record_set(&records));
-        let decrypted = deserialize_record_set(&unseal(&zone, label, &blob).unwrap()).unwrap();
+        let blob = seal_with(crate::suite::policy().preferred(), &zone, label, 0, &serialize_record_set(&records));
+        let decrypted = deserialize_record_set(&unseal(&zone, label, 0, &blob).unwrap()).unwrap();
+        assert!(unseal(&zone, label, 1, &blob).is_err(), "each lane has its own seal");
         assert_eq!(decrypted, records);
     }
 
@@ -563,7 +585,8 @@ mod tests {
         let zone = owner.identity.service_id();
         let label = "www";
         let recs = vec![TnsRecord::Text("ok".into())];
-        let b = build_bundle(&owner, &zone, label, 7, &recs);
+        let later = crate::dht::unix_secs() + 600;
+        let b = build_bundle(&owner, &zone, label, 7, later, &recs);
 
         // Valid: right owner, right (zone,label).
         let (got, seq, author) = open_bundle(&certs, &zone, label, &b, true).unwrap();
@@ -584,9 +607,14 @@ mod tests {
 
         // A bundle signed by a NON-owner for `zone` is rejected under require_owner
         // (the forgery hole), but accepted in pool mode (any member may write).
-        let evil = build_bundle(&attacker, &zone, label, 8, &recs);
+        let evil = build_bundle(&attacker, &zone, label, 8, later, &recs);
         assert!(open_bundle(&certs, &zone, label, &evil, true).is_none());
         assert!(open_bundle(&certs, &zone, label, &evil, false).is_some());
+
+        // Past its signed expiry (beyond the skew allowance) it no longer opens.
+        let past = crate::dht::unix_secs() - publication::CLOCK_SKEW - 1;
+        let expired = build_bundle(&owner, &zone, label, 9, past, &recs);
+        assert!(open_bundle(&certs, &zone, label, &expired, true).is_none());
     }
 
     #[test]
@@ -595,16 +623,16 @@ mod tests {
         let wrong_zone = ServiceId::from_signing_pubkey(&[0x43; 32]);
         let label = "www";
         let records = vec![TnsRecord::Identity(ServiceId::from_signing_pubkey(&[1; 32]))];
-        let blob = seal_with(crate::suite::policy().preferred(), &zone, label, &serialize_record_set(&records));
-        assert!(unseal(&wrong_zone, label, &blob).is_err());
+        let blob = seal_with(crate::suite::policy().preferred(), &zone, label, 0, &serialize_record_set(&records));
+        assert!(unseal(&wrong_zone, label, 0, &blob).is_err());
     }
 
     #[test]
     fn wrong_label_cannot_decrypt() {
         let zone = ServiceId::from_signing_pubkey(&[0x42; 32]);
         let records = vec![TnsRecord::Identity(ServiceId::from_signing_pubkey(&[1; 32]))];
-        let blob = seal_with(crate::suite::policy().preferred(), &zone, "www", &serialize_record_set(&records));
-        assert!(unseal(&zone, "mail", &blob).is_err());
+        let blob = seal_with(crate::suite::policy().preferred(), &zone, "www", 0, &serialize_record_set(&records));
+        assert!(unseal(&zone, "mail", 0, &blob).is_err());
     }
 
     #[test]
@@ -614,32 +642,42 @@ mod tests {
         for &hash in HashId::ALL {
             for &cipher in CipherId::ALL {
                 let suite = Choice { hash, cipher };
-                let blob = seal_with(suite, &zone, "svc", b"members");
+                let blob = seal_with(suite, &zone, "svc", 0, b"members");
                 assert_eq!(&blob[..4], &suite.to_bytes());
-                assert_eq!(unseal(&zone, "svc", &blob).unwrap(), b"members");
+                assert_eq!(unseal(&zone, "svc", 0, &blob).unwrap(), b"members");
                 let mut relabelled = blob.clone();
                 relabelled[3] ^= 1;
-                assert!(unseal(&zone, "svc", &relabelled).is_err());
+                assert!(unseal(&zone, "svc", 0, &relabelled).is_err());
             }
         }
     }
 
     #[test]
+    fn a_member_signs_one_label_with_one_stable_disposable_key() {
+        let member = Keypair::generate();
+        let ctx = |label: &str| member.derive_disposable(&[b"pool", &[7; 32], label.as_bytes(), &[0, 1], &[0, 2]]);
+        assert_eq!(ctx("svc").peer_id(), ctx("svc").peer_id(), "a republish replaces the same signer's record");
+        assert_ne!(ctx("svc").peer_id(), ctx("other").peer_id());
+        assert_ne!(ctx("svc").peer_id(), member.peer_id(), "storage nodes can't tell who the member is");
+        assert_ne!(ctx("svc").peer_id(), Keypair::generate().derive_disposable(&[b"pool", &[7; 32], b"svc", &[0, 1], &[0, 2]]).peer_id());
+    }
+
+    #[test]
     fn dht_key_deterministic() {
         let zone = ServiceId::from_signing_pubkey(&[0x42; 32]);
-        assert_eq!(tns_dht_key(&zone, "www"), tns_dht_key(&zone, "www"));
+        assert_eq!(pool_location(&zone, "www", 0), pool_location(&zone, "www", 0));
     }
 
     #[test]
     fn dht_key_differs_by_label() {
         let zone = ServiceId::from_signing_pubkey(&[0x42; 32]);
-        assert_ne!(tns_dht_key(&zone, "www"), tns_dht_key(&zone, "mail"));
+        assert_ne!(pool_location(&zone, "www", 0), pool_location(&zone, "mail", 0));
     }
 
     #[test]
     fn dht_key_differs_by_zone() {
         let zone1 = ServiceId::from_signing_pubkey(&[0x42; 32]);
         let zone2 = ServiceId::from_signing_pubkey(&[0x43; 32]);
-        assert_ne!(tns_dht_key(&zone1, "www"), tns_dht_key(&zone2, "www"));
+        assert_ne!(pool_location(&zone1, "www", 0), pool_location(&zone2, "www", 0));
     }
 }

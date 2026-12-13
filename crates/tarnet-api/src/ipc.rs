@@ -128,25 +128,51 @@ pub const METHOD_IDENTITY_CERTIFICATE: u16 = 0x003B;
 pub const METHOD_IMPORT_CERTIFICATE: u16 = 0x003C;
 /// Set an identity's circuit hold time: (label, Option<u32> seconds) → u32.
 pub const METHOD_SET_IDENTITY_HOLD: u16 = 0x003D;
+/// The daemon's crypto policy: () → `suite::Offer` (hashes, ciphers and KEMs
+/// it accepts, best first).
+pub const METHOD_CRYPTO_POLICY: u16 = 0x003E;
+/// What the daemon is: () → [`DaemonInfo`].
+pub const METHOD_DAEMON_INFO: u16 = 0x003F;
 
 // ── Response status codes ──
 
 pub const STATUS_OK: u8 = 0x00;
 pub const STATUS_NOT_FOUND: u8 = 0x01;
 pub const STATUS_ERROR: u8 = 0x02;
+/// The daemon doesn't know the method (it is older than the client): the
+/// payload is a message. Clients map it to `ApiError::Unsupported`, so an
+/// application can fall back instead of failing.
+pub const STATUS_UNSUPPORTED: u8 = 0x03;
+
+/// Who the daemon is, for applications that adapt to its version
+/// ([`METHOD_DAEMON_INFO`]). Fields only ever get added.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct DaemonInfo {
+    /// The node's release (`tarnet` crate version).
+    pub version: String,
+    /// Lowest wire version the node speaks.
+    pub wire_min: u8,
+    /// Highest wire version the node speaks.
+    pub wire_max: u8,
+    /// Lowest IPC version the daemon accepts.
+    pub ipc_min: u16,
+    /// Highest IPC version the daemon speaks.
+    pub ipc_max: u16,
+}
 
 // ── Event types ──
 
 pub const EVENT_DATA: u16 = 0x0001;
 pub const EVENT_TUNNEL: u16 = 0x0002;
 pub const EVENT_WATCH: u16 = 0x0003;
-/// Connection data received: conn_id(u32) || data
+/// Connection data received: [`ConnDataEvent`].
 pub const EVENT_CONN_DATA: u16 = 0x0004;
-/// Connection closed by remote: conn_id(u32)
+/// Connection closed by remote: [`ConnEvent`].
 pub const EVENT_CONN_CLOSED: u16 = 0x0005;
-/// Connection paused while its circuit is repaired: conn_id(u32)
+/// Connection paused while its circuit is repaired: [`ConnEvent`].
 pub const EVENT_CONN_SUSPENDED: u16 = 0x0006;
-/// Connection's circuit repaired: conn_id(u32)
+/// Connection's circuit repaired: [`ConnEvent`].
 pub const EVENT_CONN_RESUMED: u16 = 0x0007;
 
 // ── Parsed frames ──
@@ -322,9 +348,9 @@ pub async fn recv_frame<R: AsyncReadExt + Unpin>(reader: &mut R) -> ApiResult<Ip
 // ── Version handshake ──
 
 /// IPC protocol version. Increment when making breaking changes.
-pub const IPC_VERSION: u16 = 6;
+pub const IPC_VERSION: u16 = 7;
 /// Minimum IPC version we can talk to.
-pub const IPC_MIN_VERSION: u16 = 6;
+pub const IPC_MIN_VERSION: u16 = 7;
 /// Magic bytes for version handshake.
 pub const IPC_MAGIC: &[u8; 4] = b"TNET";
 
@@ -388,9 +414,14 @@ pub async fn handshake_server<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 
 // ── MessagePack payload helpers ──
 
-/// Encode a value as MessagePack bytes for IPC payload.
+/// Encode a value as MessagePack bytes for IPC payload. Structs are maps
+/// keyed by field name, so a struct can gain fields without breaking the
+/// other side: a reader ignores keys it doesn't know, and a field added later
+/// must be `#[serde(default)]` so a reader of an older sender fills it in.
+/// (Positional tuples, like some request bodies, can't grow: change one by
+/// adding a method.)
 pub fn encode_payload<T: serde::Serialize + ?Sized>(value: &T) -> Vec<u8> {
-    rmp_serde::to_vec(value).expect("msgpack encode failed")
+    rmp_serde::to_vec_named(value).expect("msgpack encode failed")
 }
 
 /// Decode a MessagePack IPC payload.
@@ -557,6 +588,13 @@ pub struct IdentityEntry {
     pub kem_algos: Vec<u8>,
 }
 
+/// Event about one connection (closed, suspended, resumed). A named map, so
+/// later releases can add fields (a close reason, say).
+#[derive(Serialize, Deserialize)]
+pub struct ConnEvent {
+    pub conn_id: u32,
+}
+
 /// Event: connection data received.
 #[derive(Serialize, Deserialize)]
 pub struct ConnDataEvent {
@@ -628,6 +666,32 @@ pub fn defaults_path_for(config_dir: &std::path::Path) -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
+
+    /// Structs travel as maps: an older reader ignores a field added later,
+    /// and a newer reader fills a field an older sender lacks with its default.
+    #[test]
+    fn ipc_structs_can_gain_fields_both_ways() {
+        #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Default)]
+        struct Old {
+            a: u32,
+            b: String,
+        }
+        #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Default)]
+        struct New {
+            a: u32,
+            b: String,
+            #[serde(default)]
+            c: Vec<u8>,
+        }
+        let new = New { a: 1, b: "x".into(), c: vec![9] };
+        let old: Old = decode_payload(&encode_payload(&new)).unwrap();
+        assert_eq!(old, Old { a: 1, b: "x".into() });
+        let back: New = decode_payload(&encode_payload(&old)).unwrap();
+        assert_eq!(back, New { a: 1, b: "x".into(), c: vec![] });
+        let info: DaemonInfo = decode_payload(&encode_payload(&Old::default())).unwrap();
+        assert_eq!(info, DaemonInfo::default());
+    }
+
     use super::*;
 
     #[test]

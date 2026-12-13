@@ -27,10 +27,11 @@ pub const MIN_TTL: u32 = 60;
 /// can still be passed off as current.
 pub const MAX_TTL: u32 = 6 * 3600;
 pub const MAX_VALUE_BYTES: usize = 60 * 1024;
-/// Largest value storage nodes and readers accept: above what this release
-/// writes (and under the wire's u16 length), so a later release can write
-/// more.
-pub const READ_MAX_VALUE_BYTES: usize = 64_000;
+/// Largest value storage nodes and readers accept, for every record type:
+/// well above what this release writes, so a later release can write more.
+/// 160 KiB leaves room in a 256 KiB message for the largest signatures and
+/// keys alongside it.
+pub const READ_MAX_VALUE_BYTES: usize = 160 * 1024;
 /// The value of a direct identity's ZoneKey descriptor. A rooted identity's
 /// descriptor carries its certificate instead.
 pub const KEY_MARKER: &[u8] = b"tarnet tns public key v3";
@@ -333,15 +334,13 @@ fn build_expiring(
         .identity
         .sign(&inner_message(&sid, label, lane, sequence, expires_at, set, &tarnet_api::ext::Ext::new()));
     let mut plaintext = vec![VERSION, owner.identity.signing_algo() as u8];
-    plaintext.extend_from_slice(&(pk.len() as u16).to_be_bytes());
-    plaintext.extend_from_slice(&pk);
+    crate::codec::write_vec(&mut plaintext, &pk);
     plaintext.extend_from_slice(&sequence.to_be_bytes());
     plaintext.extend_from_slice(&expires_at.to_be_bytes());
     plaintext.extend_from_slice(&(set.len() as u32).to_be_bytes());
     plaintext.extend_from_slice(set);
     tarnet_api::ext::Ext::new().encode(&mut plaintext);
-    plaintext.extend_from_slice(&(sig.len() as u16).to_be_bytes());
-    plaintext.extend_from_slice(&sig);
+    crate::codec::write_vec(&mut plaintext, &sig);
     seal_candidate(owner, label, lane, &plaintext, ttl)
 }
 
@@ -359,18 +358,6 @@ pub(crate) fn lane_pair(policy: &crate::suite::SuitePolicy, lane: u8) -> crate::
     }
 }
 
-/// The distinct pairs the lanes are sealed under: with a small policy two
-/// lanes can share one.
-pub(crate) fn distinct_lane_pairs(policy: &crate::suite::SuitePolicy) -> Vec<crate::suite::Choice> {
-    let mut pairs = Vec::new();
-    for lane in 0..LANES {
-        let pair = lane_pair(policy, lane);
-        if !pairs.contains(&pair) {
-            pairs.push(pair);
-        }
-    }
-    pairs
-}
 
 #[cfg(test)]
 mod lane_tests {
@@ -487,8 +474,7 @@ fn open_inner(
         return None;
     }
     let algo = r.read_u8().ok()?;
-    let key_len = r.read_u16().ok()? as usize;
-    let inner_pk = r.read_bytes(key_len).ok()?;
+    let inner_pk = r.read_vec().ok()?;
     let sequence = r.read_u64().ok()?;
     let expires_at = r.read_u64().ok()?;
     let set_len = r.read_u32().ok()? as usize;
@@ -498,8 +484,7 @@ fn open_inner(
     }
     let set = r.read_bytes(set_len).ok()?;
     let ext = r.read_ext(&[]).ok()?;
-    let sig_len = r.read_u16().ok()? as usize;
-    let signature = r.read_bytes(sig_len).ok()?;
+    let signature = r.read_vec().ok()?;
     if let Some(tarnet_api::bundle::Signer::Rooted(rr)) = tarnet_api::bundle::Signer::parse(&inner_pk) {
         if rr.sid == *sid && matches!(certs.lookup(&rr), crate::identity::Lookup::Missing) {
             *need = Some(rr);

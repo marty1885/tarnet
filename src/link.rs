@@ -67,8 +67,9 @@ const SEQ_SIZE: usize = 8;
 /// larger than a frame is fragmented.
 const MAX_LINK_MESSAGE: usize = HEADER_SIZE + MAX_PAYLOAD;
 /// Largest frame plaintext accepted from a peer. Frame size is the sender's
-/// local policy; a receiver accepts any size up to one unfragmented maximum
-/// message.
+/// local policy; a receiver accepts frames up to this size (a single
+/// message record within a frame is still limited by its u16 length, and
+/// larger messages are fragmented).
 const MAX_FRAME_PLAIN: usize = MAX_LINK_MESSAGE + 3;
 /// Largest on-the-wire frame: seq || ciphertext || tag.
 pub(crate) const MAX_LINK_FRAME: usize = SEQ_SIZE + MAX_FRAME_PLAIN + TAG_SIZE;
@@ -88,7 +89,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// it must cover the largest one a peer may send, not today's (~6 KB): a
 /// later release's handshake may carry an HQC ciphertext and an SLH-DSA
 /// machine signature (tens of KB), and nodes deployed now must not time it
-/// out. Matches the handshake receive buffer's limit.
+/// out. The receive buffer itself takes a whole wire message (`HS_BUF`).
 const HANDSHAKE_BYTES: u64 = 64 * 1024;
 /// A handshake that keeps trickling bytes is still cut off after this many
 /// deadlines, so a peer can't hold a handshake slot open forever.
@@ -931,7 +932,9 @@ impl<'a> HandshakeIo<'a> {
         } else {
             HS_RTO_LOSSY
         }
-        .max(tx_time(transport, HS_BUF as u64) * 2);
+        // Sized like the handshake deadline (3 · tx_time(HANDSHAKE_BYTES)),
+        // so a resend fires before the deadline even on the slowest links.
+        .max(tx_time(transport, HANDSHAKE_BYTES) * 2);
         Self {
             transport,
             last_sent: Vec::new(),
@@ -1575,7 +1578,7 @@ impl PeerLink {
                     .and_then(|ka| ka.probe_nonce);
                 let last = records.len().saturating_sub(1);
                 let defer = class == crate::link_sched::Class::Background
-                    || crate::link_sched::oversized_dht_record(&data, byte_cap);
+                    || crate::link_sched::oversized_droppable(&data, byte_cap);
                 for (i, bytes) in records.into_iter().enumerate() {
                     let rec = ReadyRecord {
                         bytes,

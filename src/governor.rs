@@ -166,11 +166,15 @@ impl GovernorConfig {
 impl Default for GovernorConfig {
     fn default() -> Self {
         Self {
-            max_circuits_per_peer: 100,
-            circuit_creates: (20.0 / 60.0, 20.0),
-            dht_queries: (256.0 / 60.0, 256.0),
-            dht_records: (2048.0 / 60.0, 2048.0),
-            dht_bytes: (8.0 * 1024.0 * 1024.0 / 60.0, 8.0 * 1024.0 * 1024.0),
+            // Per link peer, and a relay's neighbour carries everything its
+            // clients send: generous, since nodes deployed now keep these
+            // limits while the network and later releases grow. Over-budget
+            // traffic is shed, never punished.
+            max_circuits_per_peer: 1000,
+            circuit_creates: (2.0, 100.0),
+            dht_queries: (1024.0 / 60.0, 1024.0),
+            dht_records: (8192.0 / 60.0, 8192.0),
+            dht_bytes: (32.0 * 1024.0 * 1024.0 / 60.0, 32.0 * 1024.0 * 1024.0),
             directory: (20.0, 200.0),
             sample: (10.0, 100.0),
             route_search: (5.0, 20.0),

@@ -31,5 +31,8 @@ pub mod types;
 pub mod wire;
 
 // Re-export the service API so consumers can use it from here.
+/// This release of the node.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub use tarnet_api as api;
 pub use tarnet_api::service::ServiceApi;

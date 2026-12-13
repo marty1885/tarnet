@@ -443,9 +443,7 @@ pub trait ServiceApi: Send + Sync {
         source_identity: Option<ServiceId>,
     ) -> ApiResult<Connection> {
         if source_identity.is_some() {
-            return Err(ApiError::Protocol(
-                "source identity selection not supported".into(),
-            ));
+            return Err(crate::error::ApiError::Unsupported("source identity selection not supported".into()));
         }
         self.connect(service_id, mode, port).await
     }
@@ -537,7 +535,7 @@ pub trait ServiceApi: Send + Sync {
     /// can't obtain a signature on a daemon message.
     async fn identity_sign(&self, identity: ServiceId, context: &[u8], msg: &[u8]) -> ApiResult<AppSignature> {
         let _ = (identity, context, msg);
-        Err(ApiError::Protocol("identity_sign not supported".into()))
+        Err(crate::error::ApiError::Unsupported("identity_sign not supported".into()))
     }
 
     /// Check a signature from [`identity_sign`](Self::identity_sign).
@@ -549,7 +547,7 @@ pub trait ServiceApi: Send + Sync {
         signature: &AppSignature,
     ) -> ApiResult<bool> {
         let _ = (identity, context, msg, signature);
-        Err(ApiError::Protocol("identity_verify not supported".into()))
+        Err(crate::error::ApiError::Unsupported("identity_verify not supported".into()))
     }
 
     /// The certificate `cert_id` of `identity`, current or replaced, if the
@@ -558,7 +556,7 @@ pub trait ServiceApi: Send + Sync {
     /// stay checkable after the identity renews its certificate.
     async fn identity_certificate(&self, identity: ServiceId, cert_id: [u8; 32]) -> ApiResult<Option<Vec<u8>>> {
         let _ = (identity, cert_id);
-        Err(ApiError::Protocol("identity_certificate not supported".into()))
+        Err(crate::error::ApiError::Unsupported("identity_certificate not supported".into()))
     }
 
     /// Give the daemon a certificate to check application signatures
@@ -567,7 +565,7 @@ pub trait ServiceApi: Send + Sync {
     /// identity revoked it. Returns the identity it belongs to.
     async fn import_certificate(&self, certificate: &[u8]) -> ApiResult<ServiceId> {
         let _ = certificate;
-        Err(ApiError::Protocol("import_certificate not supported".into()))
+        Err(crate::error::ApiError::Unsupported("import_certificate not supported".into()))
     }
 
     /// Decapsulate a hybrid KEM ciphertext to `identity`'s static key under
@@ -585,19 +583,19 @@ pub trait ServiceApi: Send + Sync {
         ciphertext: &[u8],
     ) -> ApiResult<[u8; 32]> {
         let _ = (identity, kem, hash, context, ciphertext);
-        Err(ApiError::Protocol("identity_kem_decap not supported".into()))
+        Err(crate::error::ApiError::Unsupported("identity_kem_decap not supported".into()))
     }
 
     /// `identity`'s static public key under KEM `kem`.
     async fn identity_kem_pubkey(&self, identity: ServiceId, kem: crate::types::KemAlgo) -> ApiResult<Vec<u8>> {
         let _ = (identity, kem);
-        Err(ApiError::Protocol("identity_kem_pubkey not supported".into()))
+        Err(crate::error::ApiError::Unsupported("identity_kem_pubkey not supported".into()))
     }
 
     /// [`dht_put_signed`](Self::dht_put_signed) signed by `identity`.
     async fn dht_put_signed_as(&self, identity: ServiceId, value: &[u8], ttl_secs: u32) -> ApiResult<ContentHandle> {
         let _ = (identity, value, ttl_secs);
-        Err(ApiError::Protocol("dht_put_signed_as not supported".into()))
+        Err(crate::error::ApiError::Unsupported("dht_put_signed_as not supported".into()))
     }
 
     // ── Throwaway identities ──
@@ -607,14 +605,14 @@ pub trait ServiceApi: Send + Sync {
     /// disconnects, or when the daemon restarts.
     async fn create_ephemeral_identity(&self, options: EphemeralOptions) -> ApiResult<ServiceId> {
         let _ = options;
-        Err(ApiError::Protocol("throwaway identities not supported".into()))
+        Err(crate::error::ApiError::Unsupported("throwaway identities not supported".into()))
     }
 
     /// Drop a throwaway identity: its connections and listeners close, its
     /// keys are erased.
     async fn drop_ephemeral_identity(&self, identity: ServiceId) -> ApiResult<()> {
         let _ = identity;
-        Err(ApiError::Protocol("throwaway identities not supported".into()))
+        Err(crate::error::ApiError::Unsupported("throwaway identities not supported".into()))
     }
 
     // ── TNS: Tarnet Name System ──
@@ -649,9 +647,7 @@ pub trait ServiceApi: Send + Sync {
     /// Fetch one label's raw records in a zone, without following aliases or delegations.
     async fn tns_lookup_label(&self, zone: ServiceId, label: &str) -> ApiResult<Vec<TnsRecord>> {
         let _ = (zone, label);
-        Err(crate::error::ApiError::Service(
-            "raw TNS lookup is unsupported".into(),
-        ))
+        Err(crate::error::ApiError::Unsupported("raw TNS lookup is unsupported".into()))
     }
 
     /// Set a local label with associated records and publish flag.
@@ -711,7 +707,7 @@ pub trait ServiceApi: Send + Sync {
                 .create_identity(label, privacy, outbound_hops, crate::types::IdentityScheme::Rooted)
                 .await;
         }
-        Err(ApiError::Protocol("choosing identity algorithms is not supported".into()))
+        Err(crate::error::ApiError::Unsupported("choosing identity algorithms is not supported".into()))
     }
 
     /// List all identities: (label, service_id, privacy, outbound_hops,
@@ -749,7 +745,20 @@ pub trait ServiceApi: Send + Sync {
     /// force. Applies to circuits built afterwards.
     async fn set_identity_hold(&self, label: &str, secs: Option<u32>) -> ApiResult<u32> {
         let _ = (label, secs);
-        Err(crate::error::ApiError::Service("setting a hold time is unsupported".into()))
+        Err(crate::error::ApiError::Unsupported("setting a hold time is unsupported".into()))
+    }
+
+    /// The daemon's release and the wire and IPC version ranges it speaks.
+    async fn daemon_info(&self) -> ApiResult<crate::ipc::DaemonInfo> {
+        Err(crate::error::ApiError::Unsupported("daemon info".into()))
+    }
+
+    /// The hashes, ciphers and KEMs the node accepts, best first (its
+    /// `[crypto]` policy). An application building its own objects with
+    /// `tarnet-crypto` writes with the first of each and refuses what isn't
+    /// listed, so it follows the operator's refusals.
+    async fn crypto_policy(&self) -> ApiResult<crate::suite::Offer> {
+        Err(crate::error::ApiError::Unsupported("reading the crypto policy is unsupported".into()))
     }
 
     // ── Daemon info ──
@@ -778,7 +787,7 @@ pub trait ServiceApi: Send + Sync {
     ) -> ApiResult<Connection> {
         match source {
             None => self.connect_to(target, mode, port).await,
-            Some(_) => Err(ApiError::Protocol("connecting as an identity not supported".into())),
+            Some(_) => Err(crate::error::ApiError::Unsupported("connecting as an identity not supported".into())),
         }
     }
 

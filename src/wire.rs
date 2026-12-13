@@ -112,7 +112,7 @@ enum_with_u16! {
     }
 }
 
-/// Wire message: VER(u8) | TYPE(u16 BE) | LEN(u16 BE) | PAYLOAD
+/// Wire message: VER(u8) | TYPE(u16 BE) | LEN(u32 BE) | PAYLOAD
 #[derive(Debug, Clone)]
 pub struct WireMessage {
     pub msg_type: MessageType,
@@ -568,8 +568,10 @@ impl RouteEntry {
     }
 }
 
-/// RouteUpdate: flags(u8) || degree(u8) || dump_id(u16) || chunk_index(u16) || count(u16) || count × entry.
-/// Entry: dest(32) || seqno(u16) || metric(u16) || eflags(u8).
+/// RouteUpdate: flags(u8) || degree(u8) || dump_id(u16) || chunk_index(u16) || count(u16) || count × entry || ext.
+/// Entry: dest(32) || seqno(u16) || metric(u16) || eflags(u8). No extension
+/// is defined yet: one is sent empty and read leniently, so a later release
+/// can add fields old nodes skip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteUpdateMsg {
     pub flags: u8,
@@ -581,7 +583,7 @@ pub struct RouteUpdateMsg {
 
 impl RouteUpdateMsg {
     /// Entries that fit one wire message.
-    pub const MAX_ENTRIES: usize = (MAX_PAYLOAD - 8) / ROUTE_ENTRY_SIZE;
+    pub const MAX_ENTRIES: usize = (MAX_PAYLOAD - 8 - 1) / ROUTE_ENTRY_SIZE;
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(8 + self.entries.len() * ROUTE_ENTRY_SIZE);
@@ -593,6 +595,7 @@ impl RouteUpdateMsg {
         for e in &self.entries {
             e.write(&mut buf);
         }
+        Ext::new().encode(&mut buf);
         buf
     }
 
@@ -615,6 +618,7 @@ impl RouteUpdateMsg {
                 eflags: r.read_u8()?,
             });
         }
+        r.read_ext_lenient()?;
         r.finish()?;
         Ok(Self {
             flags,
@@ -627,7 +631,8 @@ impl RouteUpdateMsg {
 }
 impl_to_wire!(RouteUpdateMsg => MessageType::RouteUpdate);
 
-/// RouteDigest: digest(16) || count(u16).
+/// RouteDigest: digest(16) || count(u16) || ext (none defined; not part of
+/// the digest).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteDigestMsg {
     pub digest: [u8; 16],
@@ -665,6 +670,7 @@ impl RouteDigestMsg {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = self.digest.to_vec();
         buf.extend_from_slice(&self.count.to_be_bytes());
+        Ext::new().encode(&mut buf);
         buf
     }
 
@@ -674,13 +680,14 @@ impl RouteDigestMsg {
             digest: r.read_array::<16>()?,
             count: r.read_u16()?,
         };
+        r.read_ext_lenient()?;
         r.finish()?;
         Ok(msg)
     }
 }
 impl_to_wire!(RouteDigestMsg => MessageType::RouteDigest);
 
-/// RouteRequest: flags(u8) || [dest(32) || seqno(u16) || hop_count(u8)] iff SEQNO.
+/// RouteRequest: flags(u8) || [dest(32) || seqno(u16) || hop_count(u8)] iff SEQNO || ext (none defined).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteRequestMsg {
     pub full_dump: bool,
@@ -703,6 +710,7 @@ impl RouteRequestMsg {
             buf.extend_from_slice(&seqno.to_be_bytes());
             buf.push(hops);
         }
+        Ext::new().encode(&mut buf);
         buf
     }
 
@@ -714,6 +722,7 @@ impl RouteRequestMsg {
         } else {
             None
         };
+        r.read_ext_lenient()?;
         r.finish()?;
         Ok(Self {
             full_dump: flags & ROUTE_REQ_FULL_DUMP != 0,
@@ -850,14 +859,14 @@ pub struct AddressEntry {
 }
 
 /// A node's signed address:
-/// `peer(32) || seq(u32) || ttl_secs(u32) || count(u8) ||
+/// `peer(32) || seq(u64) || ttl_secs(u32) || count(u8) ||
 /// count × (landmark(32) || path_len(u8) || path(32 × path_len)) || ext ||
 /// signer_algo(u8) || pk_len(u32) || signer_pubkey || sig_len(u32) || signature`,
 /// signed over `"tarnet address v3"` and the body except its mutable TTL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddressRecord {
     pub peer: PeerId,
-    pub seq: u32,
+    pub seq: u64,
     pub ttl_secs: u32,
     pub entries: Vec<AddressEntry>,
     pub ext: Ext,
@@ -868,7 +877,7 @@ pub struct AddressRecord {
 
 impl AddressRecord {
     fn body(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(41 + self.entries.len() * (33 + 32 * PATH_MAX));
+        let mut buf = Vec::with_capacity(45 + self.entries.len() * (33 + 32 * PATH_MAX));
         buf.extend_from_slice(self.peer.as_bytes());
         buf.extend_from_slice(&self.seq.to_be_bytes());
         buf.extend_from_slice(&self.ttl_secs.to_be_bytes());
@@ -884,7 +893,7 @@ impl AddressRecord {
     /// A record for `keypair`'s node, signed.
     pub fn sign(
         keypair: &crate::identity::Keypair,
-        seq: u32,
+        seq: u64,
         ttl_secs: u32,
         entries: Vec<AddressEntry>,
     ) -> Self {
@@ -906,8 +915,8 @@ impl AddressRecord {
     pub fn signed_bytes(&self) -> Vec<u8> {
         let body = self.body();
         let mut msg = b"tarnet address v3".to_vec();
-        msg.extend_from_slice(&body[..36]); // peer and sequence
-        msg.extend_from_slice(&body[40..]); // entries and ext; remaining TTL is mutable
+        msg.extend_from_slice(&body[..40]); // peer and sequence
+        msg.extend_from_slice(&body[44..]); // entries and ext; remaining TTL is mutable
         msg
     }
 
@@ -949,7 +958,7 @@ impl AddressRecord {
 
     fn read(r: &mut Reader) -> Result<Self> {
         let peer = PeerId(r.read_array::<32>()?);
-        let seq = r.read_u32()?;
+        let seq = r.read_u64()?;
         let ttl_secs = r.read_u32()?;
         let count = r.read_u8()? as usize;
         if count > READ_ADDRESS_ENTRIES_MAX {
@@ -1112,7 +1121,8 @@ pub struct DirLookupMsg {
     pub target: PeerId,
     pub replica: u8,
     pub landmark: PeerId,
-    /// Flag bits 4–7 this release doesn't know, passed on unchanged.
+    /// Flag bits 1–7 this release doesn't know, passed on unchanged.
+    /// Bits 1–3 are required: only the node answering refuses on them.
     pub other_flags: u8,
     /// Passed on unchanged by every hop.
     pub ext: Ext,
@@ -1121,7 +1131,7 @@ pub struct DirLookupMsg {
 impl DirLookupMsg {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(98);
-        buf.push((self.other_flags & 0xf0) | if self.walking { DIR_LOOKUP_WALKING } else { 0 });
+        buf.push((self.other_flags & 0xfe) | if self.walking { DIR_LOOKUP_WALKING } else { 0 });
         buf.extend_from_slice(&self.token);
         buf.extend_from_slice(self.target.as_bytes());
         buf.push(self.replica);
@@ -1133,12 +1143,9 @@ impl DirLookupMsg {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         let mut r = Reader::new(data);
         let flags = r.read_u8()?;
-        if flags & 0x0e != 0 {
-            return Err(Error::Wire("DirLookup: unknown required flag".into()));
-        }
         let msg = Self {
             walking: flags & DIR_LOOKUP_WALKING != 0,
-            other_flags: flags & 0xf0,
+            other_flags: flags & 0xfe,
             token: r.read_array::<32>()?,
             target: PeerId(r.read_array::<32>()?),
             replica: r.read_u8()?,
@@ -2106,10 +2113,10 @@ impl StreamAckMsg {
 /// so others can reach them through the overlay.
 ///
 /// Wire format:
-///   peer_id(32) || capabilities(u32 BE) || signaling_secret(16) ||
+///   peer_id(32) || capabilities(u32 BE) || signaling_secret(16) || offer ||
 ///   transport_count(u16) || transports(u16 BE...) ||
 ///   introducer_count(u16) || introducers(PeerId...) ||
-///   addr_count(u16) || global_addresses(ScopedAddress...)
+///   addr_count(u16) || global_addresses(ScopedAddress...) || ext
 #[derive(Debug, Clone)]
 pub struct HelloRecord {
     pub peer_id: PeerId,
@@ -2738,7 +2745,7 @@ mod tests {
             let lookup = DirLookupMsg {
                 ext: Default::default(),
                 walking,
-                other_flags: 0x50,
+                other_flags: 0x5e,
                 token: [5; 32],
                 target: kp.peer_id(),
                 replica: 1,

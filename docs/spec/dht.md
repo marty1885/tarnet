@@ -1,4 +1,4 @@
-# DHT protocol (v1 messages over wire v9)
+# DHT protocol (v1 messages over wire v13)
 
 Status: wire format frozen with this revision. Everything under "Local policy"
 may change between releases without a compatibility break.
@@ -106,7 +106,8 @@ flags(u8)            bit0 WALKING, bit1 DELIVER; other bits reserved:
                      sent as 0, ignored on receipt
 greedy_budget(u8)    meaningful only once WALKING is clear
 bloom_salt(u32)      chosen by whoever first inserts into the bloom
-bloom(256)           2048-bit filter, k = 4,
+bloom(256)           2048-bit filter, k = 4; bit `idx` is byte `idx / 8`,
+                     mask `1 << (idx % 8)` (least significant bit first),
                      index_i = u16(H("tarnet dht bloom v1" || salt || peer)[2i..2i+2]) mod 2048
                      (H: BLAKE3 in v12; from v13 identity.md's H,
                      H("tarnet dht bloom v2", salt || peer))
@@ -150,8 +151,9 @@ Every node a walk visits acts on its header, so each refuses an unknown
 critical entry in the walk header's own ext. Unsigned `Content` records
 carry no ext (nothing would authenticate it). A node that remembers a TNS
 candidate as checked keys the memo on the record's ext too.
-Wire v10 replaces `signer_algo || pk_len || signer_pubkey` and the signature
-with an identity v2 key bundle and a policy signature; see [identity v2](identity.md).
+The layout is the same since wire v10, but `signer_pubkey` holds an identity
+key bundle (or a rooted reference) and `signature` holds a signature container
+checked under the trust policy; see [identity v2](identity.md).
 
 Messages with an unknown `dht_version` are dropped. There is no hop counter,
 originator-set hop limit, or replication count on the wire: a neighbour cannot
@@ -275,6 +277,24 @@ The byte caps count each record's full wire encoding (signer key and
 signature included) plus a fixed bookkeeping overhead, computed once when the
 record is stored.
 
+### Limits and new record types
+
+* **16 records and 256 KiB per key** at a storage node (`StorageLimits`
+  defaults in `src/state.rs`) are protocol constants in practice: a node
+  holding fewer refuses what a writer assumed would be stored. A design that
+  puts many writers at one key must stay under both.
+* A new record type whose admission differs from today's rules must have
+  that admission enforced by storage nodes before anything depends on it. A
+  PUT ends at one local-minimum node, and an old node refuses what it can't
+  verify, so a record only newer nodes admit is stored only if the walk ends
+  at one of them.
+* **Planned: a shared-secret multi-writer location** (pools, the messenger's
+  rendezvous record). It is a `TnsLabel` record whose blinded P-521 key is
+  derived from the shared secret, which every node already admits
+  (`verify_envelope_v5`, `src/tns/publication.rs`). It needs no new admission
+  rule. Until it exists, pools write at locations storage nodes can see
+  ([pool](pool.md)).
+
 ### Admission
 
 Every DHT message pays its sender's budget at one gate before its handler
@@ -302,7 +322,9 @@ signatures made under them can still be checked ([identity](identity.md),
 `H64("tarnet replaced cert v1", sid || cert_id)`, which storage nodes check
 against the signer's SID and the certificate the value names (inline, or a
 certificate pointer to `Content` chunks; an inline certificate must be the
-signer's own). A storage node holds at most 8 per signer; it is signed by the identity
+signer's own). A storage node holds at most 32 per signer
+(`STORE_MAX_ARCHIVED_CERTS`, four times the 8 an owner publishes, so a later
+release can keep more history and today's nodes store it); it is signed by the identity
 under its current certificate, mutable by sequence like the descriptor,
 and capped at the TNS lifetime. A label has four separately
 addressed lanes and the TTL its publisher chose (10 minutes by default, 1 minute to 6 hours). Its outer sequence is zero and its signer

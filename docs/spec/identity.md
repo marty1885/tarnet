@@ -68,7 +68,8 @@ wire format or local policy and can change by release.
 
 The stored identity blob (`version(u8) || kind(u8) || seed || generations
 || kind-specific body`, version 3) is not frozen: a later release reads
-older versions and writes a new one.
+older versions and writes a new one. Fields a later release appends to
+version 3 are ignored by this one, so a rollback still loads the identity.
 
 The trust policy itself (which algorithms are currently trusted) is not
 frozen: it is a table in code, changed by release.
@@ -200,6 +201,15 @@ PeerId     = id("tarnet peer-id v3")    kind 0x01 machine
 SID        = id("tarnet sid v3")        kind 0x02 direct, 0x03 rooted
 ```
 
+* **A revealed slot for an algorithm a node doesn't know** (a later
+  release's backup key) may hold up to 256 KiB (`MAX_UNKNOWN_KEY`; was
+  64 KiB). Keys of known algorithms must have exactly their size.
+* **Unparseable signers.** Bytes offered as a signer that aren't a
+  canonical bundle (or, for a PeerId, aren't a machine bundle) still map to
+  an id: `H("tarnet invalid signer v3", bytes)`, with `bytes` the signer
+  exactly as offered. The domain is separate from `"tarnet peer-id v3"` and
+  `"tarnet sid v3"`, so the id matches no identity and signature checks
+  against it fail. It exists so id functions stay total.
 * **The kind is part of the preimage,** so the three kinds can never collide,
   and a new kind can be added later without touching existing ones.
 * **Which keys a bundle reveals doesn't change the id.** A machine reveals the
@@ -267,6 +277,15 @@ cert_id = H("tarnet keyset id v2", body)
   case it refuses the certificate. New key roles and attributes can therefore
   be added without a reset; only verifiers that predate a critical field
   refuse it.
+* **Key fields.** The code writes `sign-key` and `blind-key` fields with
+  flags `0x01` (critical). A verifier knows both types, so it never refuses
+  a certificate for them. A key field whose algorithm it doesn't know is
+  not an error: it needs `algo(u32)` and a non-empty `pk` (a known
+  algorithm needs exactly its key size). An unknown-algorithm `sign-key`
+  stays in the certificate's signing keys, and the trust policy never
+  trusts it. An unknown-algorithm `blind-key` (anything but P-521) is not
+  used and is carried, so re-issuing copies it. Two keys for one algorithm
+  are refused in both roles.
 * **Fields defined in version 1:**
 
   | Type | Name | Value | Rule |
@@ -292,7 +311,7 @@ cert_id = H("tarnet keyset id v2", body)
   * Nodes keep replaced certificates they verified (8 MB, least recently
     used first) and serve them by id like current ones; anyone can check a
     copy against its id and roots.
-  * An identity keeps its last 8 replaced certificates fetchable: each is
+  * An identity keeps its last 8 replaced certificates fetchable (a storage node keeps up to 32 per signer): each is
     published with the zone descriptor as a `CertArchive` record at
     `H64("tarnet replaced cert v1", sid || cert_id)`, signed by the
     identity under its current certificate, so only the identity can write
@@ -327,7 +346,7 @@ cert_id = H("tarnet keyset id v2", body)
   second after a burst of 2000, so pushing a followed identity's floor out
   takes most of an hour of sustained effort, and any use of the identity
   meanwhile keeps it. Floors and the highest `revokes-below` seen are
-  persisted (`state.db`, table `cert_floors`, written once a minute and
+  persisted (`state.redb`, table `cert_floors`, written once a minute and
   seeded at startup), so a restart doesn't reopen rollback to a replaced
   or revoked certificate; a floor only rises. The node's own identities
   aren't written there (their rows carry their certificates, and a
@@ -748,6 +767,11 @@ not the transport.
 
 ### Hidden services
 
+* **Advertise before use.** An old service silently drops an INTRODUCE it
+  can't read, after the intro point has acked it, so the client sees only a
+  timeout. A new hidden-service feature or port mode must be advertised in
+  the service's published introduction records before clients use it; see
+  [routing](routing.md), "Hidden services".
 * **INTRODUCE:** the cell's `ext` is consumed by the intro point; the
   intro point forwards `ext || hash || cipher || sealed` to the service,
   with its own (empty) block for things it tells the service. INTRODUCE is
@@ -962,7 +986,7 @@ republish their own records. For throwaways and deleted identities alike:
      outright.
    * **DHT records:** publishing them for an identity goes through
      `note_owned_records(owner, records)`. For a throwaway it marks them
-     memory-only in the store, which never mirrors them to SQLite, and
+     memory-only in the store, which never mirrors them to the state database, and
      remembers them for the drop. A TNS lane's signer is a digest, so the
      publish path names the owner instead of the store guessing.
    * **Publication sequences:** a throwaway's are kept in memory. The
@@ -1021,9 +1045,44 @@ No wire change.
 * **Throwaways belong to the client that created them.** Other clients
   don't see them in `list_identities`, and can't connect, listen, sign or
   put as them. They are dropped when their client disconnects.
-* **IPC protocol version 6**, which adds methods `0x0030`–`0x0038`; wire
-  v13 adds `0x003B` (`identity_certificate`) and `0x003C`
-  (`import_certificate`).
+* **IPC protocol version 7** (`IPC_VERSION = IPC_MIN_VERSION = 7`). Method
+  ids `0x0030`–`0x003F` are the identity-bound set:
+
+  | Id | Method | What it does |
+  |---|---|---|
+  | `0x0030` | `connect_as` | Connect as a named source identity; its SID is what the host sees |
+  | `0x0031` | `identity_sign` | Sign as an identity under the application domain |
+  | `0x0032` | `identity_verify` | Check an application signature (no secret involved) |
+  | `0x0033` | `identity_kem_decap` | Decapsulate to an identity's static KEM key, context-bound |
+  | `0x0034` | `identity_kem_pubkey` | An identity's static KEM public key |
+  | `0x0035` | `dht_put_signed_as` | Signed DHT put as a chosen identity |
+  | `0x0036` | `subscribe_raw` | Opt in to raw overlay events (`Data`, `Tunnel`) on this connection |
+  | `0x0037` | `create_ephemeral` | Create a throwaway identity owned by this connection |
+  | `0x0038` | `drop_ephemeral` | Drop a throwaway identity this connection owns |
+  | `0x0039` | `connect_to_as` | Resolve a target like `connect_to` and connect as a source identity |
+  | `0x003A` | `create_identity_with_keys` | Create a rooted identity with chosen root and signing algorithms |
+  | `0x003B` | `identity_certificate` | The certificate an application signature names, current or replaced |
+  | `0x003C` | `import_certificate` | Give the daemon a certificate (possibly a replaced one) to check stored signatures against |
+  | `0x003D` | `set_identity_hold` | Set an identity's circuit hold time: `(label, Option<u32> seconds)` returns the hold now in force |
+  | `0x003E` | `crypto_policy` | The hashes, ciphers and KEMs the daemon accepts, best first (its `[crypto]` policy) |
+  | `0x003F` | `daemon_info` | The daemon's release and its wire and IPC version ranges (`DaemonInfo`) |
+
+* **IPC status and payload rules.**
+  * Response status is `0x00` OK, `0x01` not found, `0x02` error, `0x03`
+    `STATUS_UNSUPPORTED`. The daemon answers `0x03`, with a message as the
+    payload, for a method id it doesn't know, for a method its build lacks,
+    and for a request whose payload it can't decode (a newer option or enum
+    value, say). Clients map it to `ApiError::Unsupported`, so an
+    application can fall back.
+  * Payloads are MessagePack. Structs are named maps (field names as keys):
+    a reader ignores keys it doesn't know, and a field added later is
+    `#[serde(default)]`. Some request bodies are positional tuples. These
+    can't grow, so a new argument means a new method id.
+  * Connection events `EVENT_CONN_CLOSED` (`0x0005`), `EVENT_CONN_SUSPENDED`
+    (`0x0006`) and `EVENT_CONN_RESUMED` (`0x0007`) carry a
+    `ConnEvent { conn_id }` named map. `EVENT_CONN_DATA` (`0x0004`) carries
+    a `ConnDataEvent`.
+  * Wire v13 added `0x003B` and `0x003C`.
 * **Signing as an identity.**
   * `identity_sign(sid, context, msg)` signs `"tarnet app sig v2" ||
     len(context)(u16) || context || msg` under policy 1.
@@ -1065,7 +1124,7 @@ No wire change.
   over, and every node needs the new build, relays included. There is no
   import from v2 identities.
 * **The daemon refuses to start on v2 identities,** whether in the identity
-  file or `state.db`, and explains why, so the data directory has to be
+  file or `state.redb`, and explains why, so the data directory has to be
   moved aside.
 * **DHT records** carry v3 signers. A rooted signer's certificate travels
   separately: in its `ZoneKey` descriptor, which is published before the

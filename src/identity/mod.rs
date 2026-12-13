@@ -22,11 +22,11 @@ use pqcrypto_falcon::falcon512;
 use pqcrypto_traits::sign::{
     DetachedSignature as _, PublicKey as SignPublicKeyTrait, SecretKey as SignSecretKeyTrait,
 };
-use rand::RngCore;
 use zeroize::Zeroizing;
 
 use crate::crypto::Wiping;
-use crate::suite::{HashId, HashOps as _};
+pub use tarnet_crypto::kem::{kem_lens, KemKeypair, KEM_CIPHERTEXT_LEN, KEM_PUBKEY_LEN};
+use tarnet_crypto::kem::random;
 use crate::types::{DhtId, PeerId};
 use tarnet_api::bundle::{self, algo, Bundle, Kind, RootedRef, Signer, SlotData};
 use tarnet_api::cert::{self, Cert, Field};
@@ -43,22 +43,6 @@ const BLIND_LABEL: &str = "tarnet blind v3";
 const KEM_LABEL: &str = "tarnet kem v3";
 const KEM_HQC_LABEL: &str = "tarnet kem hqc v3";
 
-fn random<const N: usize>() -> Zeroizing<[u8; N]> {
-    let mut b = Zeroizing::new([0u8; N]);
-    rand::rngs::OsRng.fill_bytes(&mut *b);
-    b
-}
-
-/// A random P-521 scalar.
-fn random_p521() -> P521Sk {
-    loop {
-        let mut b = random::<{ tarnet_pq::P521_SCALAR_LEN }>();
-        b[0] &= 0x01;
-        if let Some(sk) = P521Sk::from_bytes(&b) {
-            return sk;
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Secret keys
@@ -417,153 +401,30 @@ impl SigningKeypair {
     }
 }
 
-// ---------------------------------------------------------------------------
-// KemKeypair: ML-KEM-1024 (FIPS 203) + ECDH P-521
-// ---------------------------------------------------------------------------
+/// An identity's static KEM keys, derived from its seed and generation.
+struct StaticKem;
 
-/// A hybrid KEM key pair: a post-quantum KEM and ECDH P-521, combined
-/// (`docs/spec/agility.md`, "KEMs"). Ephemeral keys are random under any KEM;
-/// an identity's static key is ML-KEM-1024 + P-521, derived from its seed
-/// and generation.
-#[derive(Clone)]
-pub struct KemKeypair {
-    p521: P521Sk,
-    pq: PqDk,
-    pubkey: Vec<u8>,
-}
-
-#[derive(Clone)]
-enum PqDk {
-    MlKem1024(tarnet_pq::MlKem1024Dk),
-    Hqc256(tarnet_pq::Hqc256Dk),
-}
-
-const P521_PK: usize = tarnet_pq::P521_PUBLIC_LEN;
-/// ML-KEM-1024 + P-521: `p521_pk(67) || mlkem_ek(1568)`.
-pub const KEM_PUBKEY_LEN: usize = P521_PK + tarnet_pq::MLKEM1024_EK_LEN;
-/// ML-KEM-1024 + P-521: `p521_eph_pk(67) || mlkem_ct(1568)`.
-pub const KEM_CIPHERTEXT_LEN: usize = P521_PK + tarnet_pq::MLKEM1024_CT_LEN;
-
-/// `(public key, ciphertext)` lengths of a KEM, P-521 half included.
-pub fn kem_lens(algo: KemAlgo) -> (usize, usize) {
-    match algo {
-        KemAlgo::MlKem1024P521 => (KEM_PUBKEY_LEN, KEM_CIPHERTEXT_LEN),
-        KemAlgo::Hqc256P521 => (P521_PK + tarnet_pq::HQC256_EK_LEN, P521_PK + tarnet_pq::HQC256_CT_LEN),
-    }
-}
-
-impl KemKeypair {
-    fn from_parts(p521: P521Sk, pq: PqDk) -> Self {
-        let pq_pk = match &pq {
-            PqDk::MlKem1024(dk) => dk.encapsulation_key(),
-            PqDk::Hqc256(dk) => dk.encapsulation_key(),
-        };
-        let mut pubkey = Vec::with_capacity(P521_PK + pq_pk.len());
-        pubkey.extend_from_slice(p521.public());
-        pubkey.extend_from_slice(&pq_pk);
-        Self { p521, pq, pubkey }
-    }
-
-    /// A fresh ephemeral key pair (handshakes, rekeys, circuits).
-    pub fn generate_ephemeral(algo: KemAlgo) -> Self {
-        let pq = match algo {
-            KemAlgo::MlKem1024P521 => PqDk::MlKem1024(tarnet_pq::MlKem1024Dk::from_seed(&random::<64>())),
-            KemAlgo::Hqc256P521 => PqDk::Hqc256(tarnet_pq::Hqc256Dk::from_seed(&random::<32>())),
-        };
-        Self::from_parts(random_p521(), pq)
-    }
-
+impl StaticKem {
     /// A static KEM key, generation `g`, derived from a seed.
-    fn derive_static(seed: &[u8; 32], g: u32) -> Self {
+    fn mlkem(seed: &[u8; 32], g: u32) -> KemKeypair {
         let mut out = Zeroizing::new([0u8; 64 + tarnet_pq::P521_SCALAR_LEN]);
         bundle::h_into(KEM_LABEL, &[seed, &g.to_be_bytes()], &mut *out);
         let mut scalar = Zeroizing::new([0u8; tarnet_pq::P521_SCALAR_LEN]);
         scalar.copy_from_slice(&out[64..]);
         scalar[0] &= 0x01;
         // Out of range with probability about 2^-260.
-        let p521 = P521Sk::from_bytes(&scalar).expect("derived P-521 scalar in range");
-        Self::from_parts(p521, PqDk::MlKem1024(tarnet_pq::MlKem1024Dk::from_seed(out[..64].try_into().unwrap())))
+        KemKeypair::mlkem1024_from_seeds(out[..64].try_into().unwrap(), &scalar).expect("derived P-521 scalar in range")
     }
 
     /// A static HQC key, generation `g`, derived from a seed under its own
     /// label, so a service can publish intro records under both KEMs.
-    fn derive_static_hqc(seed: &[u8; 32], g: u32) -> Self {
+    fn hqc(seed: &[u8; 32], g: u32) -> KemKeypair {
         let mut out = Zeroizing::new([0u8; 32 + tarnet_pq::P521_SCALAR_LEN]);
         bundle::h_into(KEM_HQC_LABEL, &[seed, &g.to_be_bytes()], &mut *out);
         let mut scalar = Zeroizing::new([0u8; tarnet_pq::P521_SCALAR_LEN]);
         scalar.copy_from_slice(&out[32..]);
         scalar[0] &= 0x01;
-        let p521 = P521Sk::from_bytes(&scalar).expect("derived P-521 scalar in range");
-        Self::from_parts(p521, PqDk::Hqc256(tarnet_pq::Hqc256Dk::from_seed(out[..32].try_into().unwrap())))
-    }
-
-    /// KEM public key bytes: `p521_pk(67) || pq_ek`.
-    pub fn kem_pubkey_bytes(&self) -> Vec<u8> {
-        self.pubkey.clone()
-    }
-
-    /// The combiner runs under the hash of the context the KEM serves (the
-    /// link's, the circuit hop's, ...; `docs/spec/agility.md`), so the KEM id
-    /// names the keys alone and no registry hash is fixed into it.
-    ///
-    /// X-Wing structure for ML-KEM: its secret already binds its ciphertext.
-    /// HQC's secret is bound to its ciphertext here as well, so the result
-    /// doesn't rest on that property of a younger scheme. The ECDH half is
-    /// bound to its ciphertext and the recipient key in both.
-    fn combine(algo: KemAlgo, hash: HashId, ss_q: &[u8], ct_q: &[u8], ss_p: &[u8], ct_p: &[u8], pk_p: &[u8]) -> [u8; 32] {
-        match algo {
-            KemAlgo::MlKem1024P521 => *hash.kdf("tarnet kem v4", &[ss_q, ss_p, ct_p, pk_p]),
-            KemAlgo::Hqc256P521 => *hash.kdf("tarnet kem hqc256 p521 v1", &[ss_q, ct_q, ss_p, ct_p, pk_p]),
-        }
-    }
-
-    /// Encapsulate to a hybrid public key under `algo`. Returns
-    /// `(shared_secret, ciphertext)`, the ciphertext being
-    /// `p521_eph_pk(67) || pq_ct`.
-    pub fn encapsulate_to(remote_pk: &[u8], algo: KemAlgo, hash: HashId) -> Result<([u8; 32], Vec<u8>), &'static str> {
-        if remote_pk.len() != kem_lens(algo).0 {
-            return Err("invalid hybrid KEM public key length");
-        }
-        let (pk_p, pk_q) = remote_pk.split_at(P521_PK);
-        let eph = random_p521();
-        let ss_p = eph.ecdh(pk_p).ok_or("invalid P-521 KEM public key")?;
-        let (ct_q, ss_q) = match algo {
-            KemAlgo::MlKem1024P521 => {
-                tarnet_pq::mlkem1024_encapsulate(pk_q, &random::<32>()).ok_or("invalid ML-KEM public key")?
-            }
-            KemAlgo::Hqc256P521 => {
-                tarnet_pq::hqc256_encapsulate(pk_q, &random::<32>(), &random::<16>()).ok_or("invalid HQC public key")?
-            }
-        };
-        let ct_p = eph.public();
-        let ss = Self::combine(algo, hash, &*ss_q, &ct_q, &*ss_p, ct_p, pk_p);
-        let mut ct = Vec::with_capacity(P521_PK + ct_q.len());
-        ct.extend_from_slice(ct_p);
-        ct.extend_from_slice(&ct_q);
-        Ok((ss, ct))
-    }
-
-    /// Decapsulate a ciphertext from [`encapsulate_to`](Self::encapsulate_to).
-    pub fn decapsulate(&self, ciphertext: &[u8], hash: HashId) -> Result<[u8; 32], &'static str> {
-        let algo = self.algo();
-        if ciphertext.len() != kem_lens(algo).1 {
-            return Err("invalid hybrid KEM ciphertext length");
-        }
-        let (ct_p, ct_q) = ciphertext.split_at(P521_PK);
-        let ss_p = self.p521.ecdh(ct_p).ok_or("invalid P-521 KEM ciphertext")?;
-        let ss_q = match &self.pq {
-            PqDk::MlKem1024(dk) => dk.decapsulate(ct_q),
-            PqDk::Hqc256(dk) => dk.decapsulate(ct_q),
-        }
-        .ok_or("invalid post-quantum KEM ciphertext length")?;
-        Ok(Self::combine(algo, hash, &*ss_q, ct_q, &*ss_p, ct_p, self.p521.public()))
-    }
-
-    pub fn algo(&self) -> KemAlgo {
-        match self.pq {
-            PqDk::MlKem1024(_) => KemAlgo::MlKem1024P521,
-            PqDk::Hqc256(_) => KemAlgo::Hqc256P521,
-        }
+        KemKeypair::hqc256_from_seeds(out[..32].try_into().unwrap(), &scalar).expect("derived P-521 scalar in range")
     }
 }
 
@@ -587,7 +448,7 @@ const STORED_VERSION: u8 = 3;
 
 impl IdentityKeypair {
     fn from_signing(seed: Zeroizing<[u8; 32]>, signing: SigningKeypair) -> Self {
-        let kem = KemKeypair::derive_static(&seed, 0);
+        let kem = StaticKem::mlkem(&seed, 0);
         Self {
             seed,
             kem_generation: 0,
@@ -606,7 +467,12 @@ impl IdentityKeypair {
 
     /// A new direct identity with these algorithms (trusted for direct use).
     pub fn generate_direct(algos: &[u32]) -> Result<Self, &'static str> {
-        let seed = random::<32>();
+        Self::direct_from_seed(random::<32>(), algos)
+    }
+
+    /// A direct identity derived from `seed`: the same seed and algorithms
+    /// always give the same key.
+    pub fn direct_from_seed(seed: Zeroizing<[u8; 32]>, algos: &[u32]) -> Result<Self, &'static str> {
         let signing = SigningKeypair::direct(&seed, algos, Some(&policy::direct()))?;
         Ok(Self::from_signing(seed, signing))
     }
@@ -795,7 +661,7 @@ impl IdentityKeypair {
             KemAlgo::MlKem1024P521 => self.kem.clone(),
             KemAlgo::Hqc256P521 => self
                 .hqc
-                .get_or_init(|| KemKeypair::derive_static_hqc(&self.seed, self.kem_generation))
+                .get_or_init(|| StaticKem::hqc(&self.seed, self.kem_generation))
                 .clone(),
         }
     }
@@ -925,11 +791,12 @@ impl IdentityKeypair {
                 signing
             }
         };
-        r.finish().map_err(|_| "trailing bytes after identity key material")?;
+        // Bytes after the known fields are a later release's additions:
+        // ignored, so rolling back to this release still loads the identity.
         if signing.signer_id() != id {
             return Err("identity keys no longer derive to the stored identity");
         }
-        let kem = KemKeypair::derive_static(&seed, kem_generation);
+        let kem = StaticKem::mlkem(&seed, kem_generation);
         Ok(Self {
             seed,
             kem_generation,
@@ -1005,12 +872,38 @@ impl Keypair {
     /// A disposable record key (outer signer of TNS-style records): one
     /// ML-DSA-44 key, no backups, which a key used once never needs.
     pub fn generate_disposable() -> Self {
+        Self::disposable_from_seed(random::<32>())
+    }
+
+    /// A disposable key derived from this key's seed and `context`: stable
+    /// for one context, unlinkable to this key and to other contexts. A
+    /// writer that republishes under it replaces its own earlier copy
+    /// (storage keeps the newest record per signer at a key) instead of
+    /// adding one.
+    pub fn derive_disposable(&self, context: &[&[u8]]) -> Self {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        // Each context item is length-prefixed (u16 BE), so two different
+        // contexts never hash the same bytes.
+        let lens: Vec<[u8; 2]> = context
+            .iter()
+            .map(|c| u16::try_from(c.len()).expect("disposable key context item over 64 KiB").to_be_bytes())
+            .collect();
+        let mut data: Vec<&[u8]> = vec![&*self.identity.seed];
+        for (c, len) in context.iter().zip(&lens) {
+            data.push(len);
+            data.push(c);
+        }
+        bundle::h_into("tarnet disposable key v1", &data, &mut *seed);
+        Self::disposable_from_seed(seed)
+    }
+
+    fn disposable_from_seed(seed: Zeroizing<[u8; 32]>) -> Self {
         Self {
             // The first post-quantum direct algorithm not refused.
-            identity: IdentityKeypair::generate_direct(&[policy::direct()
-                .into_iter()
-                .find(|a| *a != algo::P521)
-                .unwrap_or(algo::MLDSA44)])
+            identity: IdentityKeypair::direct_from_seed(
+                seed,
+                &[policy::direct().into_iter().find(|a| *a != algo::P521).unwrap_or(algo::MLDSA44)],
+            )
             .expect("a post-quantum direct algorithm is trusted"),
         }
     }
@@ -1486,34 +1379,6 @@ mod tests {
         assert!(IdentityKeypair::generate_rooted(&[], policy::DEFAULT_SIGNING).is_err());
     }
 
-    #[test]
-    fn kem_roundtrip() {
-        for &algo in KemAlgo::ALL {
-            let kp = KemKeypair::generate_ephemeral(algo);
-            assert_eq!(kp.algo(), algo);
-            let (pk_len, ct_len) = kem_lens(algo);
-            assert_eq!(kp.kem_pubkey_bytes().len(), pk_len);
-            let h = HashId::Blake3;
-            let (ss, ct) = KemKeypair::encapsulate_to(&kp.kem_pubkey_bytes(), algo, h).unwrap();
-            assert_eq!(ct.len(), ct_len, "{algo}");
-            assert_eq!(kp.decapsulate(&ct, h).unwrap(), ss, "{algo}");
-            assert_ne!(kp.decapsulate(&ct, HashId::Shake256).unwrap(), ss);
-            // The P-521 half is bound: a different (valid) ephemeral key
-            // changes the secret.
-            let mut ct2 = ct.clone();
-            ct2[..P521_PK].copy_from_slice(random_p521().public());
-            assert_ne!(kp.decapsulate(&ct2, h).ok(), Some(ss));
-            // So is the post-quantum half: a flipped bit gives another secret
-            // (implicit rejection), never the same one.
-            let mut ct3 = ct.clone();
-            *ct3.last_mut().unwrap() ^= 1;
-            assert_ne!(kp.decapsulate(&ct3, h).ok(), Some(ss), "{algo}");
-            assert!(kp.decapsulate(&ct[1..], h).is_err());
-        }
-        // A key under one KEM is no key under the other.
-        let ml = KemKeypair::generate_ephemeral(KemAlgo::MlKem1024P521);
-        assert!(KemKeypair::encapsulate_to(&ml.kem_pubkey_bytes(), KemAlgo::Hqc256P521, HashId::Blake3).is_err());
-    }
 
     #[test]
     fn storage_roundtrip_every_kind() {
@@ -1544,9 +1409,10 @@ mod tests {
         let mut bytes = kp.to_full_bytes();
         bytes[0] = 2;
         assert!(Keypair::from_full_bytes(&bytes).is_err(), "v2 refused");
+        // A later release's appended fields don't stop this one loading it.
         let mut bytes = kp.to_full_bytes();
         bytes.push(0);
-        assert!(Keypair::from_full_bytes(&bytes).is_err());
+        assert!(Keypair::from_full_bytes(&bytes).is_ok(), "trailing bytes refused");
     }
 
     #[test]
@@ -1602,8 +1468,8 @@ mod tests {
             digest(&sign),
             digest(&cert.blind_key.as_ref().unwrap().1),
             hex(&direct.signer_id()),
-            digest(&KemKeypair::derive_static(&seed, 0).kem_pubkey_bytes()),
-            digest(&KemKeypair::derive_static_hqc(&seed, 0).kem_pubkey_bytes()),
+            digest(&StaticKem::mlkem(&seed, 0).kem_pubkey_bytes()),
+            digest(&StaticKem::hqc(&seed, 0).kem_pubkey_bytes()),
         ];
         let want = [
             "8b3b3a79273ba3850aee21359d2eb5cef9115dd3a5bd0fd22e8c2fbcd6ac3fa1", // rooted SID
@@ -1623,9 +1489,9 @@ mod tests {
     #[test]
     fn static_kem_rotates_with_generation() {
         let seed = [3u8; 32];
-        let a = KemKeypair::derive_static(&seed, 0);
-        let b = KemKeypair::derive_static(&seed, 1);
+        let a = StaticKem::mlkem(&seed, 0);
+        let b = StaticKem::mlkem(&seed, 1);
         assert_ne!(a.kem_pubkey_bytes(), b.kem_pubkey_bytes());
-        assert_eq!(a.kem_pubkey_bytes(), KemKeypair::derive_static(&seed, 0).kem_pubkey_bytes());
+        assert_eq!(a.kem_pubkey_bytes(), StaticKem::mlkem(&seed, 0).kem_pubkey_bytes());
     }
 }

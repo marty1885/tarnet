@@ -88,6 +88,7 @@ impl Node {
         port: &str,
         opts: PoolRegisterOptions,
     ) -> Result<PoolClaim> {
+        check_service_name(service)?;
         let root = self.require_pool_root(pool_name).await?;
         let keypair = self
             .pool_keypair(identity)
@@ -133,19 +134,30 @@ impl Node {
     pub async fn pool_withdraw(&self, claim: &PoolClaim) -> Result<()> {
         let root = self.require_pool_root(&claim.pool).await?;
         let key = (claim.pool.clone(), claim.service.clone());
-        let identity_label = self
-            .pool_claims
-            .lock()
-            .await
-            .get(&key)
-            .and_then(|c| c.identity_label.clone());
-        let keypair = self
-            .pool_keypair(identity_label.as_deref())
-            .await
-            .ok_or_else(|| Error::Protocol("pool withdraw: identity not found".into()))?;
-
-        pool::withdraw_claim(self, &root, &keypair, &claim.service).await?;
-        self.pool_claims.lock().await.remove(&key);
+        // Out of the refresh set first, under the publish lock, so a
+        // refresh can't publish a live claim with a sequence above the
+        // tombstone's. Put back on failure.
+        let _publishing = self.pool_publish.lock().await;
+        let held = self.pool_claims.lock().await.remove(&key);
+        let identity_label = held.as_ref().and_then(|c| c.identity_label.clone());
+        let withdrawn = async {
+            let keypair = self
+                .pool_keypair(identity_label.as_deref())
+                .await
+                .ok_or_else(|| Error::Protocol("pool withdraw: identity not found".into()))?;
+            pool::withdraw_claim(self, &root, &keypair, &claim.service).await?;
+            Ok::<_, Error>(keypair)
+        }
+        .await;
+        let keypair = match withdrawn {
+            Ok(k) => k,
+            Err(e) => {
+                if let Some(held) = held {
+                    self.pool_claims.lock().await.insert(key, held);
+                }
+                return Err(e);
+            }
+        };
         self.republish_pool_catalog(&claim.pool, &root, &keypair).await;
         Ok(())
     }
@@ -157,6 +169,7 @@ impl Node {
         service: &str,
         timeout_secs: u32,
     ) -> Result<Vec<PoolEndpoint>> {
+        check_service_name(service)?;
         let root = self.require_pool_root(pool_name).await?;
         Ok(pool::resolve_endpoints(
             self,
@@ -188,12 +201,19 @@ impl Node {
             let Some(kp) = self.pool_keypair(c.identity_label.as_deref()).await else {
                 continue;
             };
-            if pool::publish_claim(
+            let publishing = self.pool_publish.lock().await;
+            // Withdrawn since the snapshot: leave its tombstone standing.
+            let key = (c.pool.clone(), c.service.clone());
+            if !self.pool_claims.lock().await.contains_key(&key) {
+                continue;
+            }
+            let published = pool::publish_claim(
                 self, &root, &kp, &c.service, &c.port, c.weight, c.meta.clone(), c.ttl_secs,
             )
             .await
-            .is_ok()
-            {
+            .is_ok();
+            drop(publishing);
+            if published {
                 refreshed += 1;
             }
             if !catalogs.iter().any(|(name, _, _)| *name == c.pool) {
@@ -219,4 +239,17 @@ impl Node {
             .collect();
         let _ = pool::publish_catalog(self, root, keypair, &services, CATALOG_TTL_SECS).await;
     }
+}
+
+/// A pool service name is a label in the pool's zone: 1 to 255 bytes, not
+/// starting with '_'.
+fn check_service_name(service: &str) -> Result<()> {
+    if service.is_empty() || service.len() > 255 {
+        return Err(Error::Protocol("pool service name must be 1 to 255 bytes".into()));
+    }
+    // Names starting with '_' are the pool's own (`_catalog`).
+    if service.starts_with('_') {
+        return Err(Error::Protocol("pool service names starting with '_' are reserved".into()));
+    }
+    Ok(())
 }

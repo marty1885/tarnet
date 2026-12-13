@@ -773,6 +773,9 @@ pub struct Node {
     pool_store: Arc<Mutex<PoolStore>>,
     /// Active pool claims this node advertises, keyed by (pool, service); refreshed by the lease timer.
     pool_claims: Arc<Mutex<HashMap<(String, String), pool::ActiveClaim>>>,
+    /// Held while publishing a claim or its tombstone, so a refresh can't
+    /// overtake a withdraw with a higher sequence.
+    pool_publish: Arc<Mutex<()>>,
     /// WebRTC connection coordinator (None if WebRTC is disabled).
     webrtc_connector: Option<Arc<WebRtcConnector>>,
     /// Random secret embedded in hello records so only peers who have seen
@@ -888,7 +891,7 @@ impl PeerLanes {
                         break;
                     }
                     if let Err(e) = node.handle_message(peer, link_id, msg).await {
-                        log::warn!("Error handling message from {:?}: {}", peer, e);
+                        log::debug!("Error handling message from {:?}: {}", peer, e);
                     }
                 }
             });
@@ -1113,7 +1116,9 @@ impl Node {
                     1,
                     true,
                 );
-                let _ = db.save_identity(&pi);
+                // A default identity that isn't on disk would be a new
+                // address after every restart.
+                db.save_identity(&pi).expect("saving the new default identity");
             }
             IdentityStore::with_default(default_kp, tarnet_api::types::PrivacyLevel::Public, 1)
         } else {
@@ -1319,6 +1324,7 @@ impl Node {
             identity_defaults,
             pool_store: Arc::new(Mutex::new(pool_store)),
             pool_claims: Arc::new(Mutex::new(HashMap::new())),
+            pool_publish: Arc::new(Mutex::new(())),
             webrtc_connector: None,
             signaling_secret: rand::random(),
             db,
@@ -1517,7 +1523,7 @@ impl Node {
                         let permit = match handshake_limit.clone().try_acquire_owned() {
                             Ok(p) => p,
                             Err(_) => {
-                                log::warn!(
+                                log::debug!(
                                     "Inbound handshake limit ({}) reached, dropping connection",
                                     max_inflight
                                 );
@@ -1540,7 +1546,7 @@ impl Node {
                                         .await;
                                 }
                                 Err(e) => {
-                                    log::warn!("Handshake failed (responder): {}", e);
+                                    log::debug!("Handshake failed (responder): {}", e);
                                 }
                             }
                         });
@@ -2371,12 +2377,20 @@ impl Node {
                         // the CREATE is later rejected.
                         if msg.msg_type == MessageType::CircuitCreate {
                             if let Err(e) = self.handle_message(from, msg_link_id, msg).await {
-                                log::warn!(
+                                log::debug!(
                                     "Error handling circuit create from {:?}: {}",
                                     from,
                                     e
                                 );
                             }
+                            continue;
+                        }
+
+                        // A relay cell is exactly one cell on every hop: drop
+                        // any other size here, before it can sit in a queue.
+                        if msg.msg_type == MessageType::CircuitRelay
+                            && msg.payload.len() != 4 + crate::onion::CELL_SIZE
+                        {
                             continue;
                         }
 
@@ -2435,7 +2449,7 @@ impl Node {
                                     if let Err(e) =
                                         node.handle_message(from, msg_link_id, msg).await
                                     {
-                                        log::warn!(
+                                        log::debug!(
                                             "Error handling circuit relay from {:?}: {}",
                                             from,
                                             e
@@ -2570,7 +2584,7 @@ impl Node {
                                         }
                                     }
                                     Err(e) => {
-                                        log::warn!("Wire decode error from {:?}: {}", remote, e);
+                                        log::debug!("Wire decode error from {:?}: {}", remote, e);
                                     }
                                 }
                             }
@@ -3083,7 +3097,7 @@ impl Node {
             | MessageType::HandshakeAuth
             | MessageType::HandshakeConfirm
             | MessageType::HandshakeRetry => {
-                log::warn!(
+                log::debug!(
                     "Received handshake message on established link from {:?}",
                     from
                 );
@@ -4009,11 +4023,13 @@ mod tests {
         let node = Node::new(Keypair::generate());
         let from = PeerId([7; 32]);
         node.governor.lock().await.peer_connected(from);
-        let watch = |token: u8, secs: u32| {
+        let watch = |token: u16, secs: u32| {
+            let mut query_token = [0; 32];
+            query_token[..2].copy_from_slice(&token.to_be_bytes());
             crate::wire::DhtWatchMsg {
                 walk: crate::wire::WalkHeader::origin(),
                 key: [0x51; 64],
-                query_token: [token; 32],
+                query_token,
                 expiration_secs: secs,
             }
             .to_wire()
@@ -4026,11 +4042,12 @@ mod tests {
                 }
             }
         };
-        for i in 0..200u8 {
+        // Past the per-peer query budget (1024 a minute).
+        for i in 0..600u16 {
             deliver(watch(i, 60)).await;
             deliver(watch(i, 0)).await;
         }
-        deliver(watch(250, 60)).await;
+        deliver(watch(9999, 60)).await;
         assert!(
             !node.dht_watches.lock().await.is_watched(&[0x51; 64]),
             "watch admitted past the budget"

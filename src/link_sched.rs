@@ -78,13 +78,14 @@ pub(crate) fn classify(msg: &[u8]) -> (Class, Option<u64>) {
     }
 }
 
-/// A DHT record can exceed the whole slow-link backlog budget. These records
-/// use one separate slot and yield between fragments once they start sending.
-pub(crate) fn oversized_dht_record(data: &[u8], byte_cap: usize) -> bool {
-    data.len() > byte_cap && matches!(
-        WireMessage::peek_type(data),
-        Some(MessageType::DhtPut | MessageType::DhtGetResponse)
-    )
+/// A droppable message can exceed the whole slow-link backlog budget: a DHT
+/// record, or any message carrying a large post-quantum signature (a later
+/// release's SLH-DSA address record, tunnel key exchange). Such messages use
+/// one separate slot and yield between fragments once they start sending,
+/// rather than being dropped as too big for the queue. Control messages
+/// never come here: they are never dropped.
+pub(crate) fn oversized_droppable(data: &[u8], byte_cap: usize) -> bool {
+    data.len() > byte_cap && classify(data).0 >= Class::Data
 }
 
 /// Scheduler tuning for one link.
@@ -193,7 +194,7 @@ pub(crate) struct Scheduler {
     fifo: [VecDeque<Queued>; 4],
     fifo_bytes: [usize; 4],
     fifo_codel: CoDel,
-    oversized_dht_record: Option<Vec<u8>>,
+    oversized_droppable: Option<Vec<u8>>,
     /// Data flows, fair-queued.
     flows: HashMap<u64, (Flow, FlowList)>,
     new_flows: VecDeque<u64>,
@@ -229,7 +230,7 @@ impl Scheduler {
             fifo: Default::default(),
             fifo_bytes: [0; 4],
             fifo_codel: CoDel::default(),
-            oversized_dht_record: None,
+            oversized_droppable: None,
             flows: HashMap::new(),
             new_flows: VecDeque::new(),
             old_flows: VecDeque::new(),
@@ -266,7 +267,7 @@ impl Scheduler {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.total_msgs == 0 && self.oversized_dht_record.is_none()
+        self.total_msgs == 0 && self.oversized_droppable.is_none()
     }
 
     /// Messages dropped so far (cap or queueing delay).
@@ -277,8 +278,8 @@ impl Scheduler {
     /// Queue a message. `critical` sends (circuit control the caller cannot
     /// afford to lose) are never below `CircuitControl`.
     pub(crate) fn push(&mut self, data: Vec<u8>, critical: bool, now: Instant) {
-        if oversized_dht_record(&data, self.cfg.byte_cap) {
-            if let Some(queued) = &self.oversized_dht_record {
+        if !critical && oversized_droppable(&data, self.cfg.byte_cap) {
+            if let Some(queued) = &self.oversized_droppable {
                 self.dropped += 1;
                 // Keep the first reply, whose query is still waiting. A reply
                 // may displace a pending publication, since someone awaits it.
@@ -288,7 +289,7 @@ impl Scheduler {
                     return;
                 }
             }
-            self.oversized_dht_record = Some(data);
+            self.oversized_droppable = Some(data);
             return;
         }
         let (mut class, flow) = classify(&data);
@@ -372,12 +373,12 @@ impl Scheduler {
     }
 
     fn background_head(&self) -> Option<usize> {
-        self.oversized_dht_record.as_ref().map(Vec::len)
+        self.oversized_droppable.as_ref().map(Vec::len)
             .or_else(|| self.fifo[Class::Background as usize].front().map(|q| q.data.len()))
     }
 
     fn pop_background(&mut self, now: Instant) -> Option<Vec<u8>> {
-        self.oversized_dht_record.take().or_else(|| self.pop_fifo(Class::Background, now))
+        self.oversized_droppable.take().or_else(|| self.pop_fifo(Class::Background, now))
     }
 
     /// Next message to send, or `None` if nothing is queued.
@@ -566,6 +567,18 @@ mod tests {
         assert!(!scheduler.is_empty());
         assert_eq!(scheduler.pop(now), Some(reply));
         assert!(scheduler.is_empty());
+    }
+
+    #[test]
+    fn oversized_address_record_is_sent_not_dropped() {
+        let now = Instant::now();
+        let mut config = cfg();
+        config.byte_cap = 1024;
+        let mut scheduler = Scheduler::new(config);
+        let publish = WireMessage::new(MessageType::DirPublish, vec![0; 50_000]).encode();
+        scheduler.push(publish.clone(), false, now);
+        assert_eq!(scheduler.dropped(), 0);
+        assert_eq!(scheduler.pop(now), Some(publish));
     }
 
     #[test]

@@ -1,0 +1,20 @@
+[package]
+name = "tarnet-crypto"
+version = "0.1.0"
+edition = "2021"
+description = "tarnet's hash and cipher registries and hybrid KEMs, shared by the node and applications"
+
+[dependencies]
+tarnet-api = { path = "../tarnet-api" }
+tarnet-pq = { path = "../tarnet-pq" }
+chacha20poly1305 = "0.10"
+chacha20 = "0.9"
+aes = { version = "0.8", features = ["zeroize"] }
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc", "zeroize"] }
+ctr = "0.9"
+serpent = "0.5"
+sha3 = "0.10"
+blake3 = "1"
+rand = "0.8"
+zeroize = { version = "1", features = ["derive"] }
+log = "0.4"

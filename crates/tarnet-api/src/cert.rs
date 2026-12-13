@@ -24,7 +24,7 @@ pub mod field {
     /// `algo(u32) || pk`: a key the identity signs with. At least one, at
     /// most one per algorithm.
     pub const SIGN_KEY: u32 = 0x0001;
-    /// `algo(u32) || pk`: the TNS envelope key. At most one.
+    /// `algo(u32) || pk`: the TNS envelope key. At most one per algorithm.
     pub const BLIND_KEY: u32 = 0x0002;
     /// Empty, critical: the identity is retired.
     pub const RETIRED: u32 = 0x0003;
@@ -231,7 +231,7 @@ impl Cert {
                     if !value.is_empty() {
                         return Err("retired field has a value");
                     }
-                    if flags != FLAG_CRITICAL {
+                    if flags & FLAG_CRITICAL == 0 {
                         return Err("retired field is not critical");
                     }
                     retired = true;
@@ -303,7 +303,7 @@ impl Cert {
     }
 }
 
-/// A certificate's id: `H("tarnet keyset id v1", cert)`.
+/// A certificate's id: `H("tarnet keyset id v2", body)`.
 ///
 /// The id covers the body only, not the roots' signatures: a signature
 /// entry the trust policy ignores (a root whose algorithm is no longer

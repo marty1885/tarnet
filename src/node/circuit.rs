@@ -55,7 +55,9 @@ const CONNECT_ROUND_GAP: Duration = Duration::from_secs(1);
 const CONNECT_ROUND_GAP_MAX: Duration = Duration::from_secs(8);
 
 /// Empty StreamRefused replies retain their legacy fallback behavior.
-pub(super) const FIREWALL_REFUSAL: &[u8] = &[1];
+/// StreamRefused reason byte: the destination's firewall refused the port.
+pub(super) const REFUSED_BY_FIREWALL: u8 = 1;
+pub(super) const FIREWALL_REFUSAL: &[u8] = &[REFUSED_BY_FIREWALL];
 
 /// The outcome of claiming a stream slot for an incoming STREAM_BEGIN.
 enum StreamAdmission {
@@ -771,6 +773,11 @@ impl Node {
             circuit_id,
             from_peer: from,
         };
+        if relay_cell.stream_id != 0 {
+            // Streams other than 0 are for a later release (several streams
+            // per circuit, resumed streams); never mix them into stream 0.
+            return Ok(());
+        }
         match relay_cell.command {
             // A probe's echo, or an idle circuit's keepalive answer.
             RelayCellCommand::Padding => {
@@ -848,7 +855,7 @@ impl Node {
             RelayCellCommand::StreamRefused => {
                 let mut pending = self.endpoints.pending_connects.lock().await;
                 if let Some(tx) = pending.remove(&circuit_id) {
-                    let reply = if relay_cell.data == FIREWALL_REFUSAL {
+                    let reply = if relay_cell.data.first() == Some(&REFUSED_BY_FIREWALL) {
                         StreamConnectReply::FirewallRefused
                     } else {
                         StreamConnectReply::Refused
@@ -917,7 +924,7 @@ impl Node {
         let piece = match RelayPiece::from_cell(body) {
             Ok(piece) => piece,
             Err(e) => {
-                log::warn!(
+                log::debug!(
                     "Relay cell parse failed at endpoint circuit_id={}: {}",
                     circuit_id,
                     e
@@ -942,6 +949,10 @@ impl Node {
         let Some(relay_cell) = relay_cell else {
             return Ok(());
         };
+        if relay_cell.stream_id != 0 {
+            // See `handle_initiator_cell`: stream 0 is the only one today.
+            return Ok(());
+        }
 
         match relay_cell.command {
             RelayCellCommand::Repair => {
@@ -1237,10 +1248,16 @@ impl Node {
 
         // Idempotent: if we already set up a stream on this circuit,
         // just re-send StreamConnected (the first one may have been dropped).
+        // Only for the same request: a different one is not confirmed.
+        let begun = begin_identity(&service_id, mode, &port);
         {
             let streams = self.endpoints.streams.lock().await;
             if let Some(stream) = streams.get(&key) {
                 if !stream.accepted.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if stream.begun.get().is_some_and(|b| *b != begun) {
+                    log::debug!("STREAM_BEGIN on circuit {circuit_id} differs from the first; ignored");
                     return Ok(());
                 }
                 drop(streams);
@@ -1355,6 +1372,9 @@ impl Node {
             .stream_connection(service_id, mode, &port, key, false)
             .await;
         conn.remote_service_id = client;
+        if let Some(stream) = self.endpoints.streams.lock().await.get(&key) {
+            let _ = stream.begun.set(begun);
+        }
 
         if let ServiceAction::Redirect {
             to,
@@ -3915,4 +3935,13 @@ pub(super) fn ask_hold(request: &mut CreateRequest, hold: Duration) {
             .ext
             .set(crate::circuit::EXT_HOLD_SECS, (hold.as_secs().min(u32::MAX as u64) as u32).to_be_bytes().to_vec());
     }
+}
+
+/// What a STREAM_BEGIN asks for, to tell a retransmission from a different
+/// request on the same circuit.
+fn begin_identity(service: &tarnet_api::types::ServiceId, mode: tarnet_api::service::PortMode, port: &str) -> Vec<u8> {
+    let mut v = service.as_bytes().to_vec();
+    v.push(mode as u8);
+    v.extend_from_slice(port.as_bytes());
+    v
 }

@@ -118,6 +118,14 @@ impl WebRtcConnector {
             Some(Duration::from_secs(5)),  // keep_alive_interval (default 2s)
         );
         // ICE's UDP bind path has no interface scope for link-local IPv6.
+        // Any wire message in one data-channel message (the library's 64 KiB
+        // default would cap a later release's handshakes). Receivers don't
+        // check this size; it limits only what we send.
+        setting_engine.set_sctp_max_message_size_can_send(
+            webrtc::api::setting_engine::SctpMaxMessageSize::Bounded(
+                (crate::wire::HEADER_SIZE + crate::wire::MAX_PAYLOAD) as u32,
+            ),
+        );
         setting_engine.set_ip_filter(Box::new(|ip| {
             !matches!(ip, std::net::IpAddr::V6(ip) if ip.is_unicast_link_local())
         }));

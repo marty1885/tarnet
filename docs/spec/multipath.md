@@ -108,7 +108,7 @@ ack_tag = cipher.aead(hash("tarnet reattach ack v1", k_attach), nonce = 0⁴ || 
                       aad = attach_id(e), empty)
 ```
 
-`attach_id(e) = hash("tarnet reattach name v1", k_id || e)[..16]`, where
+`attach_id(e) = hash("tarnet reattach name v1", k_id || e(u32 BE))[..16]`, where
 `k_id = hash("tarnet reattach id v1", secret || transcript)` from the
 layer's setup and is kept across rekeys, while `k_attach` follows them.
 
@@ -122,8 +122,9 @@ from a build only in size.
 * **Reattach body.** A `CircuitCreate` whose body starts with version byte
   `0x80` instead of the cell-crypto version:
   `0x80 || attach_id(16) || seq(u32) || flags(u8) || ext || tag(16)`.
-  `tag` covers every byte before it, extensions included. Flags are sent as 0; unknown bits are
-  ignored. A node that can't read the body answers DESTROY, as for any
+  `tag` covers every byte before it, extensions included. Flags are sent as 0. Bits 0-3 are
+  required: a node that doesn't know a set one refuses the body (bit 0 is
+  reserved for standby legs). Bits 4-7 are advisory and ignored. A node that can't read the body answers DESTROY, as for any
   CREATE it refuses.
 * **Reattach reply.** The `CircuitCreated` payload is `ack_tag(16) || ext`.
   A destination that doesn't know `attach_id`, or rejects the tag or a stale
@@ -241,7 +242,7 @@ The request comes from the identity the circuit is built for: each identity
 has a hold setting, 300 s by default, from 0 (no repair: connections close
 with their relay, as before) to 3,600 (`tarnet identity update <label>
 --hold <secs|default>`, or `set_identity_hold` in the API; kept in
-`state.db`). A Hidden identity always asks for the default: the request is
+`state.redb`). A Hidden identity always asks for the default: the request is
 in every CREATE, readable by each hop, so a custom value would mark its
 circuits. Each node grants at most 900 s; this is fixed in this release,
 and a local setting can come later without a wire change. These must exceed
@@ -331,7 +332,9 @@ both circuits. The end-to-end layer and the streams live only at client and
 service, so they survive anything except an end dying.
 
 If the RP itself dies, the client picks a new one and sends a new INTRODUCE
-through an intro point. It carries `resume = attach_id || tag`, with a key
+through an intro point. It carries `resume = attach_id || tag` as a critical ext entry, so an
+old service drops the INTRODUCE instead of silently starting a fresh
+session; the key is
 derived from the end-to-end secret the same way as `k_attach`. The service
 checks it, joins the new RP and reattaches the end-to-end layer, and the
 streams carry on. Doing this costs about as much as a new connection, but the

@@ -110,7 +110,7 @@ const FORM_LEAF: u8 = 1;
 
 /// Largest key a bundle may reveal for an algorithm this release doesn't
 /// know (a later release's backup). Known algorithms must match exactly.
-const MAX_UNKNOWN_KEY: usize = 64 * 1024;
+const MAX_UNKNOWN_KEY: usize = 256 * 1024;
 
 /// The leaf an id commits to for one key.
 pub fn leaf(a: u32, pk: &[u8]) -> [u8; 32] {

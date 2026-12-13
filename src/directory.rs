@@ -33,7 +33,7 @@ impl VerifiedAddress {
     /// A record this node just signed.
     pub fn sign(
         keypair: &crate::identity::Keypair,
-        seq: u32,
+        seq: u64,
         ttl_secs: u32,
         entries: Vec<crate::wire::AddressEntry>,
     ) -> Self {
@@ -145,7 +145,7 @@ pub struct DirStore {
     /// arriving later (a replay) can't be told stale by its TTL; a record
     /// that died here is never stored again unless its owner signs a higher
     /// seq. Remembered for `MAX_ADDRESS_TTL`, the longest any copy could live.
-    dead: crate::bounded::BoundedMap<PeerId, u32>,
+    dead: crate::bounded::BoundedMap<PeerId, u64>,
     max: usize,
     /// Encoded bytes held, and the most allowed: records are as large as
     /// their signature makes them (an SLH-DSA one is about 17 KB, and the
@@ -292,7 +292,7 @@ impl DirStore {
 /// paths are metadata on that version, never a reason to forget its lifetime.
 pub(crate) struct AddressCache {
     store: DirStore,
-    failed: HashMap<PeerId, (u32, Vec<PeerId>)>,
+    failed: HashMap<PeerId, (u64, Vec<PeerId>)>,
     max_age: Duration,
 }
 
@@ -337,7 +337,7 @@ impl AddressCache {
         peer: &PeerId,
         landmark: Option<PeerId>,
         now: Instant,
-    ) -> Option<u32> {
+    ) -> Option<u64> {
         let record = self.store.get(peer, now)?;
         let (_, failed) = self.failed.entry(*peer).or_insert((record.seq, Vec::new()));
         if let Some(landmark) = landmark {
@@ -435,7 +435,7 @@ mod tests {
         assert_eq!(responsible(&pid(1), 0, &[(pid(2), pid(2))]), vec![pid(2)]);
     }
 
-    fn record(kp: &Keypair, seq: u32, ttl: u32) -> VerifiedAddress {
+    fn record(kp: &Keypair, seq: u64, ttl: u32) -> VerifiedAddress {
         VerifiedAddress::signed_here(AddressRecord::sign(
             kp,
             seq,

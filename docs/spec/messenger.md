@@ -353,8 +353,9 @@ AAD           = "tarnet messenger msg v1" || room_id || header
   4. Otherwise ask for a new invite out of band.
 * **Rendezvous record (opt-in):**
   * A member may publish its SID at locations derived from `rdv_seed`.
-    Admission works like TNS labels: a blinded Ed25519 key derived from
-    `rdv_seed`, plus a hash puzzle.
+    Admission works like TNS labels: a `TnsLabel` record whose blinded
+    P-521 key is derived from `rdv_seed` ([dht](dht.md), "Limits and new
+    record types"), plus a hash puzzle.
   * Storage nodes see the location but can't write there, and can't read
     the content.
   * Inside the encryption, the member's identity signature proves who
@@ -468,12 +469,16 @@ among other people's real traffic, and pays for that in latency.
 
 ## Prerequisites in tarnet
 
-1. **A client-side crypto crate:** the hybrid KEM (encapsulate and
-   decapsulate with app-owned keys), hybrid signature verification, AEAD,
-   and the BLAKE3 helpers. `tarnet-client` re-exports it, so a messenger
-   doesn't link the core crate.
+1. **Done (2026-12-13):** `crates/tarnet-crypto` holds the hash and cipher
+   registries (KDF, MAC, AEAD) and the hybrid KEMs with app-owned keys, the
+   same code the node runs. A messenger depends on it directly;
+   `tarnet-client` stays crypto-free. `ServiceApi::crypto_policy` tells an
+   application which hashes, ciphers and KEMs the operator accepts.
+   Identity signatures are made and checked through the daemon
+   (`identity_sign`, `identity_verify`). Still missing: WOTS+, which the
+   messenger can carry itself, since it is hashing only.
 2. **A multi-writer zone keyed by a shared secret,** with TNS admission (a
-   blinded key derived from the secret, plus a hash puzzle). The rendezvous
+   blinded P-521 key derived from the secret, as a `TnsLabel` record, plus a hash puzzle). The rendezvous
    record needs it. Closed pools need the same fix: today they write with
    disposable keys at a location storage nodes can see, so anyone who sees
    the key can squat it (`src/pool.rs`, `publish_record_set`).

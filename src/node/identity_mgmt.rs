@@ -9,11 +9,11 @@ pub const HOLD_REQUEST_MAX: Duration = Duration::from_secs(3600);
 impl Node {
     /// Write-through: save identity `label` as the store now holds it.
     /// No-op for a node without a database.
-    async fn persist_identity(&self, label: &str) {
-        let Some(db) = &self.db else { return };
+    async fn persist_identity(&self, label: &str) -> Result<()> {
+        let Some(db) = &self.db else { return Ok(()) };
         let pi = {
             let is = self.identity_store.lock().await;
-            let Some(id) = is.get(label) else { return };
+            let Some(id) = is.get(label) else { return Ok(()) };
             PersistedIdentity::from_keypair(
                 label,
                 &id.keypair,
@@ -22,9 +22,10 @@ impl Node {
                 label == "default",
             )
         };
-        if let Err(e) = db.save_identity(&pi) {
+        db.save_identity(&pi).map_err(|e| {
             log::error!("Failed to persist identity '{}' to disk: {}", label, e);
-        }
+            e
+        })
     }
 
     /// Publish the hidden service of `sid`; on success record the publish
@@ -98,7 +99,12 @@ impl Node {
             .create_with(label, Keypair { identity: kp }, privacy, outbound_hops)
             .map_err(|e| Error::Protocol(e.to_string()))?;
 
-        self.persist_identity(label).await;
+        // Not on disk means a different identity after a restart: refuse
+        // rather than publish one that won't survive.
+        if let Err(e) = self.persist_identity(label).await {
+            let _ = self.identity_store.lock().await.remove(label);
+            return Err(e);
+        }
 
         match privacy {
             tarnet_api::types::PrivacyLevel::Hidden { intro_points } => {
@@ -205,7 +211,10 @@ impl Node {
             .update(label, privacy, outbound_hops)
             .map_err(|e| Error::Protocol(e.to_string()))?;
 
-        self.persist_identity(label).await;
+        if let Err(e) = self.persist_identity(label).await {
+            let _ = self.identity_store.lock().await.update(label, old_privacy, old_hops);
+            return Err(e);
+        }
 
         // Resolve ServiceId for this identity
         let sid = self
@@ -295,6 +304,12 @@ impl Node {
         }
         let db = self.db_for(&sid).await.cloned();
 
+        // Off the disk first, in one transaction: if that fails nothing has
+        // been torn down and the identity stays whole.
+        if let Some(db) = &db {
+            db.delete_identity_and_state(label, &sid)?;
+        }
+
         // Hidden service: intro points, their circuits and refresh state.
         self.teardown_hidden_service(&sid).await;
 
@@ -335,14 +350,6 @@ impl Node {
             .map_err(|e| Error::Protocol(e.to_string()))?;
         self.identity_holds.lock().unwrap().remove(&sid);
 
-        if let Some(db) = db {
-            if let Err(e) = db.delete_identity(label) {
-                log::error!("Failed to delete identity '{}' from disk: {}", label, e);
-            }
-            if let Err(e) = db.delete_identity_state(&sid) {
-                log::error!("Failed to delete identity '{}' state from disk: {}", label, e);
-            }
-        }
         Ok(())
     }
 
@@ -627,14 +634,9 @@ mod lifecycle_tests {
         (Arc::new(crate::state::StateDb::open(&path).unwrap()), path)
     }
 
-    fn rows(db: &crate::state::StateDb, sql: &str, param: &[u8]) -> i64 {
-        let conn = db.lock_for_test();
-        conn.query_row(sql, rusqlite::params![param], |r| r.get(0)).unwrap()
-    }
-
     /// Every table the persistence invariants know about. A new table must be
-    /// added here *and* to the startup sweep and `assert_no_trace`.
-    const KNOWN_TABLES: [&str; 10] = [
+    /// added here *and* to the startup sweep and `StateDb::traces_of`.
+    const KNOWN_TABLES: [&str; 9] = [
         "cert_floors",
         "dht_records",
         "identities",
@@ -643,14 +645,13 @@ mod lifecycle_tests {
         "pools",
         "replaced_certs",
         "tns_labels",
-        "tns_records",
         "tns_tombstones",
     ];
 
     #[test]
     fn schema_registry_knows_every_table() {
         let (db, path) = temp_db("schema");
-        assert_eq!(db.table_names(), KNOWN_TABLES, "register new tables with the sweep and assert_no_trace");
+        assert_eq!(db.table_names(), KNOWN_TABLES, "register new tables with the sweep and traces_of");
         let _ = std::fs::remove_file(path);
     }
 
@@ -665,15 +666,7 @@ mod lifecycle_tests {
         assert!(!node.ephemeral_records.lock().await.contains_key(sid));
         assert!(!node.own_records_to_republish().await.iter().any(|r| r.signer == *signer));
         if let Some(db) = &node.db {
-            let key = tarnet_api::types::encode_base32(sid.as_bytes());
-            assert_eq!(rows(db, "SELECT COUNT(*) FROM identities WHERE label = ?1", label.as_bytes()), 0);
-            assert_eq!(rows(db, "SELECT COUNT(*) FROM tns_labels WHERE identity = CAST(?1 AS TEXT)", key.as_bytes()), 0);
-            assert_eq!(rows(db, "SELECT COUNT(*) FROM tns_records WHERE identity = CAST(?1 AS TEXT)", key.as_bytes()), 0);
-            assert_eq!(rows(db, "SELECT COUNT(*) FROM tns_tombstones WHERE sid = ?1", sid.as_bytes()), 0);
-            assert_eq!(rows(db, "SELECT COUNT(*) FROM replaced_certs WHERE sid = ?1", sid.as_bytes()), 0);
-            assert_eq!(rows(db, "SELECT COUNT(*) FROM identity_holds WHERE sid = ?1", sid.as_bytes()), 0);
-            assert_eq!(rows(db, "SELECT COUNT(*) FROM cert_floors WHERE sid = ?1", sid.as_bytes()), 0);
-            assert_eq!(rows(db, "SELECT COUNT(*) FROM dht_records WHERE signer = ?1", signer.as_bytes()), 0);
+            assert_eq!(db.traces_of(sid, signer, label), Vec::<&str>::new(), "tables still holding the identity");
         }
     }
 
@@ -723,8 +716,8 @@ mod lifecycle_tests {
     async fn a_throwaway_never_reaches_disk_and_drops_without_a_trace() {
         let (db, path) = temp_db("throwaway");
         let node = Node::with_db(Keypair::generate(), db.clone(), crate::state::StorageLimits::default());
-        let count = |table: &str| rows(&db, &format!("SELECT COUNT(*) FROM {table} WHERE ?1 IS NOT NULL"), b"x");
-        let before: Vec<i64> = KNOWN_TABLES.iter().map(|t| count(t)).collect();
+        assert_eq!(db.table_names(), KNOWN_TABLES);
+        let before = db.row_counts();
 
         let sid = node
             .create_ephemeral_identity(EphemeralOptions {
@@ -739,7 +732,7 @@ mod lifecycle_tests {
         node.publish_peer_record(sid).await.unwrap();
 
         // Alive and in use, yet not one row was written for it.
-        let during: Vec<i64> = KNOWN_TABLES.iter().map(|t| count(t)).collect();
+        let during = db.row_counts();
         assert_eq!(before, during, "a throwaway wrote to {:?}", KNOWN_TABLES);
         // Not republished by the node on its behalf, nor exported.
         assert!(!node.own_records_to_republish().await.iter().any(|r| r.signer == signer));

@@ -324,7 +324,7 @@ pub struct ResolvedConfig {
 }
 
 const IDENTITY_FILENAME: &str = "identity.key";
-const STATE_FILENAME: &str = "state.sqlite3";
+const STATE_FILENAME: &str = "state.redb";
 
 /// Merge defaults, config file, and CLI overrides into a final resolved config.
 pub fn resolve(

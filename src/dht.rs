@@ -9,9 +9,14 @@ use crate::types::{ContentHandle, DhtId, PeerId, RecordType, Result};
 use crate::wire::{walk_flags, WalkHeader};
 use tarnet_api::types::{ServiceId, SigningAlgo};
 
+/// Replaced certificates a storage node keeps per signer: four times what
+/// an identity publishes today (`crate::state::MAX_REPLACED_CERTS`).
+pub const STORE_MAX_ARCHIVED_CERTS: usize = 4 * crate::state::MAX_REPLACED_CERTS;
+
 /// A 64-byte name in the DHT keyspace: `H(label, parts, 64)`. Locations are
 /// names every node computes alone, so they use `H`, the identity layer's
 /// frozen hash (`docs/spec/agility.md`, "The two roles").
+
 pub fn h64(label: &str, parts: &[&[u8]]) -> [u8; 64] {
     let mut out = [0u8; 64];
     tarnet_api::bundle::h_into(label, parts, &mut out);
@@ -109,6 +114,9 @@ pub fn walk_step<R: Rng + ?Sized>(
     };
 
     let mut h = header.clone();
+    // The budget is the sender's to spend, but never more than an honest
+    // walk starts with.
+    h.greedy_budget = h.greedy_budget.min(GREEDY_BUDGET);
     if h.walking() {
         // A node whose only neighbour is the sender ends the random phase:
         // bouncing back adds traffic on that one link and no mixing.
@@ -1420,8 +1428,9 @@ impl DhtStore {
             return refused;
         }
         // Replaced certificates sit at a key per certificate, so the per-key
-        // limits don't bound one identity; cap them per signer instead (an
-        // identity publishes at most `MAX_REPLACED_CERTS`).
+        // limits don't bound one identity; cap them per signer instead. Room
+        // above what this release publishes (`MAX_REPLACED_CERTS`), so a
+        // later release can keep more history and today's nodes store it.
         if record_type == RecordType::CertArchive
             && self
                 .records
@@ -1430,7 +1439,7 @@ impl DhtStore {
                 .flat_map(|(_, v)| v)
                 .filter(|e| e.record.record_type == RecordType::CertArchive && e.record.signer == signer)
                 .count()
-                >= crate::state::MAX_REPLACED_CERTS
+                >= STORE_MAX_ARCHIVED_CERTS
         {
             return refused;
         }
@@ -2009,6 +2018,11 @@ pub const MAX_WATCH_EXPIRATION_SECS: u32 = 3600;
 /// link is already generous; beyond it we assume abuse and refuse new entries.
 const MAX_WATCHES_PER_PEER: usize = 256;
 
+/// Per-via_peer cap on watches of one key: a neighbour needs a handful (its
+/// own apps share one), not one per token. Each watch gets its own copy of
+/// every notification, so without this one PUT fans out 256 times.
+const MAX_WATCHES_PER_PEER_KEY: usize = 4;
+
 /// Global cap across all peers, bounding total watch memory independent of how
 /// many peers participate (worst case ~8192 * (96B entry + 64B key) ≈ low MB).
 const MAX_WATCHES_TOTAL: usize = 8192;
@@ -2093,6 +2107,14 @@ impl DhtWatchTable {
             if entries.iter().any(|w| w.query_token == query_token) {
                 return false;
             }
+        }
+
+        if self
+            .watches
+            .get(&key)
+            .is_some_and(|e| e.iter().filter(|w| w.via_peer == via_peer).count() >= MAX_WATCHES_PER_PEER_KEY)
+        {
+            return false;
         }
 
         // New entry: enforce the per-peer and global caps, counting only

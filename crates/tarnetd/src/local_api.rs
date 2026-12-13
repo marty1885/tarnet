@@ -437,6 +437,20 @@ impl ServiceApi for LocalServiceApi {
             .map_err(|e| ApiError::Service(e.to_string()))
     }
 
+    async fn daemon_info(&self) -> ApiResult<tarnet_api::ipc::DaemonInfo> {
+        Ok(tarnet_api::ipc::DaemonInfo {
+            version: tarnet::VERSION.to_string(),
+            wire_min: tarnet::wire::WIRE_VERSION_MIN,
+            wire_max: tarnet::wire::WIRE_VERSION_MAX,
+            ipc_min: tarnet_api::ipc::IPC_MIN_VERSION,
+            ipc_max: tarnet_api::ipc::IPC_VERSION,
+        })
+    }
+
+    async fn crypto_policy(&self) -> ApiResult<tarnet_api::suite::Offer> {
+        Ok(tarnet::suite::policy().offer())
+    }
+
     async fn identity_kem_pubkey(&self, identity: ServiceId, kem: tarnet_api::types::KemAlgo) -> ApiResult<Vec<u8>> {
         self.node
             .identity_kem_pubkey(&identity, kem)
@@ -831,6 +845,16 @@ mod tests {
     use tarnet_api::types::{IdentityScheme, PrivacyLevel};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
+
+    #[tokio::test]
+    async fn crypto_policy_reports_the_node_policy_best_first() {
+        let db = Arc::new(StateDb::open(Path::new(":memory:")).unwrap());
+        let node = Arc::new(Node::with_db(Keypair::generate(), db.clone(), StorageLimits::default()));
+        let api = LocalServiceApi::with_db(node, db, vec![]).await;
+        let offer = api.crypto_policy().await.unwrap();
+        assert_eq!(offer, tarnet::suite::policy().offer());
+        assert!(!offer.hashes.is_empty() && !offer.ciphers.is_empty() && !offer.kems.is_empty());
+    }
 
     #[tokio::test]
     async fn socks_connect_uses_selected_identity_and_zone() {

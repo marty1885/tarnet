@@ -28,6 +28,10 @@ pub const CELL_PAYLOAD_MAX: usize = CELL_BODY_SIZE - CELL_HEADER_SIZE;
 /// Set in a relay cell's length field when more cells of the same relay
 /// message follow.
 const LENGTH_MORE: u16 = 0x8000;
+/// The length itself: 9 bits (a cell payload is at most 475 bytes). Bits 9-14
+/// are flags for later releases; a node ignores the ones it doesn't know, so
+/// a per-cell flag can be added without a break. Senders set them to 0.
+const LENGTH_MASK: u16 = 0x01FF;
 /// Largest relay message carried across several cells: the wire's message
 /// limit. Post-quantum fallbacks need more than 16 KiB (an HQC hop's
 /// EXTENDED is ~18 KB, SLH-DSA signatures 17-30 KB); bigger objects go on a
@@ -680,7 +684,7 @@ pub enum RelayCellCommand {
     CertData = 0x1A,
     /// The receiver of an incomplete multi-cell message names the pieces it
     /// has, and the sender resends the rest:
-    /// `stream_id(u16) || msg_id(4) || have(32)`, bit `i` of `have` set for
+    /// `stream_id(u16) || msg_id(4) || have(128)`, bit `i` of `have` set for
     /// piece `i` held (0 = the first piece).
     Repair = 0x1B,
     /// Waypoint to initiator, empty: this waypoint's downstream leg died and
@@ -799,7 +803,7 @@ impl RelayPiece {
         let stream_id = u16::from_be_bytes([cell[1], cell[2]]);
         let length_field = u16::from_be_bytes([cell[3], cell[4]]);
         let more = length_field & LENGTH_MORE != 0;
-        let length = (length_field & !LENGTH_MORE) as usize;
+        let length = (length_field & LENGTH_MASK) as usize;
 
         if length > CELL_PAYLOAD_MAX {
             return Err(Error::Wire("relay cell length exceeds max".into()));
@@ -1873,6 +1877,13 @@ impl ReattachRequest {
         let attach_id = r.read_array::<16>()?;
         let seq = r.read_u32()?;
         let flags = r.read_u8()?;
+        // Bits 0-3 change what the waypoint does with the leg (bit 0 is
+        // the planned standby leg): a waypoint that doesn't know one must
+        // refuse rather than treat the leg as a plain reattach. Bits 4-7
+        // are advisory.
+        if flags & FLAGS_MUST_KNOW != 0 {
+            return Err(Error::Wire(format!("unknown reattach flags {:#x}", flags)));
+        }
         let ext = r.read_ext(&[])?;
         r.finish()?;
         Ok(Self { attach_id, seq, flags, ext })
@@ -2789,6 +2800,16 @@ mod reattach_tests {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn unknown_relay_length_flags_are_ignored() {
+        let mut body = RelayPiece { command: RelayCellCommand::Data, stream_id: 0, more: false, data: vec![7; 10] }.to_cell();
+        body[3] |= 0x7E; // bits 9-14 of the length field, as a later release might set
+        let piece = RelayPiece::from_cell(&body).unwrap();
+        assert_eq!(piece.data, vec![7; 10]);
+        assert!(!piece.more);
+    }
+
     #[test]
     fn introduce_names_the_static_key_it_is_sealed_to() {
         use crate::identity::{KemKeypair, Keypair};

@@ -113,7 +113,7 @@ struct Role {
 
 #[derive(Default)]
 struct OwnAddress {
-    seq: u32,
+    seq: u64,
     entries: Vec<AddressEntry>,
     record: Option<AddressRecord>,
     published_at: Option<Instant>,
@@ -168,7 +168,7 @@ pub(super) struct DirectoryState {
     verified: Mutex<crate::bounded::BoundedMap<PeerId, Verification>>,
     /// Peers every entry of whose address failed us: the record's seq, and
     /// when. Until a newer record turns up, attempts use route search.
-    exhausted: Mutex<crate::bounded::BoundedMap<PeerId, u32>>,
+    exhausted: Mutex<crate::bounded::BoundedMap<PeerId, u64>>,
 }
 
 impl DirectoryState {
@@ -438,8 +438,7 @@ impl Node {
 
     /// Check a landmark's flag against its own hello. A hello that denies
     /// the role twice, `LANDMARK_RECHECK` apart (it may just be stale),
-    /// gets the landmark ignored and the neighbour that advertised the flag
-    /// a strike.
+    /// gets the landmark ignored for a while.
     async fn verify_landmark(&self, landmark: PeerId) {
         let says = |hello: &Option<HelloRecord>| {
             hello
@@ -462,12 +461,14 @@ impl Node {
                     .await
                     .lookup(&landmark)
                     .filter(|r| r.landmark);
-                if let Some(r) = still_flagged {
-                    log::warn!(
+                // Ignored, not punished: the neighbour only relayed the
+                // flag, the hello may be stale, and a later release may
+                // signal the role differently.
+                if still_flagged.is_some() {
+                    log::info!(
                         "Landmark {:?} is not one by its own hello; ignoring it",
                         landmark
                     );
-                    self.strike(r.next_hop).await;
                 }
                 Verification::Rejected(now + LANDMARK_REJECT_FOR)
             }
@@ -479,10 +480,6 @@ impl Node {
     /// copy in our store doesn't decide.
     async fn fetch_hello(&self, peer: &PeerId) -> Option<HelloRecord> {
         self.search_hello(peer, HELLO_FETCH_TIMEOUT, true).await
-    }
-
-    async fn strike(&self, peer: PeerId) {
-        self.governor.lock().await.strike(peer);
     }
 
     // ── Our address ──
@@ -588,18 +585,19 @@ impl Node {
             if !changed && !stale {
                 return;
             }
-            // Monotonic across restarts without a clock: persisted with the
-            // node's other sequences.
+            // Monotonic across restarts: persisted with the node's other
+            // sequences, and never below wall-clock seconds, so a node that
+            // lost its state but kept its key still outranks its old records.
             if own.seq == 0 {
-                own.seq = self
+                let stored = self
                     .db
                     .as_ref()
                     .and_then(|db| db.get_metadata("address_sequence").ok().flatten())
-                    .unwrap_or(0)
-                    .min(u32::MAX as u64) as u32;
+                    .unwrap_or(0);
+                own.seq = stored.max(crate::dht::unix_secs());
             }
             own.seq = own.seq.saturating_add(1);
-            self.db_set_metadata("address_sequence", own.seq as u64);
+            self.db_set_metadata("address_sequence", own.seq);
             let record = dir::VerifiedAddress::sign(
                 &self.identity,
                 own.seq,
@@ -936,8 +934,9 @@ impl Node {
         }
 
         if msg.landmark == me {
-            // The landmark consumes the extensions; hops only pass them on.
-            if msg.ext.unknown_critical(&[]).is_some() {
+            // The landmark consumes the extensions and required flags;
+            // hops only pass them on.
+            if msg.other_flags & 0x0e != 0 || msg.ext.unknown_critical(&[]).is_some() {
                 return Ok(());
             }
             let record = self
@@ -954,7 +953,7 @@ impl Node {
             return self.answer_lookup(from, msg.token, record).await;
         }
         // Passing through the node looked up: it answers for itself.
-        if msg.target == me {
+        if msg.target == me && msg.other_flags & 0x0e == 0 && msg.ext.unknown_critical(&[]).is_none() {
             if let Some(record) = self.own_address().await {
                 return self.answer_lookup(from, msg.token, Some(record)).await;
             }
@@ -1203,10 +1202,6 @@ impl Node {
                     // The role is in our hello: verifiers read it there.
                     let n = node.clone();
                     tokio::spawn(async move { n.publish_hello().await });
-                }
-                let strikes = node.routing_table.lock().await.take_flag_strikes();
-                for peer in strikes {
-                    node.strike(peer).await;
                 }
                 node.address_tick().await;
                 let now = Instant::now();

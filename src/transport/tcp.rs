@@ -71,7 +71,7 @@ impl Transport for TcpTransport {
     }
 
     fn mtu(&self) -> usize {
-        65535 // TCP has no inherent MTU limit; cap at wire format max
+        65535 // TCP has no inherent MTU limit; this is the link frame size, not the wire message cap
     }
 
     fn is_reliable(&self) -> bool {

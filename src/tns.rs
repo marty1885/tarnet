@@ -196,10 +196,9 @@ const TAG_PEER: u8 = 7;
 const TAG_SERVICE: u8 = 8;
 const TAG_VHOST: u8 = 9;
 
-/// Append a field with its `u16` byte-length prefix.
+/// Append a field with its `u32` byte-length prefix.
 fn put_field(buf: &mut Vec<u8>, bytes: &[u8]) {
-    buf.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-    buf.extend_from_slice(bytes);
+    crate::codec::write_vec(buf, bytes);
 }
 
 pub fn tns_record_to_bytes(record: &TnsRecord) -> Vec<u8> {
@@ -263,13 +262,12 @@ pub fn tns_record_to_bytes(record: &TnsRecord) -> Vec<u8> {
     buf
 }
 
-/// A `u16`-length-prefixed field.
+/// A `u32`-length-prefixed field.
 fn read_field(r: &mut crate::codec::Reader) -> Result<Vec<u8>> {
-    let len = r.read_u16()? as usize;
-    r.read_bytes(len)
+    r.read_vec()
 }
 
-/// A `u16`-length-prefixed UTF-8 string.
+/// A `u32`-length-prefixed UTF-8 string.
 fn read_string(r: &mut crate::codec::Reader, bad_utf8: &str) -> Result<String> {
     String::from_utf8(read_field(r)?).map_err(|_| Error::Wire(bad_utf8.into()))
 }
@@ -330,7 +328,7 @@ fn decode_body(tag: u8, r: &mut crate::codec::Reader) -> Result<TnsRecord> {
 /// critical record of an unknown kind is refused rather than used without it.
 const TAG_CRITICAL: u8 = 0x80;
 
-/// Serialize a record set: `count(u16) || (tag(u8) || len(u16) || body)*`.
+/// Serialize a record set: `count(u16) || (tag(u8) || len(u32) || body)*`.
 ///
 /// Each record is framed with its length, so a reader skips kinds it doesn't
 /// know (unless the tag is critical) and ignores bytes a newer writer
@@ -343,8 +341,7 @@ pub fn serialize_record_set(records: &[TnsRecord]) -> Vec<u8> {
         let bytes = tns_record_to_bytes(record);
         let (tag, body) = bytes.split_first().expect("a record has a tag");
         buf.push(*tag);
-        buf.extend_from_slice(&u16::try_from(body.len()).expect("record body fits u16").to_be_bytes());
-        buf.extend_from_slice(body);
+        crate::codec::write_vec(&mut buf, body);
     }
     buf
 }
@@ -354,13 +351,12 @@ pub fn serialize_record_set(records: &[TnsRecord]) -> Vec<u8> {
 pub fn deserialize_record_set(data: &[u8]) -> Result<Vec<TnsRecord>> {
     let mut r = crate::codec::Reader::new(data);
     let count = r.read_u16()? as usize;
-    // Cap by the bytes present, not the claimed count (each record is >= 3 bytes).
-    let mut records = Vec::with_capacity(count.min(data.len() / 3));
+    // Cap by the bytes present, not the claimed count (each record is >= 5 bytes).
+    let mut records = Vec::with_capacity(count.min(data.len() / 5));
     for _ in 0..count {
         let tag = r.read_u8()?;
-        let len = r.read_u16()? as usize;
-        let body = r.read_bytes(len)?;
-        let mut framed = Vec::with_capacity(1 + len);
+        let body = r.read_vec()?;
+        let mut framed = Vec::with_capacity(1 + body.len());
         framed.push(tag);
         framed.extend_from_slice(&body);
         match tns_record_from_bytes(&framed) {
@@ -368,6 +364,10 @@ pub fn deserialize_record_set(data: &[u8]) -> Result<Vec<TnsRecord>> {
             // the record ends.
             Ok((record, consumed)) if consumed <= framed.len() => records.push(record),
             Ok(_) => return Err(Error::Wire("TNS record overruns its frame".into())),
+            // A kind this build doesn't know is skipped unless critical. A
+            // known kind that doesn't parse refuses the set: skipping, say, a
+            // Zone would change what the label means. (A newer writer appends
+            // fields inside the frame; a different meaning needs a new tag.)
             Err(_) if !is_known_tag(tag) && tag & TAG_CRITICAL == 0 => {}
             Err(e) => return Err(e),
         }
@@ -838,8 +838,9 @@ pub fn validate_alias_target(target: &str) -> Result<()> {
 ///   non-supplemental record at its label (so `Identity + VHost` — ambiguous
 ///   "entity or vhost?" — is rejected).
 /// - Alias targets must be valid (bare label or absolute).
-/// - Every length fits its u16 wire prefix, and so does the whole set (its
-///   record-set length prefix), so nothing is silently truncated.
+/// - The record count fits its u16 prefix, and no field or whole set is over
+///   one message's payload, so nothing is truncated. (What a label can
+///   actually publish is bounded by the candidate size, checked at publish.)
 pub fn validate_records(records: &[TnsRecord]) -> Result<()> {
     if records.is_empty() {
         return Err(Error::Protocol("record set is empty".into()));
@@ -855,11 +856,11 @@ pub fn validate_records(records: &[TnsRecord]) -> Result<()> {
             TnsRecord::Peer { signing_pubkey, signature, .. } => signing_pubkey.len().max(signature.len()),
             TnsRecord::Identity(_) | TnsRecord::Zone(_) | TnsRecord::VHost(_) | TnsRecord::ContentRef(_) => 0,
         };
-        if field > u16::MAX as usize {
+        if field > crate::wire::MAX_PAYLOAD {
             return Err(Error::Protocol("record field too long".into()));
         }
     }
-    if serialize_record_set(records).len() > u16::MAX as usize {
+    if serialize_record_set(records).len() > crate::wire::MAX_PAYLOAD {
         return Err(Error::Protocol("record set too large".into()));
     }
 
@@ -1259,7 +1260,7 @@ mod tests {
         assert_eq!(before.signer, after.signer);
         assert_eq!(before.expires, after.expires);
 
-        let path = std::env::temp_dir().join(format!("tns-batch-{}.sqlite", rand::random::<u64>()));
+        let path = std::env::temp_dir().join(format!("tns-batch-{}.redb", rand::random::<u64>()));
         let db = std::sync::Arc::new(crate::state::StateDb::open(&path).unwrap());
         let mut limits = crate::state::StorageLimits::default();
         limits.max_records = 4;
@@ -1298,7 +1299,7 @@ mod tests {
     #[tokio::test]
     async fn withdrawal_intent_survives_restart_and_overrides_stale_label_configuration() {
         let path =
-            std::env::temp_dir().join(format!("tns-retire-{}.sqlite", rand::random::<u64>()));
+            std::env::temp_dir().join(format!("tns-retire-{}.redb", rand::random::<u64>()));
         let db = std::sync::Arc::new(crate::state::StateDb::open(&path).unwrap());
         let owner = Keypair::generate_throwaway();
         let sid = owner.identity.service_id();
@@ -1357,10 +1358,10 @@ mod tests {
         // A newer writer: an unknown kind, and a known one with a field
         // appended inside its frame.
         set[1] = 4; // count 4
-        set.extend_from_slice(&[0x40, 0, 3, 1, 2, 3]);
+        set.extend_from_slice(&[0x40, 0, 0, 0, 3, 1, 2, 3]);
         let body = &tns_record_to_bytes(&text)[1..];
         set.push(TAG_TEXT);
-        set.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+        set.extend_from_slice(&((body.len() + 2) as u32).to_be_bytes());
         set.extend_from_slice(body);
         set.extend_from_slice(&[0xEE, 0xEE]);
         assert_eq!(deserialize_record_set(&set).unwrap(), vec![text.clone(), text.clone(), text.clone()]);
@@ -1369,13 +1370,13 @@ mod tests {
         // cuts a known record short.
         let mut critical = serialize_record_set(&[text.clone()]);
         critical[1] = 2;
-        critical.extend_from_slice(&[0xC0, 0, 0]);
+        critical.extend_from_slice(&[0xC0, 0, 0, 0, 0]);
         assert!(deserialize_record_set(&critical).is_err());
-        let mut short = serialize_record_set(&[text.clone()]);
-        let cut = short.len() - 5 - 1; // frame one byte shorter, byte dropped
-        short[3..5].copy_from_slice(&(cut as u16).to_be_bytes());
-        short.pop();
-        assert!(deserialize_record_set(&short).is_err());
+        // A known kind that doesn't parse refuses the set.
+        let mut garbled = serialize_record_set(&[text.clone()]);
+        garbled[1] = 2;
+        garbled.extend_from_slice(&[TAG_TEXT, 0, 0, 0, 1, 0xFF]);
+        assert!(deserialize_record_set(&garbled).is_err());
     }
 
     #[test]
@@ -1630,7 +1631,7 @@ mod tests {
         use crate::state::StateDb;
 
         let path = std::env::temp_dir().join(format!(
-            "tarnet-label-test-{}.sqlite3",
+            "tarnet-label-test-{}.redb",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -2151,7 +2152,7 @@ mod tests {
         use crate::state::StateDb;
 
         let path = std::env::temp_dir().join(format!(
-            "tarnet-alias-pub-{}.sqlite3",
+            "tarnet-alias-pub-{}.redb",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -2189,7 +2190,7 @@ mod tests {
         use crate::state::StateDb;
 
         let path = std::env::temp_dir().join(format!(
-            "tarnet-alias-unpub-{}.sqlite3",
+            "tarnet-alias-unpub-{}.redb",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -2217,7 +2218,7 @@ mod tests {
         use crate::state::StateDb;
 
         let path = std::env::temp_dir().join(format!(
-            "tarnet-alias-absent-{}.sqlite3",
+            "tarnet-alias-absent-{}.redb",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -2419,7 +2420,7 @@ mod tests {
         use crate::state::StateDb;
 
         let path = std::env::temp_dir().join(format!(
-            "tarnet-label-multi-{}.sqlite3",
+            "tarnet-label-multi-{}.redb",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -2453,7 +2454,7 @@ mod tests {
         use crate::state::StateDb;
 
         let path = std::env::temp_dir().join(format!(
-            "tarnet-label-overwrite-{}.sqlite3",
+            "tarnet-label-overwrite-{}.redb",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -2479,7 +2480,7 @@ mod tests {
         use crate::state::StateDb;
 
         let path = std::env::temp_dir().join(format!(
-            "tarnet-label-cascade-{}.sqlite3",
+            "tarnet-label-cascade-{}.redb",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -2638,9 +2639,9 @@ mod tests {
 
     #[test]
     fn validate_records_rejects_wire_overflow() {
-        // Lengths are u16 on the wire; longer must be refused, not truncated.
-        assert!(validate_records(&[TnsRecord::Text("x".repeat(70_000))]).is_err());
-        let many: Vec<TnsRecord> = (0..2_000).map(|_| TnsRecord::Text("y".repeat(40))).collect();
+        // Over one message's payload must be refused, not truncated.
+        assert!(validate_records(&[TnsRecord::Text("x".repeat(300_000))]).is_err());
+        let many: Vec<TnsRecord> = (0..10_000).map(|_| TnsRecord::Text("y".repeat(40))).collect();
         assert!(validate_records(&many).is_err(), "set length prefix overflows");
     }
 
@@ -2680,7 +2681,7 @@ mod tests {
         // is an error rather than that label's records.
         use crate::state::{StateDb, StorageLimits};
         let path = std::env::temp_dir().join(format!(
-            "tarnet-local-resolve-{}.sqlite3",
+            "tarnet-local-resolve-{}.redb",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
