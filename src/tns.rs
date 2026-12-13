@@ -783,17 +783,10 @@ async fn fetch_pointed_cert(node: &Node, zone: &ServiceId, pointer: &crate::dht:
     let _ = crate::cpu::offload(move || certs.insert(&bytes)).await;
 }
 
-/// Try to parse a label as a raw Crockford Base32-encoded ServiceId.
-/// Returns `Some(id)` only if the decoded bytes are exactly 32 bytes.
+/// Try to parse a label as a ServiceId in its text form
+/// ([`ServiceId::parse`]: the one rule every parser uses).
 fn try_parse_service_id(label: &str) -> Option<ServiceId> {
-    use tarnet_api::types::decode_base32;
-    let bytes = decode_base32(label).ok()?;
-    if bytes.len() != 32 {
-        return None;
-    }
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&bytes);
-    Some(ServiceId(arr))
+    ServiceId::parse(label).ok()
 }
 
 // ── Validation ──
@@ -827,6 +820,18 @@ pub fn validate_alias_target(target: &str) -> Result<()> {
         "alias target '{}' is ambiguous: multi-label names must end with a raw ServiceId",
         target
     )))
+}
+
+/// A label as the resolver can reach it (`docs/spec/tns.md`, label rules):
+/// non-empty, no `.`, at most 65535 bytes. Anything else could be stored but
+/// never resolved, since names are split on `.`.
+pub fn validate_label(label: &str) -> Result<()> {
+    if label.is_empty() || label.contains('.') || label.len() > u16::MAX as usize {
+        return Err(Error::Protocol(format!(
+            "invalid label {label:?}: must be 1-65535 bytes without '.'"
+        )));
+    }
+    Ok(())
 }
 
 /// Validate a record set for internal consistency.

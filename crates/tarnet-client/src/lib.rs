@@ -230,6 +230,7 @@ impl IpcServiceApi {
         let (app_tx, mut app_rx) = mpsc::channel::<Vec<u8>>(256);
         let writer = self.writer.clone();
         let next_id = self.next_id.clone();
+        let conn_data = self.conn_data.clone();
         tokio::spawn(async move {
             while let Some(data) = app_rx.recv().await {
                 if data.len() > tarnet_api::service::MAX_CONNECTION_MESSAGE_BYTES {
@@ -256,8 +257,14 @@ impl IpcServiceApi {
                 method: METHOD_CONN_CLOSE,
                 payload: encode_payload(&conn_id),
             };
-            let mut w = writer.lock().await;
-            let _ = send_frame(&mut *w, &frame).await;
+            {
+                let mut w = writer.lock().await;
+                let _ = send_frame(&mut *w, &frame).await;
+            }
+            // Every frame before the close is now written, in order. The
+            // daemon closes both directions on CONN_CLOSE, so end our receive
+            // side too: an app waiting for it knows its data has gone out.
+            conn_data.lock().await.remove(&conn_id);
         });
 
         Ok(Connection::new(

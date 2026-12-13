@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tarnet_api::service::PortMode;
-use tarnet_api::types::{decode_base32, ServiceId};
+use tarnet_api::types::ServiceId;
 
 use super::{Action, ConnState, Firewall, Match};
 use crate::types::PeerId;
@@ -223,10 +223,7 @@ impl Parser {
 
     fn sid(&mut self) -> Result<ServiceId, String> {
         let value = self.value()?;
-        let sid = decode_base32(&value)
-            .ok()
-            .and_then(|b| b.try_into().ok())
-            .map(ServiceId);
+        let sid = ServiceId::parse(&value).ok();
         sid.filter(|id| !id.is_local() && !id.is_all())
             .ok_or_else(|| self.error(format!("invalid ServiceId {value:?}")))
     }

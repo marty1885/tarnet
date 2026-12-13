@@ -525,6 +525,7 @@ impl ServiceApi for LocalServiceApi {
         records: Vec<TnsRecord>,
     ) -> ApiResult<()> {
         let id_key = self.identity_db_key(identity).await?;
+        tns::validate_label(label).map_err(map_err)?;
         tns::validate_records(&records).map_err(map_err)?;
         tns::validate_published_aliases(&records, &self.db, &id_key).map_err(map_err)?;
 
@@ -558,6 +559,7 @@ impl ServiceApi for LocalServiceApi {
         publish: bool,
     ) -> ApiResult<()> {
         let id_key = self.identity_db_key(identity).await?;
+        tns::validate_label(label).map_err(map_err)?;
         tns::validate_records(&records).map_err(map_err)?;
         if publish {
             tns::validate_published_aliases(&records, &self.db, &id_key).map_err(map_err)?;

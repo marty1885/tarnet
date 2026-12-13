@@ -177,7 +177,7 @@ impl fmt::Debug for ContentHandle {
 
 impl Serialize for ContentHandle {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_bytes(&self.0)
+        DhtId(self.0).serialize(s)
     }
 }
 
@@ -241,17 +241,24 @@ impl ServiceId {
         *self == Self::LOCAL
     }
 
-    /// Parse a string as a ServiceId (Crockford Base32).
+    /// Parse a string as a ServiceId: exactly 52 Crockford Base32
+    /// characters (hyphens ignored), with the 4 padding bits of the last one
+    /// zero. Exact, so every ServiceId has one text form and other lengths
+    /// stay free for a later text form instead of being silently truncated
+    /// into a wrong address.
     pub fn parse(s: &str) -> Result<Self, &'static str> {
-        if let Ok(bytes) = decode_base32(s) {
-            if bytes.len() >= 32 {
-                let mut id = [0u8; 32];
-                id.copy_from_slice(&bytes[..32]);
-                return Ok(ServiceId(id));
-            }
+        const BAD: &str = "doesn't look like a ServiceId";
+        let chars: Vec<char> = s.chars().filter(|c| *c != '-').collect();
+        if chars.len() != 52 {
+            return Err(BAD);
         }
-
-        Err("doesn't look like a ServiceId")
+        let last = crockford_value(chars[51]).ok_or(BAD)?;
+        if last & 0x0f != 0 {
+            return Err(BAD);
+        }
+        let bytes = decode_base32(s).map_err(|_| BAD)?;
+        let id: [u8; 32] = bytes.as_slice().try_into().map_err(|_| BAD)?;
+        Ok(ServiceId(id))
     }
 }
 
@@ -332,116 +339,119 @@ impl fmt::Display for DhtId {
     }
 }
 
-// ── Serde: serialize ID types as binary blobs, not arrays of integers ──
+// ── Serde: binary formats (MessagePack IPC) carry ids as byte strings;
+// human-readable ones (JSON exports) as their text forms: base32 for a
+// ServiceId, lowercase hex for the rest. Either way they read back. ──
+
+/// Decode exactly `N` bytes of hex (either case).
+fn hex_array<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != 2 * N || !s.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// A fixed-size id visitor: bytes, a sequence of byte values, or text.
+struct IdVisitor<const N: usize> {
+    from_text: fn(&str) -> Option<[u8; N]>,
+}
+
+impl<'de, const N: usize> Visitor<'de> for IdVisitor<N> {
+    type Value = [u8; N];
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{} bytes or their text form", N)
+    }
+    fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<[u8; N], E> {
+        v.try_into()
+            .map_err(|_| E::custom(format!("expected {} bytes, got {}", N, v.len())))
+    }
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<[u8; N], E> {
+        (self.from_text)(v).ok_or_else(|| E::custom(format!("not a valid id: {v:?}")))
+    }
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<[u8; N], A::Error> {
+        let mut out = [0u8; N];
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = seq
+                .next_element()?
+                .ok_or_else(|| de::Error::invalid_length(i, &self))?;
+        }
+        if seq.next_element::<u8>()?.is_some() {
+            return Err(de::Error::invalid_length(N + 1, &self));
+        }
+        Ok(out)
+    }
+}
+
+fn serialize_id<S: Serializer>(bytes: &[u8], text: impl FnOnce() -> String, s: S) -> Result<S::Ok, S::Error> {
+    if s.is_human_readable() {
+        s.serialize_str(&text())
+    } else {
+        s.serialize_bytes(bytes)
+    }
+}
+
+fn deserialize_id<'de, D: Deserializer<'de>, const N: usize>(
+    d: D,
+    from_text: fn(&str) -> Option<[u8; N]>,
+) -> Result<[u8; N], D::Error> {
+    if d.is_human_readable() {
+        d.deserialize_any(IdVisitor { from_text })
+    } else {
+        d.deserialize_bytes(IdVisitor { from_text })
+    }
+}
 
 impl Serialize for PeerId {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_bytes(&self.0)
+        serialize_id(&self.0, || hex(&self.0), s)
     }
 }
 
 impl<'de> Deserialize<'de> for PeerId {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = PeerId;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                write!(f, "32 bytes")
-            }
-            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<PeerId, E> {
-                if v.len() != 32 {
-                    return Err(E::custom(format!("expected 32 bytes, got {}", v.len())));
-                }
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(v);
-                Ok(PeerId(arr))
-            }
-        }
-        d.deserialize_bytes(V)
+        deserialize_id(d, hex_array::<32>).map(PeerId)
     }
 }
 
 impl Serialize for ServiceId {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_bytes(&self.0)
+        serialize_id(&self.0, || encode_base32(&self.0), s)
     }
 }
 
 impl<'de> Deserialize<'de> for ServiceId {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = ServiceId;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                write!(f, "32 bytes")
-            }
-            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<ServiceId, E> {
-                if v.len() != 32 {
-                    return Err(E::custom(format!("expected 32 bytes, got {}", v.len())));
-                }
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(v);
-                Ok(ServiceId(arr))
-            }
-        }
-        d.deserialize_bytes(V)
+        deserialize_id(d, |t| ServiceId::parse(t).ok().map(|id| id.0)).map(ServiceId)
     }
 }
 
 impl Serialize for DhtId {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_bytes(&self.0)
+        serialize_id(&self.0, || hex(&self.0), s)
     }
 }
 
 impl<'de> Deserialize<'de> for DhtId {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = DhtId;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                write!(f, "64 bytes")
-            }
-            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<DhtId, E> {
-                if v.len() != 64 {
-                    return Err(E::custom(format!("expected 64 bytes, got {}", v.len())));
-                }
-                let mut arr = [0u8; 64];
-                arr.copy_from_slice(v);
-                Ok(DhtId(arr))
-            }
-        }
-        d.deserialize_bytes(V)
+        deserialize_id(d, hex_array::<64>).map(DhtId)
     }
 }
 
-/// Serde helper for `[u8; 64]` fields that aren't wrapped in DhtId.
+/// Serde helper for `[u8; 64]` fields that aren't wrapped in DhtId: the
+/// same forms as a DhtId (bytes in binary formats, hex text in JSON).
 pub mod serde_byte_array_64 {
-    use serde::de::{self, Visitor};
     use serde::{Deserializer, Serializer};
-    use std::fmt;
 
     pub fn serialize<S: Serializer>(data: &[u8; 64], s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_bytes(data)
+        super::serialize_id(data, || super::hex(data), s)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 64], D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = [u8; 64];
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                write!(f, "64 bytes")
-            }
-            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<[u8; 64], E> {
-                if v.len() != 64 {
-                    return Err(E::custom(format!("expected 64 bytes, got {}", v.len())));
-                }
-                let mut arr = [0u8; 64];
-                arr.copy_from_slice(v);
-                Ok(arr)
-            }
-        }
-        d.deserialize_bytes(V)
+        super::deserialize_id(d, super::hex_array::<64>)
     }
 }
 
@@ -479,50 +489,34 @@ pub fn encode_base32(bytes: &[u8]) -> String {
     out
 }
 
-/// Decode Crockford Base32 string to bytes.
+/// The value of one Crockford Base32 character (case-insensitive, with
+/// O read as 0 and I/L as 1), or `None` for anything else.
+fn crockford_value(ch: char) -> Option<u8> {
+    Some(match ch.to_ascii_uppercase() {
+        '0' | 'O' => 0,
+        '1' | 'I' | 'L' => 1,
+        c @ '2'..='9' => c as u8 - b'0',
+        c @ 'A'..='H' => c as u8 - b'A' + 10,
+        'J' => 18,
+        'K' => 19,
+        'M' => 20,
+        'N' => 21,
+        c @ 'P'..='T' => c as u8 - b'P' + 22,
+        c @ 'V'..='Z' => c as u8 - b'V' + 27,
+        _ => return None,
+    })
+}
+
+/// Decode Crockford Base32 string to bytes. Hyphens are separators.
 pub fn decode_base32(s: &str) -> Result<Vec<u8>, &'static str> {
-    let s = s.to_uppercase();
     let mut buffer: u64 = 0;
     let mut bits_in_buffer = 0;
     let mut out = Vec::new();
-
     for ch in s.chars() {
-        let val = match ch {
-            '0' | 'O' => 0,
-            '1' | 'I' | 'L' => 1,
-            '2' => 2,
-            '3' => 3,
-            '4' => 4,
-            '5' => 5,
-            '6' => 6,
-            '7' => 7,
-            '8' => 8,
-            '9' => 9,
-            'A' => 10,
-            'B' => 11,
-            'C' => 12,
-            'D' => 13,
-            'E' => 14,
-            'F' => 15,
-            'G' => 16,
-            'H' => 17,
-            'J' => 18,
-            'K' => 19,
-            'M' => 20,
-            'N' => 21,
-            'P' => 22,
-            'Q' => 23,
-            'R' => 24,
-            'S' => 25,
-            'T' => 26,
-            'V' => 27,
-            'W' => 28,
-            'X' => 29,
-            'Y' => 30,
-            'Z' => 31,
-            '-' => continue, // allow hyphens as separators
-            _ => return Err("invalid Crockford Base32 character"),
-        };
+        if ch == '-' {
+            continue;
+        }
+        let val = crockford_value(ch).ok_or("invalid Crockford Base32 character")?;
         buffer = (buffer << 5) | val as u64;
         bits_in_buffer += 5;
         if bits_in_buffer >= 8 {
@@ -624,6 +618,51 @@ impl Default for NodeStatus {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ids_are_text_in_json_and_bytes_in_msgpack() {
+        use crate::service::TnsRecord;
+        let sid = ServiceId([7; 32]);
+        let records = vec![
+            TnsRecord::Identity(sid),
+            TnsRecord::Zone(ServiceId([9; 32])),
+            TnsRecord::ContentRef([3; 64]),
+            TnsRecord::Text("hi".into()),
+        ];
+        let json = serde_json::to_string(&records).unwrap();
+        assert!(json.contains(&sid.to_string()), "ServiceId not written as text: {json}");
+        assert!(json.contains(&"03".repeat(64)), "content ref not hex: {json}");
+        let back: Vec<TnsRecord> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, records);
+        // Older exports wrote ids as arrays of byte values: still read.
+        let old = format!("{{\"Identity\":{:?}}}", [7u8; 32].to_vec());
+        assert_eq!(serde_json::from_str::<TnsRecord>(&old).unwrap(), TnsRecord::Identity(sid));
+        // IPC (MessagePack) keeps raw bytes, unchanged.
+        let packed = rmp_serde::to_vec_named(&sid).unwrap();
+        assert_eq!(packed, [&[0xc4, 32][..], &[7; 32][..]].concat());
+        assert_eq!(rmp_serde::from_slice::<ServiceId>(&packed).unwrap(), sid);
+        let peer = PeerId([5; 32]);
+        let json = serde_json::to_string(&peer).unwrap();
+        assert_eq!(json, format!("\"{}\"", "05".repeat(32)));
+        assert_eq!(serde_json::from_str::<PeerId>(&json).unwrap(), peer);
+    }
+
+    #[test]
+    fn service_id_text_is_exact_and_canonical() {
+        let sid = ServiceId([0xab; 32]);
+        let text = sid.to_string();
+        assert_eq!(text.len(), 52);
+        assert_eq!(ServiceId::parse(&text).unwrap(), sid);
+        assert_eq!(ServiceId::parse(&text.to_lowercase()).unwrap(), sid);
+        // Longer input (e.g. 64 hex digits) is refused, not truncated.
+        assert!(ServiceId::parse(&"a".repeat(64)).is_err());
+        assert!(ServiceId::parse(&text[..51]).is_err());
+        // Non-zero padding bits in the last character: not canonical.
+        let mut odd = text.clone();
+        odd.pop();
+        odd.push('1');
+        assert!(ServiceId::parse(&odd).is_err());
+    }
+
     use super::*;
 
     #[test]

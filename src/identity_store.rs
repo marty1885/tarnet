@@ -162,16 +162,8 @@ impl IdentityStore {
         if let Some(id) = self.identities.get(input) {
             return Some(id);
         }
-        // Try parsing as base32 ServiceId
-        if let Ok(bytes) = tarnet_api::types::decode_base32(input) {
-            if bytes.len() >= 32 {
-                let mut sid_bytes = [0u8; 32];
-                sid_bytes.copy_from_slice(&bytes[..32]);
-                let sid = ServiceId(sid_bytes);
-                return self.get_by_service_id(&sid);
-            }
-        }
-        None
+        let sid = ServiceId::parse(input).ok()?;
+        self.get_by_service_id(&sid)
     }
 
     pub fn default_identity(&self) -> &Identity {

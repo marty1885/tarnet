@@ -909,7 +909,7 @@ fn print_usage() {
     );
     eprintln!("  --bootstrap <uri>       Bootstrap peer transport URI (repeatable):");
     eprintln!(
-        "                            tcp://host:port  wss://host/path  ws://host/path  bt://peer"
+        "                            tcp://host:port  wss://host/path  ws://host/path  bt://MAC"
     );
     eprintln!("  --discovery <uri>       Discover peers via resolution protocol (repeatable):");
     eprintln!("                            mainline:<hex>");

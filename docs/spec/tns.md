@@ -69,8 +69,9 @@ Label rules (the current rule; changing one moves every label's location):
 * A label contains no `.`: a name is split on `.` and each part is one label.
   A label is non-empty and at most 65535 bytes.
 * `@` names the apex of a zone.
-* A non-terminal label that parses as a ServiceId (32 bytes of Crockford
-  base32, case-insensitive) is taken as that zone and never looked up. A
+* A non-terminal label that parses as a ServiceId (exactly 52 Crockford
+  base32 characters, case-insensitive, hyphens ignored, the last
+  character's 4 padding bits zero) is taken as that zone and never looked up. A
   label that happens to parse as one can therefore not be used as a
   delegation name. The last label is always looked up. Domains are distinct from pool records,
 identity signatures, content keys, and the previous zone-root protocol.

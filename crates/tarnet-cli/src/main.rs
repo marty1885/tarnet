@@ -991,13 +991,15 @@ async fn cmd_tns(cli: &Cli, cmd: &TnsCommand) {
                 })
                 .collect();
 
-            let json = serde_json::to_string_pretty(&export).unwrap();
+            let count = export.len();
+            let file_body = ZoneExport { version: ZONE_EXPORT_VERSION, entries: export };
+            let json = serde_json::to_string_pretty(&file_body).unwrap();
 
             if let Some(path) = file {
                 if let Err(e) = std::fs::write(path, &json) {
                     exit_err(&format!("Failed to write file: {}", e));
                 }
-                eprintln!("Exported {} record(s) to {}", export.len(), path);
+                eprintln!("Exported {} record(s) to {}", count, path);
             } else {
                 println!("{}", json);
             }
@@ -1012,8 +1014,13 @@ async fn cmd_tns(cli: &Cli, cmd: &TnsCommand) {
                 Err(e) => exit_err(&format!("Failed to read '{}': {}", file, e)),
             };
 
-            let entries: Vec<ZoneEntry> = match serde_json::from_str(&data) {
-                Ok(e) => e,
+            let entries: Vec<ZoneEntry> = match serde_json::from_str::<ZoneFile>(&data) {
+                Ok(ZoneFile::Versioned(f)) if f.version > ZONE_EXPORT_VERSION => exit_err(&format!(
+                    "'{}' is export format {}; this release reads up to {}",
+                    file, f.version, ZONE_EXPORT_VERSION
+                )),
+                Ok(ZoneFile::Versioned(f)) => f.entries,
+                Ok(ZoneFile::Bare(entries)) => entries,
                 Err(e) => exit_err(&format!("Invalid JSON: {}", e)),
             };
 
@@ -1078,6 +1085,26 @@ async fn cmd_tns(cli: &Cli, cmd: &TnsCommand) {
             eprintln!("Removed {}/{} record(s).", ok, entries.len());
         }
     }
+}
+
+/// Zone export file format. Ids are written as text (base32 ServiceIds,
+/// hex for the rest).
+const ZONE_EXPORT_VERSION: u32 = 1;
+
+/// `tarnet tns export` output: `{"version": 1, "entries": [...]}`.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ZoneExport {
+    version: u32,
+    entries: Vec<ZoneEntry>,
+}
+
+/// An import file: the versioned form, or the bare entry list earlier
+/// builds wrote.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum ZoneFile {
+    Versioned(ZoneExport),
+    Bare(Vec<ZoneEntry>),
 }
 
 /// A single zone label entry for export/import.
@@ -1202,39 +1229,50 @@ fn print_resolution(name: &str, resolution: &TnsResolution) {
 // ── Connection commands ──
 
 /// Bidirectional stdin/stdout bridge over a connection.
+///
+/// At stdin EOF only the sending side closes: the client library writes
+/// queued data to the daemon from a background task, so exiting at once
+/// could lose the last lines. Closing the sender makes that task finish its
+/// writes and then ask the daemon to close the connection; the daemon's
+/// close event ends the receive side, and only then do we return.
 async fn stdio_bridge(
-    stream: &tarnet_api::service::Connection,
+    stream: tarnet_api::service::Connection,
     disconnect_rx: &mut tokio::sync::broadcast::Receiver<()>,
 ) {
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut buffer = [0; 8192];
+    let (tx, mut rx) = stream.into_split();
+    let mut tx = Some(tx);
 
     loop {
         tokio::select! {
-            result = stdin.read(&mut buffer) => {
+            result = stdin.read(&mut buffer), if tx.is_some() => {
                 match result {
-                    Ok(0) => break,
+                    Ok(0) => tx = None,
                     Ok(n) => {
-                        if let Err(e) = stream.send(&buffer[..n]).await {
-                            eprintln!("Send error: {}", e);
+                        let sent = tx.as_ref().expect("checked").send(buffer[..n].to_vec()).await;
+                        if sent.is_err() {
+                            eprintln!("Send error: connection closed");
                             break;
                         }
                     }
                     Err(e) => {
                         eprintln!("stdin error: {}", e);
-                        break;
+                        tx = None;
                     }
                 }
             }
-            result = stream.recv() => {
-                match result {
-                    Ok(data) => {
+            data = rx.recv() => {
+                match data {
+                    Some(data) => {
                         let _ = stdout.write_all(&data).await;
                         let _ = stdout.flush().await;
                     }
-                    Err(_) => {
-                        eprintln!("Connection closed.");
+                    None => {
+                        if tx.is_some() {
+                            eprintln!("Connection closed.");
+                        }
                         break;
                     }
                 }
@@ -1292,7 +1330,7 @@ async fn cmd_connect(cli: &Cli, target: &str, mode: ModeArg, port: &str, ephemer
     eprintln!();
 
     let mut disconnect_rx = client.subscribe_disconnect();
-    stdio_bridge(&conn, &mut disconnect_rx).await;
+    stdio_bridge(conn, &mut disconnect_rx).await;
 }
 
 async fn cmd_listen(cli: &Cli, identity: &Option<String>, mode: ModeArg, port: &str, ephemeral: bool) {

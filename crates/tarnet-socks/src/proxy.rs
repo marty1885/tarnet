@@ -188,7 +188,10 @@ async fn handle_connect<S: ServiceApi + 'static>(
             Ok(())
         }
         Err(e) => {
-            if state.allow_clearnet && source.is_none() {
+            // A name carrying a ServiceId is a tarnet address however the
+            // connect failed: never hand it to clearnet DNS.
+            let tarnet_address = hostname.split('.').any(|l| ServiceId::parse(l).is_ok());
+            if state.allow_clearnet && source.is_none() && !tarnet_address {
                 debug!("connect_to {} failed ({}), falling through to clearnet", hostname, e);
                 handle_clearnet_route(stream, hostname, port).await
             } else {

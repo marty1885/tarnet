@@ -1255,11 +1255,7 @@ where
         let is_terminal = label_idx == labels.len() - 1;
 
         if !is_terminal {
-            if let Some(zone_id) = tarnet_api::types::decode_base32(label)
-                .ok()
-                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-                .map(ServiceId)
-            {
+            if let Some(zone_id) = ServiceId::parse(label).ok() {
                 steps.push(LookupStep {
                     zone: current_zone,
                     label: label.into(),
