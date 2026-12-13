@@ -10,7 +10,11 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
+use crossterm::execute;
 use ratatui::DefaultTerminal;
 use tarnet_api::{hex, hex_decode};
 use tarnet_api::service::{ServiceApi, TnsRecord, TnsResolution};
@@ -418,6 +422,43 @@ fn valid_identity_name(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn edit_text(text: &mut String, key: KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Backspace | KeyCode::Delete if key.modifiers.contains(KeyModifiers::ALT) => {
+            let is_word = |c: char| c.is_alphanumeric() || c == '_';
+            let end = text.trim_end_matches(|c| !is_word(c)).trim_end_matches(is_word).len();
+            text.truncate(end);
+        }
+        KeyCode::Backspace => {
+            text.pop();
+        }
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => text.push(c),
+        _ => return false,
+    }
+    true
+}
+
+/// Prompts are single-line. Keep paste as text, including embedded whitespace,
+/// without passing terminal control characters on to the prompt or daemon.
+fn append_paste(text: &mut String, pasted: &str) {
+    let pasted = pasted.trim_matches(['\r', '\n']);
+    for c in pasted.replace("\r\n", "\n").chars() {
+        match c {
+            '\n' | '\r' | '\t' => text.push(' '),
+            c if !c.is_control() => text.push(c),
+            _ => {}
+        }
+    }
+}
+
+struct BracketedPaste;
+
+impl Drop for BracketedPaste {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
+    }
+}
+
 pub(super) async fn run(cli: &Cli, services_dir: Option<&Path>) {
     let client = connect_daemon(cli).await;
     let mut app = App {
@@ -454,7 +495,12 @@ pub(super) async fn run(cli: &Cli, services_dir: Option<&Path>) {
             return;
         }
     };
-    let result = app.event_loop(&mut terminal).await;
+    let paste = BracketedPaste;
+    let result = match execute!(io::stdout(), EnableBracketedPaste) {
+        Ok(()) => app.event_loop(&mut terminal).await,
+        Err(e) => Err(e),
+    };
+    drop(paste);
     ratatui::restore();
     if let Err(e) = result {
         eprintln!("TUI error: {}", e);
@@ -622,8 +668,20 @@ impl App {
             if !event::poll(Duration::from_millis(500))? {
                 continue;
             }
-            let Event::Key(key) = event::read()? else {
-                continue;
+            let key = match event::read()? {
+                Event::Key(key) => key,
+                Event::Paste(pasted) => {
+                    if let Some(form) = &mut self.form {
+                        if form.field == Field::Name {
+                            append_paste(&mut form.name, &pasted);
+                            form.error = None;
+                        }
+                    } else if let Some(input) = &mut self.input {
+                        append_paste(input.value_mut(), &pasted);
+                    }
+                    continue;
+                }
+                _ => continue,
             };
             if key.kind != KeyEventKind::Press && key.kind != KeyEventKind::Repeat {
                 continue;
@@ -635,19 +693,15 @@ impl App {
                 self.form_key(key);
                 continue;
             }
-            if self.input.is_some() {
+            if let Some(input) = &mut self.input {
                 match key.code {
                     KeyCode::Esc => self.input = None,
                     KeyCode::PageDown => self.detail_scroll = self.detail_scroll.saturating_add(3),
                     KeyCode::PageUp => self.detail_scroll = self.detail_scroll.saturating_sub(3),
-                    KeyCode::Backspace => {
-                        self.input.as_mut().unwrap().value_mut().pop();
-                    }
                     KeyCode::Enter => self.submit().await,
-                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        self.input.as_mut().unwrap().value_mut().push(c)
+                    _ => {
+                        edit_text(input.value_mut(), key);
                     }
-                    _ => {}
                 }
                 continue;
             }
@@ -700,7 +754,9 @@ impl App {
                         }
                     }
                 }
-                KeyCode::Char('x') | KeyCode::Delete if self.tab == IDENTITIES => {
+                KeyCode::Char('x') | KeyCode::Delete
+                    if self.tab == IDENTITIES && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
                     match self.identities.get(self.selected) {
                         Some(i) if i.name == "default" => {
                             self.message = "The default identity can't be deleted".into()
@@ -766,6 +822,10 @@ impl App {
     /// A key while the identity form is open.
     fn form_key(&mut self, key: KeyEvent) {
         let form = self.form.as_mut().unwrap();
+        if form.field == Field::Name && edit_text(&mut form.name, key) {
+            form.error = None;
+            return;
+        }
         match key.code {
             KeyCode::Esc => self.form = None,
             KeyCode::Tab | KeyCode::Down => form.step_field(true),
@@ -775,16 +835,6 @@ impl App {
             KeyCode::Char(' ') if form.field != Field::Name => form.adjust(true),
             KeyCode::Char('-') if form.field != Field::Name => form.adjust(false),
             KeyCode::Char('+') if form.field != Field::Name => form.adjust(true),
-            KeyCode::Backspace if form.field == Field::Name => {
-                form.name.pop();
-                form.error = None;
-            }
-            KeyCode::Char(c)
-                if form.field == Field::Name && !key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                form.name.push(c);
-                form.error = None;
-            }
             KeyCode::Enter => {
                 if form.editing.is_none() {
                     if let Err(e) = valid_identity_name(&form.name) {
@@ -1131,10 +1181,12 @@ impl App {
 
     async fn edit_service(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
         let path = self.services[self.selected].path.clone();
+        execute!(io::stdout(), DisableBracketedPaste)?;
         ratatui::restore();
         let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".into());
         let result = Command::new(&editor).arg(&path).status();
         *terminal = ratatui::try_init()?;
+        execute!(io::stdout(), EnableBracketedPaste)?;
         self.message = match result {
             Ok(s) if s.success() => {
                 format!("Saved {}. Use <R> to reload the daemon", path.display())
@@ -1450,6 +1502,27 @@ fn input_text(input: &Input) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alt_backspace_and_alt_delete_remove_the_previous_word() {
+        for key in [KeyCode::Backspace, KeyCode::Delete] {
+            let mut text = String::from("first. café_2  ");
+            assert!(edit_text(&mut text, KeyEvent::new(key, KeyModifiers::ALT)));
+            assert_eq!(text, "first. ");
+            assert!(edit_text(&mut text, KeyEvent::new(key, KeyModifiers::ALT)));
+            assert!(text.is_empty());
+        }
+        let mut text = String::from("café");
+        assert!(edit_text(&mut text, KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)));
+        assert_eq!(text, "caf");
+    }
+
+    #[test]
+    fn paste_keeps_text_on_one_line_without_control_keys() {
+        let mut text = String::from("prefix ");
+        append_paste(&mut text, "café\r\nsecond\tfield\u{3}\n");
+        assert_eq!(text, "prefix café second field");
+    }
 
     #[tokio::test]
     async fn unanswered_lookup_keeps_ui_available_and_can_be_replaced() {
