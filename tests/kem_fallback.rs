@@ -130,7 +130,7 @@ async fn fallback_kem_carries_links_circuits_and_hidden_services() {
         .hidden_intro_peers(&sid)
         .await
         .into_iter()
-        .map(|p| (p, kp.identity.kem_algo() as u8, kp.identity.kem.kem_pubkey_bytes(), tarnet::suite::policy().offer()))
+        .map(|p| (p, kp.identity.kem.algo().as_u8(), kp.identity.kem.kem_pubkey_bytes(), tarnet::suite::policy().offer()))
         .collect();
     assert!(!intro_points.is_empty());
     let accepting = host.clone();

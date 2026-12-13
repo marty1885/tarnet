@@ -673,10 +673,15 @@ fn identity_details(app: &App, lines: &mut Vec<Line<'static>>) {
         IdentityScheme::Throwaway => "throwaway · single P-521 key",
     };
     lines.push(kv("Keys", keys));
-    let kem = match identity.kem {
-        tarnet_api::types::KemAlgo::MlKem1024P521 => "ML-KEM-1024 + P-521",
-        tarnet_api::types::KemAlgo::Hqc256P521 => "HQC-256 + P-521",
-    };
+    let kem = identity
+        .kem
+        .iter()
+        .map(|k| match k {
+            tarnet_api::types::KemAlgo::MlKem1024P521 => "ML-KEM-1024 + P-521",
+            tarnet_api::types::KemAlgo::Hqc256P521 => "HQC-256 + P-521",
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     let signing = match identity.signing {
         tarnet_api::types::SigningAlgo::Rooted => "keys named by its certificate",
         tarnet_api::types::SigningAlgo::Direct => "P-521",

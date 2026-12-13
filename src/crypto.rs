@@ -43,8 +43,15 @@ pub(crate) const EPOCH_BITS: u32 = 16;
 /// not cost unbounded hashing.
 const MAX_EPOCH_JUMP: u64 = 4;
 
-fn ratchet_step(hash: HashId, key: &[u8; 32]) -> [u8; 32] {
-    *hash.kdf("tarnet epoch v3", &[key])
+/// The next epoch's chain key.
+fn ratchet_step(hash: HashId, chain: &[u8; 32]) -> [u8; 32] {
+    *hash.kdf("tarnet epoch v4 chain", &[chain])
+}
+
+/// The AEAD key of an epoch, derived from its chain key: recovering one
+/// epoch's message key (a cipher break) doesn't give the next epoch's.
+fn message_key(hash: HashId, chain: &[u8; 32]) -> [u8; 32] {
+    *hash.kdf("tarnet epoch v4 message", &[chain])
 }
 
 /// One direction's traffic key under the symmetric epoch ratchet. Holds the
@@ -84,7 +91,7 @@ impl Ratchet {
             self.epoch += 1;
         }
         self.prev = None;
-        self.key
+        message_key(self.hash, &self.key)
     }
 
     /// The key a message with counter `counter` would decrypt under, without
@@ -92,10 +99,10 @@ impl Ratchet {
     pub(crate) fn recv_candidate(&self, counter: u64) -> Option<[u8; 32]> {
         let target = Self::epoch_of(counter);
         if target == self.epoch {
-            return Some(self.key);
+            return Some(message_key(self.hash, &self.key));
         }
         if target + 1 == self.epoch {
-            return self.prev;
+            return self.prev.map(|c| message_key(self.hash, &c));
         }
         if target < self.epoch || target - self.epoch > MAX_EPOCH_JUMP {
             return None;
@@ -104,7 +111,7 @@ impl Ratchet {
         for _ in self.epoch..target {
             key = ratchet_step(self.hash, &key);
         }
-        Some(key)
+        Some(message_key(self.hash, &key))
     }
 
     /// A message with counter `counter` decrypted: move to its epoch if it is

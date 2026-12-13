@@ -143,17 +143,22 @@ impl Node {
         let mut tunnel = Tunnel::new(ke.initiator_peer_id, suite, &shared_bytes, &transcript, false);
         tunnel.hints = hints.clone();
         {
+            // With a tunnel already up, the new keys wait for the initiator
+            // to use them: a replayed exchange can't replace live keys.
             let mut table = self.tunnel_table.lock().await;
-            if let Some(old) = table.remove(&ke.initiator_peer_id) {
-                tunnel.succeed(old);
+            match table.get_mut(&ke.initiator_peer_id) {
+                Some(live) => live.stage(tunnel, ke.nonce),
+                None => {
+                    tunnel.remember_kex(ke.nonce);
+                    table.add(tunnel);
+                }
             }
-            tunnel.remember_kex(ke.nonce);
-            table.add(tunnel);
         }
 
 
         // Send response back via routed DataMsg (not EncryptedData since tunnel isn't established on initiator yet)
         let msg = DataMsg {
+            ext: Default::default(),
             origin: self.peer_id(),
             destination: ke.initiator_peer_id,
             ttl: crate::wire::DATA_TTL,
@@ -189,6 +194,10 @@ impl Node {
         let mut pending = self.pending_key_exchanges.lock().await;
         if let Some((kex, _, dest, ke_signed)) = pending.get(&kr.initiator_nonce) {
             let dest = *dest;
+            if kr.kem_algo != kex.algo_byte() {
+                log::warn!("TunnelKeyResponse from {:?} names KEM {} but we offered {}", dest, kr.kem_algo, kex.algo_byte());
+                return Ok(());
+            }
             // Verify the response is from the expected peer
             if kr.responder_peer_id != dest {
                 log::warn!(
@@ -251,6 +260,11 @@ impl Node {
             }
             table.add(tunnel);
             drop(table);
+            // Prove to the responder we hold the new keys, so it switches
+            // over now rather than at our next data frame.
+            if let Err(e) = self.send_tunnel_payload(&dest, crate::tunnel::PAYLOAD_CONFIRM, &[]).await {
+                log::debug!("Tunnel confirm to {:?} not sent: {}", dest, e);
+            }
 
             log::info!("Tunnel established (initiator) with {:?}", dest);
             let _ = notifier.send(dest);
@@ -264,6 +278,10 @@ impl Node {
     pub(super) async fn handle_encrypted_data(&self, from: PeerId, payload: &[u8]) -> Result<()> {
         let mut msg = EncryptedDataMsg::from_bytes(payload)?;
 
+        if msg.destination == self.peer_id() && msg.ext.unknown_critical(&[]).is_some() {
+            log::debug!("EncryptedData with an unknown critical extension, dropping");
+            return Ok(());
+        }
         if msg.destination == self.peer_id() {
             // We are the destination — decrypt via tunnel
             let mut tt = self.tunnel_table.lock().await;
@@ -272,15 +290,17 @@ impl Node {
                 let remote = tunnel.remote_peer;
                 drop(tt);
 
-                // Process the decrypted message (channel-level)
-                match WireMessage::decode(&plaintext) {
-                    Ok(inner_msg) => {
-                        self.handle_channel_message(remote, inner_msg).await?;
+                match plaintext.split_first() {
+                    Some((&crate::tunnel::PAYLOAD_CHANNEL, body)) => match WireMessage::decode(body) {
+                        Ok(inner_msg) => self.handle_channel_message(remote, inner_msg).await?,
+                        Err(e) => log::debug!("Undecodable channel message from {:?}: {}", remote, e),
+                    },
+                    Some((&crate::tunnel::PAYLOAD_APP, body)) => {
+                        let _ = self.app_tx.send((remote, body.to_vec())).await;
                     }
-                    Err(_) => {
-                        // Raw tunnel data (no wire framing) — deliver to app
-                        let _ = self.app_tx.send((remote, plaintext)).await;
-                    }
+                    // Its work (switching keys) happened in `decrypt`.
+                    Some((&crate::tunnel::PAYLOAD_CONFIRM, _)) => {}
+                    _ => log::debug!("Tunnel payload of unknown kind from {:?}, dropping", remote),
                 }
             } else {
                 log::warn!(
@@ -356,6 +376,7 @@ impl Node {
                         channel_id: data.channel_id,
                         ack_seq,
                         selective_acks: selective,
+                        ext: Default::default(),
                     }
                     .to_wire()
                     .encode()
@@ -376,7 +397,7 @@ impl Node {
                     }
                 }
                 if let Some(inner) = ack_bytes {
-                    let _ = self.send_tunnel_data(&from, &inner).await;
+                    let _ = self.send_tunnel_channel(&from, &inner).await;
                 }
             }
             MessageType::ChannelAck => {
@@ -412,6 +433,10 @@ impl Node {
     pub(super) async fn handle_data(&self, from: PeerId, payload: &[u8]) -> Result<()> {
         let mut data = DataMsg::from_bytes(payload)?;
 
+        if data.destination == self.peer_id() && data.ext.unknown_critical(&[]).is_some() {
+            log::debug!("Data with an unknown critical extension, dropping");
+            return Ok(());
+        }
         if data.destination == self.peer_id() {
             // Check if this carries a tunnel key exchange/response inside
             if let Ok(inner) = WireMessage::decode(&data.data) {
@@ -476,6 +501,7 @@ impl Node {
     pub async fn send_data(&self, dest: &PeerId, payload: &[u8]) -> Result<()> {
         let hints = self.address_hints(dest).await;
         let msg = DataMsg {
+            ext: Default::default(),
             origin: self.peer_id(),
             destination: *dest,
             ttl: crate::wire::DATA_TTL,
@@ -529,13 +555,21 @@ impl Node {
         };
 
         // Our first choice among the KEMs the destination's hello record
-        // offers; the responder refuses a KEM it doesn't trust.
+        // offers, or our preferred one. A responder that refuses it stays
+        // silent; after an exchange that got no answer, the next try to this
+        // destination moves on to our next KEM (remembered per destination
+        // for 10 min).
         let kem_algo = {
             let policy = crate::suite::policy();
-            self.lookup_hello(&dest)
+            let first = self
+                .lookup_hello(&dest)
                 .await
                 .and_then(|hello| policy.choose_kem(&hello.offer))
-                .unwrap_or_else(|| policy.preferred_kem())
+                .unwrap_or_else(|| policy.preferred_kem());
+            let kems: Vec<_> =
+                std::iter::once(first).chain(policy.kems().iter().copied().filter(|k| *k != first)).collect();
+            let skip = self.circuits.tunnel_kem_fallback.lock().unwrap().get(&dest).copied().unwrap_or(0);
+            kems[skip % kems.len()]
         };
         let kex = KexOffer::new(kem_algo);
 
@@ -563,6 +597,7 @@ impl Node {
         // Wrap in a DataMsg for routing
         let inner = ke.to_wire().encode();
         let msg = DataMsg {
+            ext: Default::default(),
             origin: self.peer_id(),
             destination: dest,
             ttl: crate::wire::DATA_TTL,
@@ -590,12 +625,21 @@ impl Node {
         // responder answers a repeat with its cached response.
         let pending = self.pending_key_exchanges.clone();
         let sender = self.sender.clone();
+        let fallback = self.circuits.tunnel_kem_fallback.clone();
         tokio::spawn(async move {
             let mut wait = KEX_RETRY_INITIAL;
             let give_up = Instant::now() + KEX_RETRY_WINDOW;
             loop {
                 tokio::time::sleep(crate::types::jittered(wait)).await;
-                if Instant::now() >= give_up || !pending.lock().await.contains_key(&nonce) {
+                let still_pending = pending.lock().await.contains_key(&nonce);
+                if !still_pending {
+                    return;
+                }
+                if Instant::now() >= give_up {
+                    // No answer at all: the destination may refuse our KEM.
+                    let mut map = fallback.lock().unwrap();
+                    let next = map.get(&dest).copied().unwrap_or(0) + 1;
+                    let _ = map.upsert(dest, next);
                     return;
                 }
                 if sender.routed(&dest, &hints, &encoded).await.is_ok()
@@ -641,22 +685,32 @@ impl Node {
         self.app_rx.lock().await.take()
     }
 
+    /// Send raw application data over the tunnel to `dest`.
     pub async fn send_tunnel_data(&self, dest: &PeerId, data: &[u8]) -> Result<()> {
         // Loopback: deliver to self directly.
         if *dest == self.peer_id() {
             let _ = self.app_tx.send((self.peer_id(), data.to_vec())).await;
             return Ok(());
         }
+        self.send_tunnel_payload(dest, crate::tunnel::PAYLOAD_APP, data).await
+    }
 
+    /// Send a wire-framed channel message over the tunnel to `dest`.
+    async fn send_tunnel_channel(&self, dest: &PeerId, msg: &[u8]) -> Result<()> {
+        self.send_tunnel_payload(dest, crate::tunnel::PAYLOAD_CHANNEL, msg).await
+    }
+
+    async fn send_tunnel_payload(&self, dest: &PeerId, kind: u8, body: &[u8]) -> Result<()> {
         let mut tt = self.tunnel_table.lock().await;
         let tunnel = tt
             .get_mut(dest)
             .ok_or_else(|| Error::Protocol(format!("no tunnel to {:?}", dest)))?;
-        let encrypted = tunnel.encrypt(data)?;
+        let encrypted = tunnel.encrypt(&crate::tunnel::frame_payload(kind, body))?;
         let hints = tunnel.hints.clone();
         drop(tt);
 
         let msg = EncryptedDataMsg {
+            ext: Default::default(),
             origin: self.peer_id(),
             destination: *dest,
             ttl: crate::wire::DATA_TTL,
@@ -698,12 +752,13 @@ impl Node {
             .await
             .open_local(*dest, port, reliable, ordered);
         let open = ChannelOpenMsg {
+            ext: Default::default(),
             channel_id,
             port,
             reliable,
             ordered,
         };
-        self.send_tunnel_data(dest, &open.to_wire().encode()).await?;
+        self.send_tunnel_channel(dest, &open.to_wire().encode()).await?;
         Ok(channel_id)
     }
 
@@ -763,7 +818,7 @@ impl Node {
             self.channel_state.retransmit_notify.notify_one();
         }
         for inner in msgs {
-            self.send_tunnel_data(&dest, &inner).await?;
+            self.send_tunnel_channel(&dest, &inner).await?;
         }
         Ok(())
     }
@@ -778,9 +833,7 @@ impl Node {
             .remove(channel_id)
             .ok_or_else(|| Error::Protocol(format!("no channel {}", channel_id)))?;
         self.channel_state.data_handlers.lock().await.remove(&channel_id);
-        let close = ChannelCloseMsg {
-            channel_id: ch.channel_id,
-        };
-        self.send_tunnel_data(&dest, &close.to_wire().encode()).await
+        let close = ChannelCloseMsg::new(ch.channel_id);
+        self.send_tunnel_channel(&dest, &close.to_wire().encode()).await
     }
 }

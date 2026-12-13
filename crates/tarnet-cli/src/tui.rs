@@ -52,7 +52,7 @@ struct Identity {
     hops: u8,
     scheme: IdentityScheme,
     signing: SigningAlgo,
-    kem: KemAlgo,
+    kem: Vec<KemAlgo>,
 }
 
 type Label = (String, Vec<TnsRecord>, bool);
@@ -1566,7 +1566,7 @@ mod tests {
             hops: 3,
             scheme: IdentityScheme::Rooted,
             signing: SigningAlgo::Rooted,
-            kem: KemAlgo::MlKem1024P521,
+            kem: vec![KemAlgo::MlKem1024P521],
         };
         let mut edit = IdentityForm::edit(&identity);
         assert!(!edit.fields().contains(&Field::Name), "a name can't be changed");

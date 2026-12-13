@@ -753,9 +753,11 @@ impl Node {
 
     pub(super) async fn handle_stream_data(&self, key: CircuitKey, data: &[u8]) -> Result<()> {
         let kind = HEADER_LEN;
+        // A kind this release doesn't know is still a sequenced packet: it
+        // is acked and its sequence consumed, and delivery ignores it, so a
+        // newer peer's packet doesn't wedge a reliable stream. Bodies after
+        // FIN and PROBE are ignored, so those can grow fields later.
         if data.len() < HEADER_LEN + 1
-            || data[kind] > KIND_PROBE
-            || (matches!(data[kind], KIND_FIN | KIND_PROBE) && data.len() != HEADER_LEN + 1)
             || (data[kind] == KIND_FRAGMENT && data.len() < HEADER_LEN + FRAGMENT_HEADER)
         {
             return Err(Error::Wire("invalid stream DATA".into()));

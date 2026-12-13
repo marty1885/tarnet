@@ -586,6 +586,17 @@ async fn dispatch_request(
             }
         };
     }
+    // The same for an identity named by label or SID (None: the default
+    // identity, never another client's).
+    macro_rules! label_owned_or_refuse {
+        ($label:expr) => {
+            if let Some(label) = $label {
+                if let Ok(sid) = api.resolve_identity(label).await {
+                    owned_or_refuse!(sid);
+                }
+            }
+        };
+    }
     let permit = if matches!(
         method,
         METHOD_CONNECT
@@ -803,6 +814,29 @@ async fn dispatch_request(
             }
         }
 
+        METHOD_IDENTITY_CERTIFICATE => {
+            let req: IdentityCertificateReq = match decode_payload(payload) {
+                Ok(v) => v,
+                Err(e) => return err_response(request_id, &e.to_string()),
+            };
+            match api.identity_certificate(req.identity, req.cert_id).await {
+                Ok(Some(bytes)) => ok_response(request_id, &encode_payload(&serde_bytes::ByteBuf::from(bytes))),
+                Ok(None) => not_found_response(request_id),
+                Err(e) => err_response(request_id, &e.to_string()),
+            }
+        }
+
+        METHOD_IMPORT_CERTIFICATE => {
+            let bytes: serde_bytes::ByteBuf = match decode_payload(payload) {
+                Ok(v) => v,
+                Err(e) => return err_response(request_id, &e.to_string()),
+            };
+            match api.import_certificate(&bytes).await {
+                Ok(sid) => ok_response(request_id, &encode_payload(&sid)),
+                Err(e) => err_response(request_id, &e.to_string()),
+            }
+        }
+
         METHOD_IDENTITY_KEM_DECAP => {
             let req: IdentityKemDecapReq = match decode_payload(payload) {
                 Ok(v) => v,
@@ -812,8 +846,11 @@ async fn dispatch_request(
             let Some(hash) = tarnet_api::suite::HashId::from_u16(req.hash) else {
                 return err_response(request_id, &format!("unknown hash {:#06x}", req.hash));
             };
+            let Ok(kem) = tarnet_api::types::KemAlgo::from_u8(req.kem) else {
+                return err_response(request_id, &format!("unknown KEM {:#04x}", req.kem));
+            };
             match api
-                .identity_kem_decap(req.identity, hash, &req.context, &req.ciphertext)
+                .identity_kem_decap(req.identity, kem, hash, &req.context, &req.ciphertext)
                 .await
             {
                 Ok(secret) => ok_response(request_id, &encode_payload(&secret)),
@@ -822,12 +859,15 @@ async fn dispatch_request(
         }
 
         METHOD_IDENTITY_KEM_PUBKEY => {
-            let identity: ServiceId = match decode_payload(payload) {
+            let req: IdentityKemPubkeyReq = match decode_payload(payload) {
                 Ok(v) => v,
                 Err(e) => return err_response(request_id, &e.to_string()),
             };
-            owned_or_refuse!(identity);
-            match api.identity_kem_pubkey(identity).await {
+            owned_or_refuse!(req.identity);
+            let Ok(kem) = tarnet_api::types::KemAlgo::from_u8(req.kem) else {
+                return err_response(request_id, &format!("unknown KEM {:#04x}", req.kem));
+            };
+            match api.identity_kem_pubkey(req.identity, kem).await {
                 Ok(pk) => ok_response(request_id, &encode_payload(&serde_bytes::ByteBuf::from(pk))),
                 Err(e) => err_response(request_id, &e.to_string()),
             }
@@ -906,6 +946,7 @@ async fn dispatch_request(
                 Ok(v) => v,
                 Err(e) => return err_response(request_id, &e.to_string()),
             };
+            label_owned_or_refuse!(identity.as_deref());
             match api.tns_publish(identity.as_deref(), &label, records).await {
                 Ok(()) => {
                     let mut published = published.lock().await;
@@ -940,6 +981,7 @@ async fn dispatch_request(
                 Ok(v) => v,
                 Err(e) => return err_response(request_id, &e.to_string()),
             };
+            label_owned_or_refuse!(identity.as_deref());
             match api
                 .tns_set_label(identity.as_deref(), &label, records, publish)
                 .await
@@ -954,6 +996,7 @@ async fn dispatch_request(
                 Ok(v) => v,
                 Err(e) => return err_response(request_id, &e.to_string()),
             };
+            label_owned_or_refuse!(identity.as_deref());
             match api.tns_get_label(identity.as_deref(), &label).await {
                 Ok(Some((records, publish))) => {
                     ok_response(request_id, &encode_payload(&(records, publish)))
@@ -968,6 +1011,7 @@ async fn dispatch_request(
                 Ok(v) => v,
                 Err(e) => return err_response(request_id, &e.to_string()),
             };
+            label_owned_or_refuse!(identity.as_deref());
             match api.tns_remove_label(identity.as_deref(), &label).await {
                 Ok(()) => ok_response(request_id, &[]),
                 Err(e) => err_response(request_id, &e.to_string()),
@@ -979,6 +1023,7 @@ async fn dispatch_request(
                 Ok(v) => v,
                 Err(e) => return err_response(request_id, &e.to_string()),
             };
+            label_owned_or_refuse!(identity.as_deref());
             match api.tns_list_labels(identity.as_deref()).await {
                 Ok(entries) => ok_response(request_id, &encode_payload(&entries)),
                 Err(e) => err_response(request_id, &e.to_string()),
@@ -1076,6 +1121,7 @@ async fn dispatch_request(
                     Ok(v) => v,
                     Err(e) => return err_response(request_id, &e.to_string()),
                 };
+            owned_or_refuse!(sid);
             match api
                 .listen_hidden(sid, mode, &port, count as usize, ListenerOptions::default())
                 .await
@@ -1124,14 +1170,12 @@ async fn dispatch_request(
         }
 
         METHOD_CREATE_IDENTITY => {
-            let (label, privacy, outbound_hops, scheme): (
-                String,
-                PrivacyLevel,
-                u8,
-                IdentityScheme,
-            ) = match decode_payload(payload) {
+            let (label, privacy, outbound_hops, scheme): (String, PrivacyLevel, u8, u8) = match decode_payload(payload) {
                 Ok(v) => v,
                 Err(e) => return err_response(request_id, &e.to_string()),
+            };
+            let Ok(scheme) = IdentityScheme::from_u8(scheme) else {
+                return err_response(request_id, &format!("unknown identity scheme {scheme:#04x}"));
             };
             match api
                 .create_identity(&label, privacy, outbound_hops, scheme)
@@ -1171,15 +1215,15 @@ async fn dispatch_request(
                             outbound_hops,
                             scheme,
                             signing_algo,
-                            kem_algo,
+                            kems,
                         )| IdentityEntry {
                             label,
                             service_id,
                             privacy,
                             outbound_hops,
-                            scheme,
-                            signing_algo,
-                            kem_algo,
+                            scheme: scheme as u8,
+                            signing_algo: signing_algo as u8,
+                            kem_algos: kems.iter().map(|k| k.as_u8()).collect(),
                         },
                     )
                     .collect();
@@ -1273,6 +1317,7 @@ async fn dispatch_request(
                 Ok(v) => v,
                 Err(e) => return err_response(request_id, &e.to_string()),
             };
+            label_owned_or_refuse!(identity.as_deref());
             match api
                 .pool_register(&pool, &service, identity.as_deref(), &port, opts)
                 .await

@@ -32,6 +32,9 @@ const RENDEZVOUS_ATTEMPTS: usize = 3;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(20);
 /// Rounds of relays tried when registering intro points.
 const INTRO_ROUNDS: usize = 3;
+/// Room a sealed label needs beyond its record set and the zone's
+/// signature and key reference: header, lengths, extensions.
+const INTRO_SET_OVERHEAD: usize = 2 * 1024;
 
 impl Node {
     /// The neighbour to send a CREATE for `dest` to, using `hints` when we
@@ -170,10 +173,24 @@ impl Node {
         source: &Keypair,
     ) -> Result<tarnet_api::service::Connection> {
         use rand::seq::SliceRandom;
-        let (intro_peer, kem_algo_byte, kem_pubkey, service_offer) = intro_points
+        // Only intro records we can use: a service may publish its key under
+        // several KEMs, and picking one we refuse would waste the attempt.
+        let policy = crate::suite::policy();
+        let usable: Vec<_> = intro_points
+            .iter()
+            .filter(|(_, kem, _, offer)| {
+                policy.accept_kem(*kem).is_some() && policy.choose(offer).is_some() && policy.choose_kem(offer).is_some()
+            })
+            .collect();
+        // Of those, the ones under the KEM we rank highest: an accepted but
+        // not preferred KEM (HQC, larger) is used only when it's all there is.
+        let rank = |kem: u8| policy.kems().iter().position(|k| k.as_u8() == kem).unwrap_or(usize::MAX);
+        let best = usable.iter().map(|(_, kem, _, _)| rank(*kem)).min();
+        let usable: Vec<_> = usable.into_iter().filter(|(_, kem, _, _)| Some(rank(*kem)) == best).collect();
+        let (intro_peer, kem_algo_byte, kem_pubkey, service_offer) = (*usable
             .choose(&mut rand::thread_rng())
-            .expect("intro points checked non-empty")
-            .clone();
+            .ok_or_else(|| Error::Crypto("no intro record under a KEM and suite we accept".into()))?)
+        .clone();
 
         // Rendezvous point: a random relay, preferably not the intro point.
         let mut avoid = tried.clone();
@@ -191,7 +208,7 @@ impl Node {
         let rendezvous_hints = self.relay_hints(&rendezvous_peer).await;
 
         let mut cookie = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut cookie);
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut cookie);
 
         let rend_circuit_id = self
             .build_private_circuit(rendezvous_peer, &rendezvous_hints, hops, &[intro_peer])
@@ -250,7 +267,8 @@ impl Node {
             client_eph_pk: client_kex.pubkey_bytes(),
             ext: tarnet_api::ext::Ext::new(),
         };
-        let sealed = build_introduce_payload(&introduction, &kem_ciphertext, &static_secret, &service_id, suite);
+        let sealed =
+            build_introduce_payload(&introduction, kem_algo_byte, &kem_ciphertext, &static_secret, &service_id, suite);
 
         // Register receivers before sending: replies may be immediate.
         let (joined_tx, joined_rx) = oneshot::channel();
@@ -272,7 +290,7 @@ impl Node {
                     &RelayCell {
                         command: RelayCellCommand::Introduce,
                         stream_id: 0,
-                        data: build_introduce_cell(&service_id, &[], suite, &sealed),
+                        data: build_introduce_cell(&service_id, &tarnet_api::ext::Ext::new(), suite, &sealed),
                     },
                 )
                 .await?;
@@ -293,10 +311,10 @@ impl Node {
             .map_err(|_| Error::Protocol("RendezvousJoined channel dropped".into()))?;
 
         // The service proves it read the introduction and answered our key.
-        let (join_ct, confirm) = crate::circuit::parse_join(&join)?;
-        let eph_secret = Zeroizing::new(client_kex.complete(join_ct, suite.hash)?);
+        let (join_ct, join_ext, confirm) = crate::circuit::parse_join(&join)?;
+        let eph_secret = Zeroizing::new(client_kex.complete(&join_ct, suite.hash)?);
         let (e2e, expected, rendezvous_transcript) =
-            crate::circuit::rendezvous_keys(suite, &static_secret, &eph_secret, &sealed, join_ct);
+            crate::circuit::rendezvous_keys(suite, &static_secret, &eph_secret, &sealed, &join_ct, &join_ext);
         if !bool::from(subtle::ConstantTimeEq::ct_eq(&confirm[..], &expected[..])) {
             return Err(Error::Crypto("rendezvous confirmation failed".into()));
         }
@@ -306,8 +324,9 @@ impl Node {
                 .get_mut(&rend_circuit_id)
                 .ok_or_else(|| Error::Protocol("rendezvous circuit disappeared".into()))?;
             // The end-to-end layer rides inside every hop's layer.
+            let seed = e2e.forward.rekey_seed();
             circuit.layers.push(e2e);
-            circuit.rekey = crate::circuit::LayerRekeyState::initiator(rendezvous_transcript);
+            circuit.rekey = crate::circuit::LayerRekeyState::initiator(seed, client_kem);
         }
         log::info!(
             "Rendezvous established for {:?} on circuit_id={}",
@@ -573,12 +592,17 @@ impl Node {
                             intro_peer,
                             circuit_id,
                         );
-                        intro_records.push(crate::tns::TnsRecord::IntroductionPoint {
-                            relay_peer_id: intro_peer,
-                            kem_algo: zone_keypair.identity.kem_algo() as u8,
-                            kem_pubkey: zone_keypair.identity.kem.kem_pubkey_bytes(),
-                            offer: crate::suite::policy().offer(),
-                        });
+                        // One record per KEM this service accepts, so a
+                        // client that refuses one still reaches it.
+                        let policy = crate::suite::policy();
+                        for kem in policy.kems() {
+                            intro_records.push(crate::tns::TnsRecord::IntroductionPoint {
+                                relay_peer_id: intro_peer,
+                                kem_algo: kem.as_u8(),
+                                kem_pubkey: zone_keypair.identity.static_kem(*kem).kem_pubkey_bytes(),
+                                offer: policy.offer(),
+                            });
+                        }
                         intro_circuits.push((intro_peer, circuit_id));
                     }
                     Err(e) => log::info!("Intro point {:?} failed: {}", intro_peer, e),
@@ -602,6 +626,57 @@ impl Node {
             .await
             .insert(service_id, intro_circuits);
 
+        // Records under KEMs other than our first choice are extras, but a
+        // client refusing our first choice needs one: drop them, last first,
+        // keeping each KEM on at least one intro point, until the set fits a
+        // TNS label with room to spare.
+        let preferred_kem = crate::suite::policy().preferred_kem().as_u8();
+        // What fits a TNS label once the zone's own signature and key
+        // reference are in (SLH-DSA alone is about 17 KB).
+        let budget = {
+            let kp = zone_keypair.clone();
+            let signed = tokio::task::spawn_blocking(move || kp.identity.signing.sign(b"size").len() + kp.identity.signing.signing_pubkey_bytes().len())
+                .await
+                .unwrap_or(32 * 1024);
+            crate::tns::publication::MAX_VALUE_BYTES.saturating_sub(signed + INTRO_SET_OVERHEAD)
+        };
+        let fits = |r: &[crate::tns::TnsRecord]| crate::tns::serialize_record_set(r).len() <= budget;
+        let kem_of = |r: &crate::tns::TnsRecord| match r {
+            crate::tns::TnsRecord::IntroductionPoint { kem_algo, .. } => Some(*kem_algo),
+            _ => None,
+        };
+        while !fits(&intro_records) {
+            let Some(i) = intro_records.iter().enumerate().rev().position(|(i, r)| {
+                kem_of(r).is_some_and(|k| {
+                    k != preferred_kem && intro_records.iter().enumerate().any(|(j, o)| j != i && kem_of(o) == Some(k))
+                })
+            }) else {
+                break;
+            };
+            intro_records.remove(intro_records.len() - 1 - i);
+        }
+        // Still too big (many intro points): publish fewer of them, but
+        // keep every KEM that's left on some record.
+        while !fits(&intro_records) {
+            let Some(i) = intro_records.iter().enumerate().rev().position(|(i, r)| {
+                kem_of(r).is_none_or(|k| intro_records.iter().enumerate().any(|(j, o)| j != i && kem_of(o) == Some(k)))
+            }) else {
+                break;
+            };
+            if intro_records.len() == 1 {
+                break;
+            }
+            intro_records.remove(intro_records.len() - 1 - i);
+        }
+        // Last resort (huge keys or signatures): one record under our first
+        // choice, as before.
+        while intro_records.len() > 1 && !fits(&intro_records) {
+            let Some(i) = intro_records.iter().rposition(|r| kem_of(r) != Some(preferred_kem)) else {
+                intro_records.truncate(1);
+                break;
+            };
+            intro_records.remove(i);
+        }
         let intro = crate::tns::serialize_record_set(&intro_records);
         // Re-signs the zone publication even if the intro set is unchanged: this is
         // the hidden zone's refresh timer.
@@ -1015,8 +1090,12 @@ impl Node {
             log::debug!("Replayed INTRODUCE for {:?}, dropping", service_sid);
             return;
         }
-        // `hash || cipher || sealed`: the client's pick, passed on by the
-        // intro point; the seal's AAD binds it.
+        // `ext || hash || cipher || sealed`: the intro point's extensions,
+        // then the client's pick, passed on by the intro point; the seal's
+        // AAD binds it.
+        let Ok((_ext, payload)) = tarnet_api::ext::Ext::decode(payload, &[]) else {
+            return;
+        };
         let Some(((hash, cipher), sealed)) = crate::suite::Choice::decode_raw(payload) else {
             return;
         };
@@ -1025,7 +1104,7 @@ impl Node {
             return;
         };
         let (intro, static_secret) =
-            match parse_introduce_payload(sealed, &service_keypair.identity.kem, &service_sid, suite) {
+            match parse_introduce_payload(sealed, &service_keypair.identity, &service_sid, suite) {
                 Ok(v) => v,
                 Err(e) => {
                     log::debug!("Failed to parse INTRODUCE at service: {}", e);
@@ -1050,8 +1129,9 @@ impl Node {
             return;
         };
         let eph_secret = Zeroizing::new(eph_secret);
+        let join_ext = tarnet_api::ext::Ext::new();
         let (e2e, confirm, rendezvous_transcript) =
-            crate::circuit::rendezvous_keys(suite, &static_secret, &eph_secret, sealed, &join_ct);
+            crate::circuit::rendezvous_keys(suite, &static_secret, &eph_secret, sealed, &join_ct, &join_ext);
 
         // The client may have picked our host as rendezvous point without
         // knowing it. Our circuit then goes out through a waypoint and back,
@@ -1085,7 +1165,7 @@ impl Node {
             stream_id: 0,
             data: crate::circuit::build_rendezvous_join_payload(
                 &intro.cookie,
-                &crate::circuit::build_join(&join_ct, &confirm),
+                &crate::circuit::build_join(&join_ct, &join_ext, &confirm),
             ),
         };
         let sealed_join = {
@@ -1096,8 +1176,9 @@ impl Node {
             let Ok(sealed) = circuit.send_relay_message(&join_cell) else {
                 return;
             };
+            let seed = e2e.forward.rekey_seed();
             circuit.layers.push(e2e.responder());
-            circuit.rekey = crate::circuit::LayerRekeyState::responder(rendezvous_transcript);
+            circuit.rekey = crate::circuit::LayerRekeyState::responder(seed);
             sealed
         };
         let (mode, port) = (intro.mode, intro.port);

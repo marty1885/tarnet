@@ -669,7 +669,7 @@ mod tests {
         let mut seen: HashMap<Vec<u8>, usize> = HashMap::new();
         let mut order = Vec::new();
         while let Some(m) = s.pop(now) {
-            order.push(m[8]); // low byte of the circuit id
+            order.push(m[crate::wire::HEADER_SIZE + 3]); // low byte of the circuit id
             let n = seen.len();
             seen.entry(m).or_insert(n);
         }

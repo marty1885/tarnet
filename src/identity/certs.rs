@@ -23,6 +23,9 @@ const MAX_FLOORS: usize = 100_000;
 /// Ids of replaced certificates remembered, so a reference to one is known
 /// to be superseded without fetching it.
 const MAX_SUPERSEDED: usize = 100_000;
+/// Bytes of replaced certificates kept for checking stored application
+/// signatures (see [`CertStore::lookup_historic`]).
+const MAX_HISTORIC_BYTES: usize = 8 * 1024 * 1024;
 /// Identities this store hasn't seen before that it accepts in a burst,
 /// and per second after it. Floors are evicted least recently used, so
 /// making a node forget an identity's floor means pushing more new
@@ -39,6 +42,8 @@ pub enum CertError {
     BadSignature,
     /// Below the identity's sequence floor.
     Stale,
+    /// Revoked by a newer certificate of the identity (`revokes-below`).
+    Revoked,
     /// A different certificate with the floor's sequence: the identity
     /// signed two certificates with one sequence, or someone is lying.
     Conflict,
@@ -52,6 +57,7 @@ impl std::fmt::Display for CertError {
             Self::Malformed(why) => write!(f, "malformed certificate: {why}"),
             Self::BadSignature => write!(f, "certificate not signed by its roots"),
             Self::Stale => write!(f, "certificate older than one already seen"),
+            Self::Revoked => write!(f, "certificate revoked by a newer one"),
             Self::Conflict => write!(f, "two certificates with one sequence"),
             Self::Busy => write!(f, "too many new identities; try later"),
         }
@@ -62,7 +68,7 @@ impl std::error::Error for CertError {}
 
 /// Verify a parsed certificate's root signatures under the trust policy.
 pub fn verify_roots(c: &Cert) -> bool {
-    policy::check(&c.root_refs(), policy::ROOTS, &c.signed_message(), c.signatures())
+    policy::check(&c.root_refs(), &policy::roots(), &c.signed_message(), c.signatures())
 }
 
 struct Entry {
@@ -79,16 +85,39 @@ struct Inner {
     floors: HashMap<ServiceId, Floor>,
     /// Ids of certificates a newer one replaced, and their SID.
     superseded: HashMap<[u8; 32], ServiceId>,
+    /// Replaced certificates kept by id, least recently used dropped first.
+    historic: HashMap<[u8; 32], Entry>,
+    historic_bytes: usize,
     bytes: usize,
     tick: u64,
     /// Budget for identities without a floor here; `None` until first use.
     new_ids: Option<(f64, std::time::Instant)>,
+    /// Identities whose floor changed since [`CertStore::take_changed_floors`]
+    /// last ran. Tracked only once [`CertStore::seed_floors`] says floors
+    /// are persisted.
+    changed: std::collections::HashSet<ServiceId>,
+    persisting: bool,
+    /// Every identity pinned here this run, kept after it is removed: the
+    /// node's own identities never reach the floor table.
+    own: std::collections::HashSet<ServiceId>,
+}
+
+/// A sequence floor as it is persisted: an identity, its highest accepted
+/// certificate (sequence and id), and the highest `revokes-below` seen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FloorRow {
+    pub sid: ServiceId,
+    pub seq: u64,
+    pub cert_id: [u8; 32],
+    pub revoked_below: u64,
 }
 
 struct Floor {
     seq: u64,
     id: [u8; 32],
     used: u64,
+    /// The highest `revokes-below` any accepted certificate carried.
+    revoked_below: u64,
 }
 
 impl Inner {
@@ -113,9 +142,58 @@ impl Inner {
         true
     }
 
+    fn mark_changed(&mut self, sid: &ServiceId) {
+        if self.persisting && !self.own.contains(sid) {
+            self.changed.insert(*sid);
+        }
+    }
+
     fn touch(&mut self) -> u64 {
         self.tick += 1;
         self.tick
+    }
+
+    /// Keep a replaced certificate for stored-signature checks, unless its
+    /// identity revoked it.
+    fn keep_historic(&mut self, cert: Arc<Cert>) {
+        if self.floors.get(&cert.sid).is_some_and(|f| cert.seq < f.revoked_below) {
+            return;
+        }
+        let used = self.touch();
+        let id = cert.id();
+        let len = cert.bytes.len();
+        if self.historic.insert(id, Entry { cert, used, pinned: false }).is_none() {
+            self.historic_bytes += len;
+        }
+        while self.historic_bytes > MAX_HISTORIC_BYTES {
+            let Some(victim) = self.historic.iter().min_by_key(|(_, e)| e.used).map(|(id, _)| *id) else {
+                break;
+            };
+            if let Some(e) = self.historic.remove(&victim) {
+                self.historic_bytes -= e.cert.bytes.len();
+            }
+        }
+    }
+
+    /// Raise an identity's revocation floor and drop what it revokes.
+    fn revoke_below(&mut self, sid: &ServiceId, below: u64) {
+        let Some(f) = self.floors.get_mut(sid) else { return };
+        if below <= f.revoked_below {
+            return;
+        }
+        f.revoked_below = below;
+        self.mark_changed(sid);
+        let gone: Vec<[u8; 32]> = self
+            .historic
+            .iter()
+            .filter(|(_, e)| e.cert.sid == *sid && e.cert.seq < below)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in gone {
+            if let Some(e) = self.historic.remove(&id) {
+                self.historic_bytes -= e.cert.bytes.len();
+            }
+        }
     }
 
     fn evict(&mut self) {
@@ -287,6 +365,7 @@ impl CertStore {
         if g.certs.get(sid).is_some_and(|entry| entry.pinned) {
             g.certs.remove(sid);
         }
+        g.changed.remove(sid);
     }
 
     fn insert_inner(&self, bytes: &[u8], pin: bool) -> Result<Arc<Cert>, CertError> {
@@ -301,6 +380,10 @@ impl CertStore {
                     let newly_pinned = pin && !e.pinned;
                     e.pinned |= pin;
                     let c = e.cert.clone();
+                    if pin {
+                        g.own.insert(sid);
+                        g.changed.remove(&sid);
+                    }
                     if newly_pinned {
                         g.bytes -= c.bytes.len();
                     }
@@ -326,6 +409,10 @@ impl CertStore {
         }
         let c = Arc::new(c);
         let mut g = self.inner.lock().unwrap();
+        if pin {
+            g.own.insert(c.sid);
+            g.changed.remove(&c.sid);
+        }
         // Checked again: another insert may have raised the floor meanwhile.
         // Only a verified certificate spends the new-identity budget, so
         // forged ones can't exhaust it.
@@ -334,15 +421,23 @@ impl CertStore {
             return Err(CertError::Busy);
         }
         let used = g.touch();
-        if let Some(old) = g.floors.insert(c.sid, Floor { seq: c.seq, id, used }) {
+        let revoked_below = g.floors.get(&c.sid).map_or(0, |f| f.revoked_below);
+        if let Some(old) = g.floors.insert(c.sid, Floor { seq: c.seq, id, used, revoked_below }) {
             if old.id != id {
                 g.superseded.insert(old.id, c.sid);
+                g.mark_changed(&c.sid);
             }
+        } else {
+            g.mark_changed(&c.sid);
         }
+        g.revoke_below(&c.sid, c.revokes_below);
         let pinned = pin || g.certs.get(&c.sid).is_some_and(|e| e.pinned);
         if let Some(old) = g.certs.insert(c.sid, Entry { cert: c.clone(), used, pinned }) {
             if !old.pinned {
                 g.bytes -= old.cert.bytes.len();
+            }
+            if old.cert.id() != id {
+                g.keep_historic(old.cert);
             }
         }
         if !pinned {
@@ -350,6 +445,57 @@ impl CertStore {
         }
         g.evict();
         Ok(c)
+    }
+
+    /// Floors that changed since the last call, for persisting. A floor
+    /// evicted meanwhile is skipped; the persisted copy keeps it. The
+    /// node's own identities (pinned) are skipped too: their identity rows
+    /// already carry their certificates, and a throwaway's SID must never
+    /// reach the disk.
+    pub fn take_changed_floors(&self) -> Vec<FloorRow> {
+        let mut g = self.inner.lock().unwrap();
+        let changed = std::mem::take(&mut g.changed);
+        changed
+            .into_iter()
+            .filter(|sid| !g.own.contains(sid) && !g.certs.get(sid).is_some_and(|e| e.pinned))
+            .filter_map(|sid| {
+                g.floors.get(&sid).map(|f| FloorRow { sid, seq: f.seq, cert_id: f.id, revoked_below: f.revoked_below })
+            })
+            .collect()
+    }
+
+    /// Put back floors a failed save took, so the next save retries them.
+    pub fn requeue_floors(&self, rows: &[FloorRow]) {
+        let mut g = self.inner.lock().unwrap();
+        for r in rows {
+            g.mark_changed(&r.sid);
+        }
+    }
+
+    /// Restore persisted floors at startup. Calling it (even with no rows)
+    /// also starts tracking changes for [`CertStore::take_changed_floors`]. A floor only rises: one this
+    /// store already has at a higher sequence (or revocation) keeps that.
+    /// Floors restored this way are the first evicted if the store fills.
+    pub fn seed_floors(&self, rows: impl IntoIterator<Item = FloorRow>) {
+        let mut g = self.inner.lock().unwrap();
+        g.persisting = true;
+        for r in rows {
+            if g.floors.len() >= MAX_FLOORS {
+                break;
+            }
+            match g.floors.get_mut(&r.sid) {
+                Some(f) => {
+                    if r.seq > f.seq {
+                        f.seq = r.seq;
+                        f.id = r.cert_id;
+                    }
+                    f.revoked_below = f.revoked_below.max(r.revoked_below);
+                }
+                None => {
+                    g.floors.insert(r.sid, Floor { seq: r.seq, id: r.cert_id, used: 0, revoked_below: r.revoked_below });
+                }
+            }
+        }
     }
 
     /// The certificate a rooted reference names, if it is the identity's
@@ -368,6 +514,67 @@ impl CertStore {
             f.used = tick;
         }
         found
+    }
+
+    /// Accept a certificate that may be older than the identity's current
+    /// one, for checking stored application signatures. A certificate at
+    /// or above the floor is inserted as usual. One below it is kept
+    /// beside the current one if its roots signed it and no certificate
+    /// this store accepted revokes it; the floor doesn't move. An identity
+    /// this store has no floor for is inserted as usual too.
+    pub fn insert_historic(&self, bytes: &[u8]) -> Result<Arc<Cert>, CertError> {
+        let id = cert::cert_id(bytes);
+        {
+            let g = self.inner.lock().unwrap();
+            if let Some(e) = g.historic.get(&id) {
+                return Ok(e.cert.clone());
+            }
+            let seq = cert::sequence_of(bytes);
+            let sid = bytes.get(1..33).map(|s| ServiceId(s.try_into().unwrap()));
+            let below = match (sid, seq) {
+                (Some(sid), Some(seq)) => g.floors.get(&sid).filter(|f| seq < f.seq).map(|f| (seq, f.revoked_below)),
+                _ => None,
+            };
+            match below {
+                None => {
+                    drop(g);
+                    return self.insert(bytes);
+                }
+                Some((seq, revoked_below)) if seq < revoked_below => return Err(CertError::Revoked),
+                Some(_) => {}
+            }
+        }
+        let c = Cert::parse(bytes).map_err(CertError::Malformed)?;
+        if !verify_roots(&c) {
+            return Err(CertError::BadSignature);
+        }
+        let c = Arc::new(c);
+        let mut g = self.inner.lock().unwrap();
+        if g.floors.get(&c.sid).is_some_and(|f| c.seq < f.revoked_below) {
+            return Err(CertError::Revoked);
+        }
+        g.keep_historic(c.clone());
+        Ok(c)
+    }
+
+    /// The certificate a rooted reference names, current or replaced, for
+    /// checking a stored application signature: a replaced one counts
+    /// unless its identity revoked it. Network messages use
+    /// [`lookup`](Self::lookup), which takes only the current one.
+    pub fn lookup_historic(&self, r: &RootedRef) -> Lookup {
+        if let found @ Lookup::Found(_) = self.lookup(r) {
+            return found;
+        }
+        let mut g = self.inner.lock().unwrap();
+        let tick = g.touch();
+        let revoked_below = g.floors.get(&r.sid).map_or(0, |f| f.revoked_below);
+        match g.historic.get_mut(&r.cert_id) {
+            Some(e) if e.cert.sid == r.sid && e.cert.seq >= revoked_below => {
+                e.used = tick;
+                Lookup::Found(e.cert.clone())
+            }
+            _ => Lookup::Missing,
+        }
     }
 
     /// An identity's current certificate, if cached.
@@ -405,13 +612,13 @@ mod tests {
         };
         let keys = b.revealed();
         let trusted = policy::trusted(b.kind);
-        assert!(store.check_signature(&keys, trusted, msg, &sig));
-        assert!(store.check_signature(&keys, trusted, msg, &sig));
+        assert!(store.check_signature(&keys, &trusted, msg, &sig));
+        assert!(store.check_signature(&keys, &trusted, msg, &sig));
         assert_eq!(store.passed.lock().unwrap().set.len(), 1);
         // Another message under the same signature is its own check, and
         // fails every time.
-        assert!(!store.check_signature(&keys, trusted, b"other", &sig));
-        assert!(!store.check_signature(&keys, trusted, b"other", &sig));
+        assert!(!store.check_signature(&keys, &trusted, b"other", &sig));
+        assert!(!store.check_signature(&keys, &trusted, b"other", &sig));
         assert_eq!(store.passed.lock().unwrap().set.len(), 1);
         // A key set the policy doesn't trust is a different check.
         assert!(!store.check_signature(&keys, &[], msg, &sig));
@@ -426,6 +633,121 @@ mod tests {
         assert_eq!(passed.set.len(), MAX_PASSED_CHECKS);
         assert_eq!(passed.order.len(), MAX_PASSED_CHECKS);
         assert!(!passed.set.contains(&check_id("test", &[&0u32.to_be_bytes()])));
+    }
+
+    #[test]
+    fn replaced_certificates_check_stored_signatures_until_revoked() {
+        let kp = light();
+        let c1 = kp.identity.signing.cert().unwrap().bytes.clone();
+        let r1 = RootedRef::parse(&kp.identity.signing.signing_pubkey_bytes()).unwrap();
+        let msg = b"stored message";
+        let sig = kp.sign(msg);
+        let signer = kp.identity.signing.signing_pubkey_bytes();
+        let sid = kp.identity.service_id();
+        let by = crate::identity::SignedBy::Service(&sid);
+        let historic = |store: &CertStore| {
+            crate::identity::check_signed_historic(store, by, &signer, msg, &sig) == crate::identity::Verdict::Valid
+        };
+
+        // A routine renewal: the replaced certificate is kept and still
+        // checks stored signatures, but not live ones.
+        let store = CertStore::new();
+        store.insert(&c1).unwrap();
+        let kp2 = kp.identity.recertify(&[algo::MLDSA87], 1).unwrap();
+        let c2 = kp2.signing.cert().unwrap().bytes.clone();
+        store.insert(&c2).unwrap();
+        assert!(matches!(store.lookup(&r1), Lookup::Missing));
+        assert!(matches!(store.lookup_historic(&r1), Lookup::Found(_)));
+        assert!(historic(&store));
+        assert!(!crate::identity::verify_signed(&store, by, None, &signer, msg, &sig));
+
+        // A store that only saw the new one accepts the old one when given it.
+        let late = CertStore::new();
+        late.insert(&c2).unwrap();
+        assert!(!historic(&late));
+        late.insert_historic(&c1).unwrap();
+        assert!(historic(&late));
+        assert!(matches!(late.lookup(&r1), Lookup::Missing));
+
+        // A revoking renewal drops it everywhere, and it can't come back.
+        let kp3 = kp2.recertify_revoking(&[algo::MLDSA87], 2).unwrap();
+        let c3 = kp3.signing.cert().unwrap();
+        assert_eq!(c3.revokes_below, c3.seq);
+        store.insert(&c3.bytes).unwrap();
+        assert!(!historic(&store));
+        assert_eq!(store.insert_historic(&c1).unwrap_err(), CertError::Revoked);
+        assert_eq!(store.insert_historic(&c2).unwrap_err(), CertError::Revoked);
+
+        // The revocation rides along in every later certificate.
+        let kp4 = kp3.recertify(&[algo::MLDSA87], 3).unwrap();
+        assert_eq!(kp4.signing.cert().unwrap().revokes_below, c3.seq);
+        let fresh = CertStore::new();
+        fresh.insert(&kp4.signing.cert().unwrap().bytes).unwrap();
+        assert_eq!(fresh.insert_historic(&c1).unwrap_err(), CertError::Revoked);
+    }
+
+    #[test]
+    fn floors_and_revocations_survive_a_restart() {
+        let kp = light();
+        let c1 = kp.identity.signing.cert().unwrap().bytes.clone();
+        let kp2 = kp.identity.recertify(&[algo::MLDSA87], 1).unwrap();
+        let c2 = kp2.signing.cert().unwrap().bytes.clone();
+        let kp3 = kp2.recertify_revoking(&[algo::MLDSA87], 2).unwrap();
+        let c3 = kp3.signing.cert().unwrap().bytes.clone();
+        let path = std::env::temp_dir().join(format!("tarnet-floors-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = crate::state::StateDb::open(&path).unwrap();
+
+        let store = CertStore::new();
+        store.seed_floors(Vec::new());
+        store.insert(&c2).unwrap();
+        db.save_cert_floors(&store.take_changed_floors()).unwrap();
+        assert!(store.take_changed_floors().is_empty(), "taking clears the changes");
+        let restarted = CertStore::new();
+        restarted.seed_floors(db.cert_floors().unwrap());
+        assert_eq!(restarted.insert(&c1).unwrap_err(), CertError::Stale, "the replaced one isn't current again");
+        restarted.insert(&c2).unwrap();
+
+        // The revocation persists too.
+        store.insert(&c3).unwrap();
+        db.save_cert_floors(&store.take_changed_floors()).unwrap();
+        let restarted = CertStore::new();
+        restarted.seed_floors(db.cert_floors().unwrap());
+        assert_eq!(restarted.insert_historic(&c2).unwrap_err(), CertError::Revoked);
+        assert_eq!(restarted.insert(&c2).unwrap_err(), CertError::Stale);
+
+        // A floor never goes down, in the store or on disk.
+        restarted.seed_floors([FloorRow { sid: kp.identity.service_id(), seq: 0, cert_id: [0; 32], revoked_below: 0 }]);
+        assert_eq!(restarted.insert(&c2).unwrap_err(), CertError::Stale);
+        let low = CertStore::new();
+        low.seed_floors(Vec::new());
+        low.insert(&c1).unwrap();
+        db.save_cert_floors(&low.take_changed_floors()).unwrap();
+        let row = db.cert_floors().unwrap().pop().unwrap();
+        assert_eq!((row.seq, row.revoked_below), (kp3.signing.cert().unwrap().seq, kp3.signing.cert().unwrap().seq));
+
+        // The node's own identities never reach the disk this way.
+        let own = CertStore::new();
+        own.seed_floors(Vec::new());
+        own.insert_pinned(&c1).unwrap();
+        assert!(own.take_changed_floors().is_empty());
+        // Not after the identity is deleted either, even if its floor moves.
+        own.remove_pinned(&kp.identity.service_id());
+        own.insert(&c2).unwrap();
+        assert!(own.take_changed_floors().is_empty(), "a deleted own identity stays off the disk");
+        // Without persistence nothing is tracked.
+        let off = CertStore::new();
+        off.insert(&c1).unwrap();
+        assert!(off.take_changed_floors().is_empty());
+        // A failed save is retried.
+        let retry = CertStore::new();
+        retry.seed_floors(Vec::new());
+        retry.insert(&c1).unwrap();
+        let rows = retry.take_changed_floors();
+        retry.requeue_floors(&rows);
+        assert_eq!(retry.take_changed_floors(), rows);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

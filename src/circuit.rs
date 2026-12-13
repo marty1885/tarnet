@@ -23,8 +23,6 @@ pub use crate::onion::{
 
 /// Header: command(1) + stream_id(2) + length(2).
 const CELL_HEADER_SIZE: usize = 5;
-/// SENDME digest size.
-const DIGEST_SIZE: usize = 16;
 /// Maximum payload bytes in a single relay cell.
 pub const CELL_PAYLOAD_MAX: usize = CELL_BODY_SIZE - CELL_HEADER_SIZE;
 /// Set in a relay cell's length field when more cells of the same relay
@@ -35,49 +33,33 @@ const LENGTH_MORE: u16 = 0x8000;
 /// EXTENDED is ~18 KB, SLH-DSA signatures 17-30 KB); bigger objects go on a
 /// stream. Reassembly memory stays bounded by
 /// [`MAX_PARTIAL_RELAY_MESSAGES`] per circuit.
-pub const RELAY_MESSAGE_MAX: usize = 65535;
+pub const RELAY_MESSAGE_MAX: usize = crate::wire::MAX_PAYLOAD;
 /// Payload bytes of the first cell of a multi-cell message (after
-/// total_len and msg_id).
-const FIRST_PIECE_MAX: usize = CELL_PAYLOAD_MAX - 2 - 4;
-/// Payload bytes of a continuation cell (after its index and msg_id).
-const CONTINUE_PIECE_MAX: usize = CELL_PAYLOAD_MAX - 1 - 4;
+/// total_len(u32) and msg_id).
+const FIRST_PIECE_MAX: usize = CELL_PAYLOAD_MAX - 4 - 4;
+/// Payload bytes of a continuation cell (after its index(u16) and msg_id).
+const CONTINUE_PIECE_MAX: usize = CELL_PAYLOAD_MAX - 2 - 4;
+/// Most pieces a message may have: the repair bitmap's size. The format
+/// (u32 length, u16 index) allows more; this bounds today's messages.
+const PIECE_SET_BITS: usize = 1024;
 /// Pieces in the largest relay message; a [`RelayCellCommand::Repair`]
 /// bitmap has a bit for each.
 const MAX_PIECES: usize = 1 + (RELAY_MESSAGE_MAX - FIRST_PIECE_MAX).div_ceil(CONTINUE_PIECE_MAX);
-const _: () = assert!(MAX_PIECES <= 256);
+const _: () = assert!(MAX_PIECES <= PIECE_SET_BITS);
 
 /// Which pieces of a message a receiver holds: bit `i` (byte `i / 8`, most
-/// significant bit first) for piece `i`. 256 bits, one per possible index,
-/// so the encoding never has to grow.
-pub type PieceSet = [u8; 32];
+/// significant bit first) for piece `i`. 1024 bits.
+pub type PieceSet = [u8; PIECE_SET_BITS / 8];
 
 fn piece_set_has(set: &PieceSet, i: usize) -> bool {
-    i < 256 && set[i / 8] & (0x80 >> (i % 8)) != 0
+    i < PIECE_SET_BITS && set[i / 8] & (0x80 >> (i % 8)) != 0
 }
 
 fn piece_set_add(set: &mut PieceSet, i: usize) {
-    if i < 256 {
+    if i < PIECE_SET_BITS {
         set[i / 8] |= 0x80 >> (i % 8);
     }
 }
-
-// --- Flow control constants ---
-/// Initial congestion window. Must be > SENDME_INC so the sender can push
-/// enough cells to trigger the first SENDME from the receiver.
-pub const CWND_INIT: u32 = SENDME_INC * 2;
-pub const CWND_MIN: u32 = SENDME_INC + 1;
-pub const CWND_MAX: u32 = 2048;
-pub const SENDME_INC: u32 = 32;
-pub const SS_MAX: u32 = 512;
-/// How long a sender waits while window-blocked before assuming the SENDME was lost.
-pub const SENDME_STALL_TIMEOUT: Duration = Duration::from_secs(10);
-/// Receiver-side window: how many DATA cells we accept before a SENDME is acked.
-/// Set larger than CWND_MAX so legitimate senders never hit it, but misbehaving
-/// senders that ignore SENDMEs get dropped.
-pub const RECV_WINDOW_INIT: u32 = 1024;
-/// Maximum cells we'll tolerate beyond what we've SENDME'd for.
-/// If the sender overshoots by more than this, we drop the cell.
-pub const RECV_WINDOW_OVERSHOOT: u32 = SENDME_INC * 2;
 
 /// A circuit ID: 4-byte identifier, unique per-link.
 pub type CircuitId = u32;
@@ -329,7 +311,7 @@ impl CircuitTable {
 #[repr(u8)]
 pub enum RelayCellCommand {
     Data = 0x01,
-    Sendme = 0x02,
+    // 0x02 is reserved (an old SENDME); never reassign it.
     StreamBegin = 0x03,
     StreamEnd = 0x04,
     Extend = 0x05,
@@ -378,7 +360,6 @@ impl RelayCellCommand {
     pub fn from_u8(v: u8) -> Result<Self> {
         match v {
             0x01 => Ok(Self::Data),
-            0x02 => Ok(Self::Sendme),
             0x03 => Ok(Self::StreamBegin),
             0x04 => Ok(Self::StreamEnd),
             0x05 => Ok(Self::Extend),
@@ -412,7 +393,8 @@ impl RelayCellCommand {
 /// Parsed relay cell (after onion decryption at the endpoint).
 ///
 /// Wire format (always CELL_SIZE bytes total):
-///   command(1) || stream_id(2) || length(2) || digest(16) || payload(length) || padding
+///   command(1) || stream_id(2) || length(2) || payload(length) || padding
+/// (integrity is the end layer's AEAD tag, outside this body).
 #[derive(Debug, Clone)]
 pub struct RelayCell {
     pub command: RelayCellCommand,
@@ -456,8 +438,8 @@ fn write_piece_body(
 ///
 /// A message that fits one cell is a single piece with `more == false`. A
 /// larger one is split: the first piece carries the real command, `more`,
-/// and `total_len(u16) || msg_id(4) || bytes`; each following piece is a
-/// `Continue` with `index(u8) || msg_id(4) || bytes`, `more` set on all but
+/// and `total_len(u32) || msg_id(4) || bytes`; each following piece is a
+/// `Continue` with `index(u16) || msg_id(4) || bytes`, `more` set on all but
 /// the last. Every piece has its own end-to-end tag, so pieces can be lost
 /// but not forged. `msg_id` is a hash of the message, so a retransmission
 /// has the same id and its pieces fill the gaps a lossy path left.
@@ -540,7 +522,7 @@ impl RelayCell {
         let id = message_id(self.command, self.stream_id, &self.data);
         let (first, rest) = self.data.split_at(FIRST_PIECE_MAX);
         let mut first_data = Vec::with_capacity(CELL_PAYLOAD_MAX);
-        first_data.extend_from_slice(&(self.data.len() as u16).to_be_bytes());
+        first_data.extend_from_slice(&(self.data.len() as u32).to_be_bytes());
         first_data.extend_from_slice(&id);
         first_data.extend_from_slice(first);
         let mut pieces = vec![RelayPiece {
@@ -552,8 +534,8 @@ impl RelayCell {
         let chunks: Vec<&[u8]> = rest.chunks(CONTINUE_PIECE_MAX).collect();
         let last = chunks.len() - 1;
         for (i, chunk) in chunks.into_iter().enumerate() {
-            let mut data = Vec::with_capacity(5 + chunk.len());
-            data.push((i + 1) as u8);
+            let mut data = Vec::with_capacity(6 + chunk.len());
+            data.extend_from_slice(&((i + 1) as u16).to_be_bytes());
             data.extend_from_slice(&id);
             data.extend_from_slice(chunk);
             pieces.push(RelayPiece {
@@ -581,9 +563,9 @@ struct PartialRelayMessage {
     /// From the first piece, once it arrived.
     head: Option<(RelayCellCommand, usize, Vec<u8>)>,
     /// Continuation pieces by index (1-based).
-    rest: std::collections::BTreeMap<u8, Vec<u8>>,
+    rest: std::collections::BTreeMap<u16, Vec<u8>>,
     /// Index of the piece flagged last, once it arrived.
-    last: Option<u8>,
+    last: Option<u16>,
     /// When a piece last arrived.
     last_piece: Instant,
     /// Longest observed gap between pieces of this message.
@@ -609,7 +591,7 @@ impl PartialRelayMessage {
 
     /// Bit `i` set for each piece `i` held.
     fn have(&self) -> PieceSet {
-        let mut have = [0u8; 32];
+        let mut have = [0u8; PIECE_SET_BITS / 8];
         if self.head.is_some() {
             piece_set_add(&mut have, 0);
         }
@@ -629,7 +611,7 @@ impl PartialRelayMessage {
         let last = if *total <= first.len() {
             0
         } else {
-            (total - first.len()).div_ceil(CONTINUE_PIECE_MAX) as u8
+            (total - first.len()).div_ceil(CONTINUE_PIECE_MAX) as u16
         };
         if last > 0 && self.last != Some(last) {
             return None;
@@ -707,9 +689,9 @@ pub enum RepairStep {
     Ask(Vec<u8>),
 }
 
-/// A `Repair` payload: `stream_id(u16) || msg_id(4) || have(32)`.
+/// A `Repair` payload: `stream_id(u16) || msg_id(4) || have(128)`.
 pub fn repair_payload(slot: RelaySlot, have: PieceSet) -> Vec<u8> {
-    let mut p = Vec::with_capacity(38);
+    let mut p = Vec::with_capacity(6 + have.len());
     p.extend_from_slice(&slot.0.to_be_bytes());
     p.extend_from_slice(&slot.1);
     p.extend_from_slice(&have);
@@ -718,12 +700,15 @@ pub fn repair_payload(slot: RelaySlot, have: PieceSet) -> Vec<u8> {
 
 /// Parse a `Repair` payload.
 pub fn parse_repair(data: &[u8]) -> Option<(RelaySlot, PieceSet)> {
-    if data.len() != 38 {
+    // Bytes after the piece set are ignored, so a later release can append
+    // (a larger set, say) without old ends dropping the repair.
+    const END: usize = 6 + PIECE_SET_BITS / 8;
+    if data.len() < END {
         return None;
     }
     let stream_id = u16::from_be_bytes([data[0], data[1]]);
     let id = <[u8; 4]>::try_from(&data[2..6]).unwrap();
-    let have = <PieceSet>::try_from(&data[6..38]).unwrap();
+    let have = <PieceSet>::try_from(&data[6..END]).unwrap();
     Some(((stream_id, id), have))
 }
 
@@ -802,21 +787,26 @@ impl RelayAssembler {
             });
         }
         let (head, index, id, bytes) = if command != RelayCellCommand::Continue {
-            if data.len() != 6 + FIRST_PIECE_MAX {
+            if data.len() != 8 + FIRST_PIECE_MAX {
                 return None;
             }
-            let total = u16::from_be_bytes([data[0], data[1]]) as usize;
+            let total = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
             if total > RELAY_MESSAGE_MAX || total <= CELL_PAYLOAD_MAX {
                 return None;
             }
-            (Some((command, total)), 0u8, <[u8; 4]>::try_from(&data[2..6]).unwrap(), &data[6..])
+            (Some((command, total)), 0u16, <[u8; 4]>::try_from(&data[4..8]).unwrap(), &data[8..])
         } else {
-            if data.len() <= 5 || data[0] == 0 || data[0] as usize >= MAX_PIECES
-                || (more && (data.len() != 5 + CONTINUE_PIECE_MAX || data[0] as usize == MAX_PIECES - 1))
+            if data.len() <= 6 {
+                return None;
+            }
+            let index = u16::from_be_bytes([data[0], data[1]]);
+            if index == 0
+                || index as usize >= MAX_PIECES
+                || (more && (data.len() != 6 + CONTINUE_PIECE_MAX || index as usize == MAX_PIECES - 1))
             {
                 return None;
             }
-            (None, data[0], <[u8; 4]>::try_from(&data[1..5]).unwrap(), &data[5..])
+            (None, index, <[u8; 4]>::try_from(&data[2..6]).unwrap(), &data[6..])
         };
         let slot = (stream_id, id);
         if !self.partials.contains_key(&slot) {
@@ -994,19 +984,10 @@ impl<T: PartialEq + Copy> SentRelay<T> {
 /// The slot of a multi-cell message's pieces; `None` for a single cell.
 fn pieces_slot(pieces: &[RelayPiece]) -> Option<RelaySlot> {
     let first = pieces.first()?;
-    if pieces.len() < 2 || first.data.len() < 6 {
+    if pieces.len() < 2 || first.data.len() < 8 {
         return None;
     }
-    Some((first.stream_id, first.data[2..6].try_into().unwrap()))
-}
-
-/// Compute a digest of DATA cell payload for SENDME authentication.
-/// This allows the receiver to prove it actually received the data. Both
-/// ends compute it alone: `H`.
-pub fn relay_cell_digest_for_sendme(payload: &[u8]) -> [u8; DIGEST_SIZE] {
-    let mut d = [0u8; DIGEST_SIZE];
-    tarnet_api::bundle::h_into("tarnet sendme digest v2", &[payload], &mut d);
-    d
+    Some((first.stream_id, first.data[4..8].try_into().unwrap()))
 }
 
 /// State of a circuit being built or in use.
@@ -1074,10 +1055,10 @@ impl OutboundCircuit {
         }
     }
 
-    /// The hash the next end-to-end rekey chains from: the last rekey's, or
-    /// the innermost layer's handshake.
+    /// The secret the next end-to-end rekey chains from: the last rekey's,
+    /// or the innermost layer's setup seed.
     pub fn rekey_chain(&self) -> Option<[u8; 32]> {
-        self.rekey.chain.or_else(|| self.transcripts.last().copied())
+        self.rekey.chain.or_else(|| self.layers.last_rekey_seed())
     }
 
     fn last(&self) -> usize {
@@ -1197,128 +1178,6 @@ impl OutboundCircuit {
 // Congestion window (AIMD)
 // ---------------------------------------------------------------------------
 
-/// AIMD congestion control state for a circuit.
-///
-/// Each direction of a circuit has its own `CongestionWindow`:
-/// - **Sender side**: tracks `cwnd` / `inflight`, gates sends via `can_send()`.
-/// - **Receiver side**: tracks `recv_allowed` (credit window), drops cells that
-///   exceed the window, and signals when to send a SENDME back.
-#[derive(Debug, Clone)]
-pub struct CongestionWindow {
-    // --- Sender side ---
-    pub cwnd: u32,
-    pub inflight: u32,
-    pub slow_start: bool,
-    // --- Receiver side ---
-    /// Cells delivered since last SENDME was sent.
-    pub deliver_count: u32,
-    /// BLAKE2b-128 digest of the last DATA cell received (for authenticated SENDMEs).
-    pub last_data_digest: [u8; DIGEST_SIZE],
-    /// Remaining receive credit. When this hits 0, drop incoming DATA cells.
-    /// Replenished by SENDME_INC each time we send a SENDME.
-    pub recv_allowed: u32,
-    // --- Stall detection ---
-    /// When we last received a SENDME (or first became window-blocked).
-    /// Used to detect lost SENDMEs and recover.
-    pub last_sendme_at: Option<Instant>,
-}
-
-impl CongestionWindow {
-    pub fn new() -> Self {
-        Self {
-            cwnd: CWND_INIT,
-            inflight: 0,
-            slow_start: true,
-            deliver_count: 0,
-            last_data_digest: [0u8; DIGEST_SIZE],
-            recv_allowed: RECV_WINDOW_INIT,
-            last_sendme_at: None,
-        }
-    }
-
-    /// Check if we can send another cell.
-    pub fn can_send(&self) -> bool {
-        self.inflight < self.cwnd
-    }
-
-    /// Record that we sent a cell.
-    pub fn on_send(&mut self) {
-        self.inflight += 1;
-    }
-
-    /// Process a received SENDME acknowledgment.
-    pub fn on_sendme(&mut self) {
-        self.inflight = self.inflight.saturating_sub(SENDME_INC);
-        self.last_sendme_at = Some(Instant::now());
-        if self.slow_start {
-            self.cwnd = (self.cwnd + SENDME_INC).min(CWND_MAX);
-            if self.cwnd >= SS_MAX {
-                self.slow_start = false;
-            }
-        } else {
-            self.cwnd = (self.cwnd + 1).min(CWND_MAX);
-        }
-    }
-
-    /// React to a timeout or loss event.
-    pub fn on_loss(&mut self) {
-        self.slow_start = false;
-        self.cwnd = (self.cwnd / 2).max(CWND_MIN);
-    }
-
-    /// Check if the sender is stalled waiting for a lost SENDME.
-    /// If blocked for longer than `SENDME_STALL_TIMEOUT`, assume the SENDME
-    /// was lost: halve the window (loss event) and grant a small probe window
-    /// so the sender can resume. The new data will trigger a fresh SENDME
-    /// from the receiver.
-    /// Returns true if a stall was detected and recovered.
-    pub fn check_stall(&mut self) -> bool {
-        if self.can_send() {
-            return false; // not blocked
-        }
-        let stalled = match self.last_sendme_at {
-            Some(t) => t.elapsed() >= SENDME_STALL_TIMEOUT,
-            // Never received a SENDME — use a generous timeout for initial slow start.
-            None => {
-                self.last_sendme_at = Some(Instant::now());
-                false
-            }
-        };
-        if stalled {
-            self.on_loss();
-            // Reset inflight to open a probe window: allow SENDME_INC cells
-            // so the sender can push enough data to trigger a new SENDME.
-            self.inflight = self.cwnd.saturating_sub(SENDME_INC);
-            self.last_sendme_at = Some(Instant::now());
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Check if the receiver can accept another DATA cell.
-    /// Returns false if the sender has exceeded the receive window.
-    pub fn can_receive(&self) -> bool {
-        self.recv_allowed > 0
-    }
-
-    /// Record delivery of a DATA cell (receiver side). Returns true if a SENDME should be sent.
-    /// Caller must check `can_receive()` first — this decrements the receive credit.
-    pub fn on_deliver(&mut self, cell_digest: [u8; DIGEST_SIZE]) -> bool {
-        self.last_data_digest = cell_digest;
-        self.recv_allowed = self.recv_allowed.saturating_sub(1);
-        self.deliver_count += 1;
-        if self.deliver_count >= SENDME_INC {
-            self.deliver_count = 0;
-            // Replenish receive credit when we send a SENDME
-            self.recv_allowed += SENDME_INC;
-            true
-        } else {
-            false
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // EXTEND / EXTENDED payload helpers
 // ---------------------------------------------------------------------------
@@ -1326,9 +1185,16 @@ impl CongestionWindow {
 /// A request to create a circuit hop at `destination`: the payload of a
 /// routed CREATE, and of EXTEND.
 ///
-/// `version(u8) || hash(u16) || cipher(u16) || flags(u8) || kem_algo(u8) ||
-/// pk_len(u16) || eph_pk || destination(32) || hint_count(u8) ||
-/// hint_count × peer(32) || ext`
+/// `destination(32) || hint_count(u8) || hint_count × peer(32) ||
+/// body_len(u32) || body || route_ext`, where body is `version(u8) || hash(u16) ||
+/// cipher(u16) || flags(u8) || kem_algo(u8) || pk_len(u32) || eph_pk || ext`.
+///
+/// Relays read only the destination, hints and `route_ext` ([`CreateRoute`])
+/// and pass the bytes on unchanged; only the destination parses the body.
+/// `route_ext` is for relays (a proof-of-work token for admission, say):
+/// every relay acts on it, so an unknown critical entry is refused at each. A later
+/// cell-crypto version, flag or critical extension therefore crosses relays
+/// that don't know it.
 ///
 /// `hash` and `cipher` are the initiator's pick for the layer
 /// (`docs/spec/agility.md`); the destination answers DESTROY if it refuses
@@ -1341,7 +1207,34 @@ pub struct CreateRequest {
     pub eph_pk: Vec<u8>,
     pub destination: PeerId,
     pub hints: Vec<PeerId>,
+    /// Bits 4–7 may be set by a later release; carried into the transcript.
+    pub flags: u8,
     pub ext: Ext,
+    /// Extensions for relays; in the transcript.
+    pub route_ext: Ext,
+}
+
+/// The part of a CREATE or EXTEND that relays read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateRoute {
+    pub destination: PeerId,
+    pub hints: Vec<PeerId>,
+    /// The destination-only body, as received. Also the loop-detection key.
+    pub body: Vec<u8>,
+    pub route_ext: Ext,
+}
+
+impl CreateRoute {
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        let mut r = crate::codec::Reader::new(data);
+        let destination = PeerId(r.read_array::<32>()?);
+        let hints = r.read_peers(crate::wire::READ_PEERS_MAX, "CREATE hints")?;
+        let len = r.read_len()?;
+        let body = r.read_bytes(len)?;
+        let route_ext = r.read_ext(&[])?;
+        r.finish()?;
+        Ok(Self { destination, hints, body, route_ext })
+    }
 }
 
 /// CREATE flags: bits 0–3 must be 0 until defined, 4–7 are ignored when
@@ -1357,27 +1250,39 @@ impl CreateRequest {
             eph_pk,
             destination,
             hints,
+            flags: 0,
             ext: Ext::new(),
+            route_ext: Ext::new(),
         }
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::new();
-        buf.push(CELL_CRYPTO_VERSION);
-        buf.extend_from_slice(&self.hash.to_be_bytes());
-        buf.extend_from_slice(&self.cipher.to_be_bytes());
-        buf.push(0); // flags, none defined
-        buf.push(self.kem_algo);
-        buf.extend_from_slice(&(self.eph_pk.len() as u16).to_be_bytes());
-        buf.extend_from_slice(&self.eph_pk);
+        let mut body = Vec::new();
+        body.push(CELL_CRYPTO_VERSION);
+        body.extend_from_slice(&self.hash.to_be_bytes());
+        body.extend_from_slice(&self.cipher.to_be_bytes());
+        body.push(self.flags);
+        body.push(self.kem_algo);
+        crate::codec::write_len(&mut body, self.eph_pk.len());
+        body.extend_from_slice(&self.eph_pk);
+        self.ext.encode(&mut body);
+        let mut buf = Vec::with_capacity(body.len() + 64 + 32 * self.hints.len());
         buf.extend_from_slice(self.destination.as_bytes());
-        crate::codec::write_peers(&mut buf, &self.hints, crate::wire::MAX_HINTS);
-        self.ext.encode(&mut buf);
+        crate::codec::write_peers(&mut buf, &self.hints);
+        crate::codec::write_len(&mut buf, body.len());
+        buf.extend_from_slice(&body);
+        self.route_ext.encode(&mut buf);
         buf
     }
 
+    /// Parse a CREATE at its destination: the route, then the body.
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
-        let mut r = crate::codec::Reader::new(data);
+        let route = CreateRoute::from_bytes(data)?;
+        Self::from_route(&route)
+    }
+
+    pub fn from_route(route: &CreateRoute) -> Result<Self> {
+        let mut r = crate::codec::Reader::new(&route.body);
         let version = r.read_u8()?;
         if version != CELL_CRYPTO_VERSION {
             return Err(Error::Wire(format!("unsupported cell crypto version {}", version)));
@@ -1388,10 +1293,8 @@ impl CreateRequest {
             return Err(Error::Wire(format!("unknown CREATE flags {:#x}", flags)));
         }
         let kem_algo = r.read_u8()?;
-        let pk_len = r.read_u16()? as usize;
+        let pk_len = r.read_len()?;
         let eph_pk = r.read_bytes(pk_len)?;
-        let destination = PeerId(r.read_array::<32>()?);
-        let hints = r.read_peers(crate::wire::READ_PEERS_MAX, "CREATE hints")?;
         let ext = r.read_ext(&[])?;
         r.finish()?;
         Ok(Self {
@@ -1399,9 +1302,11 @@ impl CreateRequest {
             cipher,
             kem_algo,
             eph_pk,
-            destination,
-            hints,
+            destination: route.destination,
+            hints: route.hints.clone(),
+            flags,
             ext,
+            route_ext: route.route_ext.clone(),
         })
     }
 
@@ -1416,13 +1321,17 @@ impl CreateRequest {
     pub fn raw_transcript(&self, kem_ct: &[u8], reply_ext: &Ext) -> Vec<u8> {
         let ext = self.ext.to_bytes();
         let reply_ext = reply_ext.to_bytes();
-        let mut raw = Vec::with_capacity(16 + 32 + 16 + self.eph_pk.len() + kem_ct.len() + ext.len() + reply_ext.len());
+        let route_ext = self.route_ext.to_bytes();
+        let mut raw = Vec::with_capacity(
+            16 + 32 + 20 + self.eph_pk.len() + kem_ct.len() + ext.len() + reply_ext.len() + route_ext.len(),
+        );
         raw.push(CELL_CRYPTO_VERSION);
         raw.extend_from_slice(&self.hash.to_be_bytes());
         raw.extend_from_slice(&self.cipher.to_be_bytes());
+        raw.push(self.flags);
         raw.push(self.kem_algo);
         raw.extend_from_slice(self.destination.as_bytes());
-        for field in [&self.eph_pk[..], kem_ct, &ext, &reply_ext] {
+        for field in [&self.eph_pk[..], kem_ct, &ext, &reply_ext, &route_ext] {
             raw.extend_from_slice(&(field.len() as u32).to_be_bytes());
             raw.extend_from_slice(field);
         }
@@ -1448,8 +1357,8 @@ pub fn created_signed_message(raw: &[u8]) -> Vec<u8> {
 /// The destination's answer to a CREATE: the payload of CREATED, and of
 /// EXTENDED (an empty EXTENDED means the step failed).
 ///
-/// `kem_ct_len(u16) || kem_ct || signing_pk_len(u16) || signing_pk ||
-/// sig_len(u16) || sig || ext`
+/// `kem_ct_len(u32) || kem_ct || signing_pk_len(u32) || signing_pk ||
+/// sig_len(u32) || sig || ext`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatedReply {
     pub kem_ct: Vec<u8>,
@@ -1462,7 +1371,7 @@ impl CreatedReply {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::new();
         for field in [&self.kem_ct, &self.signing_pk, &self.sig] {
-            buf.extend_from_slice(&(field.len() as u16).to_be_bytes());
+            crate::codec::write_len(&mut buf, field.len());
             buf.extend_from_slice(field);
         }
         self.ext.encode(&mut buf);
@@ -1473,7 +1382,7 @@ impl CreatedReply {
         let mut r = crate::codec::Reader::new(data);
         let mut fields = Vec::with_capacity(3);
         for _ in 0..3 {
-            let len = r.read_u16()? as usize;
+            let len = r.read_len()?;
             fields.push(r.read_bytes(len)?);
         }
         let ext = r.read_ext(&[])?;
@@ -1518,7 +1427,7 @@ pub const CREATE_TRANSCRIPT: &str = "tarnet circuit create transcript v2";
 // ---------------------------------------------------------------------------
 
 /// Build a STREAM_BEGIN relay cell payload. Format:
-/// `service_id(32) || mode(1) || port_len(u16) || port || auth_len(u16) ||
+/// `service_id(32) || mode(1) || port_len(u16) || port || auth_len(u32) ||
 /// client_auth || ext`.
 pub fn build_stream_begin_payload(
     service_id: &tarnet_api::types::ServiceId,
@@ -1528,7 +1437,7 @@ pub fn build_stream_begin_payload(
 ) -> Vec<u8> {
     let port_bytes = port.as_bytes();
     let port_len = u16::try_from(port_bytes.len()).expect("port name too long");
-    let auth_len = u16::try_from(client_auth.len()).expect("client auth too long");
+    let auth_len = u32::try_from(client_auth.len()).expect("client auth too long");
     let mut payload = Vec::with_capacity(38 + port_bytes.len() + client_auth.len());
     payload.extend_from_slice(service_id.as_bytes());
     payload.push(mode as u8);
@@ -1556,7 +1465,7 @@ pub fn parse_stream_begin_payload(
     let port_len = r.read_u16()? as usize;
     let port = String::from_utf8(r.read_bytes(port_len)?)
         .map_err(|_| Error::Wire("STREAM_BEGIN port is not valid UTF-8".into()))?;
-    let auth_len = r.read_u16()? as usize;
+    let auth_len = r.read_len()?;
     let client_auth = r.read_bytes(auth_len)?;
     r.read_ext(&[])?;
     r.finish()?;
@@ -1581,18 +1490,21 @@ fn client_auth_signed(
     target: &tarnet_api::types::ServiceId,
     mode: tarnet_api::service::PortMode,
     port: &str,
+    ext: &Ext,
 ) -> Vec<u8> {
-    let mut msg = b"tarnet client auth v3".to_vec();
+    let mut msg = b"tarnet client auth v4".to_vec();
     msg.extend_from_slice(binding);
     msg.extend_from_slice(target.as_bytes());
     msg.push(mode as u8);
     msg.extend_from_slice(&crate::wire::hash_port_name(port));
+    ext.encode(&mut msg);
     msg
 }
 
 /// The client's proof of its SID for one connection:
-/// `bundle_len(u16) || bundle || sig_len(u16) || sig`, the signature over the
-/// circuit binding, the target SID, the mode and the port. `binding` is the
+/// `bundle_len(u32) || bundle || ext || sig_len(u32) || sig`, the signature
+/// over the circuit binding, the target SID, the mode, the port and `ext`
+/// (signed fields for authorization added later; none defined yet). `binding` is the
 /// destination's CREATED transcript hash (direct circuits) or the rendezvous
 /// transcript hash (hidden services), both under `H`
 /// ([`transcript_hash`]), so the proof is good for this circuit only and
@@ -1605,11 +1517,13 @@ pub fn build_client_auth(
     port: &str,
 ) -> Vec<u8> {
     let bundle = source.identity.signing.signing_pubkey_bytes();
-    let sig = source.sign(&client_auth_signed(binding, target, mode, port));
-    let mut out = Vec::with_capacity(4 + bundle.len() + sig.len());
-    out.extend_from_slice(&(bundle.len() as u16).to_be_bytes());
+    let ext = Ext::new();
+    let sig = source.sign(&client_auth_signed(binding, target, mode, port, &ext));
+    let mut out = Vec::with_capacity(5 + bundle.len() + sig.len());
+    crate::codec::write_len(&mut out, bundle.len());
     out.extend_from_slice(&bundle);
-    out.extend_from_slice(&(sig.len() as u16).to_be_bytes());
+    ext.encode(&mut out);
+    crate::codec::write_len(&mut out, sig.len());
     out.extend_from_slice(&sig);
     out
 }
@@ -1625,9 +1539,10 @@ pub fn verify_client_auth(
     port: &str,
 ) -> Result<tarnet_api::types::ServiceId> {
     let mut r = crate::codec::Reader::new(data);
-    let len = r.read_u16()? as usize;
+    let len = r.read_len()?;
     let bundle = r.read_bytes(len)?;
-    let len = r.read_u16()? as usize;
+    let ext = r.read_ext(&[])?;
+    let len = r.read_len()?;
     let sig = r.read_bytes(len)?;
     r.finish()?;
     let client = tarnet_api::types::ServiceId::from_signing_pubkey(&bundle);
@@ -1636,7 +1551,7 @@ pub fn verify_client_auth(
         crate::identity::SignedBy::Service(&client),
         None,
         &bundle,
-        &client_auth_signed(binding, target, mode, port),
+        &client_auth_signed(binding, target, mode, port, &ext),
         &sig,
         "client authentication failed",
     )?;
@@ -1651,7 +1566,7 @@ pub fn verify_client_auth(
 /// service's KEM key so the intro point can't read it.
 ///
 /// Plaintext: `rendezvous(32) || cookie(32) || mode(u8) || port_len(u16) ||
-/// port || hint_count(u8) || hints || kem_algo(u8) || pk_len(u16) ||
+/// port || hint_count(u8) || hints || kem_algo(u8) || pk_len(u32) ||
 /// client_eph_pk`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Introduction {
@@ -1677,9 +1592,9 @@ impl Introduction {
         out.push(self.mode as u8);
         out.extend_from_slice(&(u16::try_from(port.len()).expect("port name too long")).to_be_bytes());
         out.extend_from_slice(port);
-        crate::codec::write_peers(&mut out, &self.rendezvous_hints, crate::wire::MAX_HINTS);
+        crate::codec::write_peers(&mut out, &self.rendezvous_hints);
         out.push(self.client_kem_algo);
-        out.extend_from_slice(&(self.client_eph_pk.len() as u16).to_be_bytes());
+        crate::codec::write_len(&mut out, self.client_eph_pk.len());
         out.extend_from_slice(&self.client_eph_pk);
         self.ext.encode(&mut out);
         out
@@ -1700,7 +1615,7 @@ impl Introduction {
             .map_err(|_| Error::Wire("INTRODUCE port is not valid UTF-8".into()))?;
         let rendezvous_hints = r.read_peers(crate::wire::READ_PEERS_MAX, "INTRODUCE hints")?;
         let client_kem_algo = r.read_u8()?;
-        let pk_len = r.read_u16()? as usize;
+        let pk_len = r.read_len()?;
         let client_eph_pk = r.read_bytes(pk_len)?;
         let ext = r.read_ext(&[])?;
         r.finish()?;
@@ -1721,19 +1636,23 @@ impl Introduction {
 /// client picked and the KEM ciphertext it is sealed under, so a sealed
 /// introduction can't be moved to another service or ciphertext, and an
 /// intro point that rewrites the pick breaks the seal.
-fn introduce_aad(service_id: &tarnet_api::types::ServiceId, suite: Choice, kem_ciphertext: &[u8]) -> Vec<u8> {
+fn introduce_aad(service_id: &tarnet_api::types::ServiceId, suite: Choice, kem: u8, kem_ciphertext: &[u8]) -> Vec<u8> {
     let mut aad = b"tarnet introduce v3".to_vec();
     aad.extend_from_slice(service_id.as_bytes());
     aad.extend_from_slice(&suite.to_bytes());
+    aad.push(kem);
     aad.extend_from_slice(kem_ciphertext);
     aad
 }
 
 /// Seal an [`Introduction`] to the service under the client's pick.
-/// Wire: `ct_len(u16) || kem_ciphertext || aead(plaintext)`. The key comes
-/// from this one KEM exchange and is used once, so the nonce is zero.
+/// Wire: `kem(u8) || ct_len(u32) || kem_ciphertext || aead(plaintext)`.
+/// `kem` names which of the service's static keys it is sealed to, so a
+/// service can publish intro records under several KEMs. The key comes from
+/// this one KEM exchange and is used once, so the nonce is zero.
 pub fn build_introduce_payload(
     intro: &Introduction,
+    kem: u8,
     kem_ciphertext: &[u8],
     shared_secret: &[u8; 32],
     service_id: &tarnet_api::types::ServiceId,
@@ -1741,33 +1660,42 @@ pub fn build_introduce_payload(
 ) -> Vec<u8> {
     let enc_key = suite.hash.kdf("tarnet introduce v3 enc", &[shared_secret]);
     let plain = Zeroizing::new(intro.to_plaintext());
-    let ciphertext = suite.cipher.seal(&enc_key, &ZERO_NONCE, &introduce_aad(service_id, suite, kem_ciphertext), &plain);
-    let mut payload = Vec::with_capacity(2 + kem_ciphertext.len() + ciphertext.len());
-    payload.extend_from_slice(&(kem_ciphertext.len() as u16).to_be_bytes());
+    let ciphertext = suite.cipher.seal(&enc_key, &ZERO_NONCE, &introduce_aad(service_id, suite, kem, kem_ciphertext), &plain);
+    let mut payload = Vec::with_capacity(3 + kem_ciphertext.len() + ciphertext.len());
+    payload.push(kem);
+    crate::codec::write_len(&mut payload, kem_ciphertext.len());
     payload.extend_from_slice(kem_ciphertext);
     payload.extend_from_slice(&ciphertext);
     payload
 }
 
-/// Open a sealed INTRODUCE with the service's KEM keypair, under the pair
-/// the cell names (already checked against the service's policy). Returns
-/// the introduction and the KEM secret it was sealed with.
+/// Open a sealed INTRODUCE with the service's static key under the KEM it
+/// names (refused unless the service's policy accepts that KEM), under the
+/// pair the cell names (already checked against the service's policy).
+/// Returns the introduction and the KEM secret it was sealed with.
 pub fn parse_introduce_payload(
     data: &[u8],
-    service_kem: &crate::identity::KemKeypair,
+    service: &crate::identity::IdentityKeypair,
     service_id: &tarnet_api::types::ServiceId,
     suite: Choice,
 ) -> Result<(Introduction, [u8; 32])> {
-    let ct_len = data
-        .get(..2)
-        .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
+    let (&kem, data) = data
+        .split_first()
         .ok_or_else(|| Error::Wire("INTRODUCE payload too short".into()))?;
-    if data.len() < 2 + ct_len + 16 {
+    let kem_algo = crate::suite::policy()
+        .accept_kem(kem)
+        .ok_or_else(|| Error::Crypto(format!("INTRODUCE sealed under KEM {kem:#04x}, which we refuse")))?;
+    let ct_len = data
+        .get(..4)
+        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+        .ok_or_else(|| Error::Wire("INTRODUCE payload too short".into()))?;
+    if ct_len > crate::wire::MAX_PAYLOAD || data.len() < 4 + ct_len + 16 {
         return Err(Error::Wire("INTRODUCE payload truncated".into()));
     }
-    let kem_ct = &data[2..2 + ct_len];
-    let sealed = &data[2 + ct_len..];
-    let shared = service_kem
+    let kem_ct = &data[4..4 + ct_len];
+    let sealed = &data[4 + ct_len..];
+    let shared = service
+        .static_kem(kem_algo)
         .decapsulate(kem_ct, suite.hash)
         .map_err(|e| Error::Crypto(format!("INTRODUCE KEM decapsulate failed: {}", e)))?;
     let shared = Zeroizing::new(shared);
@@ -1775,28 +1703,28 @@ pub fn parse_introduce_payload(
     let plaintext = Zeroizing::new(
         suite
             .cipher
-            .open(&enc_key, &ZERO_NONCE, &introduce_aad(service_id, suite, kem_ct), sealed)
+            .open(&enc_key, &ZERO_NONCE, &introduce_aad(service_id, suite, kem, kem_ct), sealed)
             .ok_or_else(|| Error::Crypto("INTRODUCE AEAD decryption failed".into()))?,
     );
     Ok((Introduction::from_plaintext(&plaintext)?, *shared))
 }
 
-/// The INTRODUCE relay-cell payload: `service_id(32) || ext_len(u16) || ext
-/// || hash(u16) || cipher(u16) || sealed`. The intro point reads the service
-/// id to pick the service's circuit; `ext` carries typed extensions for the
-/// intro point (none defined yet; unknown ones are ignored), so
-/// proof-of-work can be added without a break. `hash` and `cipher` are the
+/// The INTRODUCE relay-cell payload: `service_id(32) || ext || hash(u16) ||
+/// cipher(u16) || sealed`. The intro point reads the service id to pick the
+/// service's circuit; `ext` is an extension block for the intro point (none
+/// defined yet). The intro point consumes it: unknown entries are ignored,
+/// unknown critical ones refused, so proof-of-work can be added (and later
+/// required) without a break. It is not forwarded to the service. `hash` and `cipher` are the
 /// client's pick from the service's intro record, bound by the seal's AAD.
 pub fn build_introduce_cell(
     service_id: &tarnet_api::types::ServiceId,
-    ext: &[u8],
+    ext: &Ext,
     suite: Choice,
     sealed: &[u8],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(38 + ext.len() + sealed.len());
+    let mut out = Vec::with_capacity(37 + ext.encoded_len() + sealed.len());
     out.extend_from_slice(service_id.as_bytes());
-    out.extend_from_slice(&(ext.len() as u16).to_be_bytes());
-    out.extend_from_slice(ext);
+    ext.encode(&mut out);
     out.extend_from_slice(&suite.to_bytes());
     out.extend_from_slice(sealed);
     out
@@ -1806,7 +1734,7 @@ pub fn build_introduce_cell(
 /// checks them against its own policy.
 pub struct IntroduceCell<'a> {
     pub service_id: tarnet_api::types::ServiceId,
-    pub ext: &'a [u8],
+    pub ext: Ext,
     pub hash: u16,
     pub cipher: u16,
     pub sealed: &'a [u8],
@@ -1814,20 +1742,18 @@ pub struct IntroduceCell<'a> {
 
 /// Parse an INTRODUCE relay-cell payload.
 pub fn parse_introduce_cell(data: &[u8]) -> Result<IntroduceCell<'_>> {
-    let short = || Error::Wire("INTRODUCE cell too short".into());
-    let sid: [u8; 32] = data.get(..32).ok_or_else(short)?.try_into().unwrap();
-    let ext_len = data
-        .get(32..34)
-        .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
-        .ok_or_else(short)?;
-    let ext = data.get(34..34 + ext_len).ok_or_else(short)?;
-    let pair = data.get(34 + ext_len..38 + ext_len).ok_or_else(short)?;
+    let mut r = crate::codec::Reader::new(data);
+    let sid = r.read_array::<32>()?;
+    let ext = r.read_ext(&[])?;
+    let hash = r.read_u16()?;
+    let cipher = r.read_u16()?;
+    let sealed = &data[data.len() - r.remaining()..];
     Ok(IntroduceCell {
         service_id: tarnet_api::types::ServiceId(sid),
         ext,
-        hash: u16::from_be_bytes([pair[0], pair[1]]),
-        cipher: u16::from_be_bytes([pair[2], pair[3]]),
-        sealed: &data[38 + ext_len..],
+        hash,
+        cipher,
+        sealed,
     })
 }
 
@@ -1841,11 +1767,14 @@ pub fn rendezvous_keys(
     eph_secret: &[u8; 32],
     sealed: &[u8],
     kem_ct: &[u8],
+    join_ext: &Ext,
 ) -> (HopKey, [u8; 16], [u8; 32]) {
-    // The transcript binds client proofs: `H`, with the pair in it.
-    let mut raw = Vec::with_capacity(12 + sealed.len() + kem_ct.len());
+    // The transcript binds client proofs: `H`, with the pair in it. The
+    // service's JOIN extensions are in it too, so the confirm tag covers them.
+    let join_ext = join_ext.to_bytes();
+    let mut raw = Vec::with_capacity(16 + sealed.len() + kem_ct.len() + join_ext.len());
     raw.extend_from_slice(&suite.to_bytes());
-    for field in [sealed, kem_ct] {
+    for field in [sealed, kem_ct, &join_ext[..]] {
         raw.extend_from_slice(&(field.len() as u32).to_be_bytes());
         raw.extend_from_slice(field);
     }
@@ -1864,7 +1793,7 @@ pub fn rendezvous_keys(
 // ---------------------------------------------------------------------------
 
 /// Payload of `LayerRekey` and `LayerRekeyed`: `generation(u32) ||
-/// kem_algo(u8) || kem_len(u16) || kem || ext`, the initiator's ephemeral
+/// kem_algo(u8) || kem_len(u32) || kem || ext`, the initiator's ephemeral
 /// KEM key or the responder's ciphertext under KEM `kem_algo`. Sent sealed
 /// in the innermost layer, which authenticates both ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1879,7 +1808,7 @@ impl LayerRekeyMsg {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = self.generation.to_be_bytes().to_vec();
         buf.push(self.kem_algo);
-        buf.extend_from_slice(&(self.kem.len() as u16).to_be_bytes());
+        crate::codec::write_len(&mut buf, self.kem.len());
         buf.extend_from_slice(&self.kem);
         self.ext.encode(&mut buf);
         buf
@@ -1889,7 +1818,7 @@ impl LayerRekeyMsg {
         let mut r = crate::codec::Reader::new(data);
         let generation = r.read_u32()?;
         let kem_algo = r.read_u8()?;
-        let len = r.read_u16()? as usize;
+        let len = r.read_len()?;
         let kem = r.read_bytes(len)?;
         let ext = r.read_ext(&[])?;
         r.finish()?;
@@ -1905,18 +1834,29 @@ pub fn layer_rekey_keys(
     secret: &[u8; 32],
     chain: &[u8; 32],
     generation: u32,
+    kem_algo: u8,
     pk: &[u8],
     ct: &[u8],
+    request_ext: &Ext,
+    answer_ext: &Ext,
 ) -> (HopKey, [u8; 32]) {
-    let mut raw = Vec::with_capacity(48 + pk.len() + ct.len());
+    // Both sides' extensions are in the transcript, so anything a later
+    // release negotiates in them is bound into the new keys.
+    let (req_ext, ans_ext) = (request_ext.to_bytes(), answer_ext.to_bytes());
+    let mut raw = Vec::with_capacity(57 + pk.len() + ct.len() + req_ext.len() + ans_ext.len());
     raw.extend_from_slice(chain);
     raw.extend_from_slice(&generation.to_be_bytes());
-    for field in [pk, ct] {
+    raw.push(kem_algo);
+    for field in [pk, ct, &req_ext[..], &ans_ext[..]] {
         raw.extend_from_slice(&(field.len() as u32).to_be_bytes());
         raw.extend_from_slice(field);
     }
-    let transcript = transcript_hash("tarnet layer rekey transcript v3", &raw);
-    (HopKey::derive(suite, secret, &transcript), transcript)
+    let transcript = transcript_hash("tarnet layer rekey transcript v4", &raw);
+    // The next generation chains from a secret, not from this public
+    // transcript: whoever later steals one generation's keys can't run a
+    // rekey that the two ends would accept as the next one.
+    let next = suite.hash.kdf("tarnet layer rekey chain v4", &[secret, &transcript]);
+    (HopKey::derive(suite, secret, &transcript), *next)
 }
 
 /// A responder's answer to one generation, resent when REKEY is.
@@ -1945,6 +1885,13 @@ pub struct LayerRekeyState {
     pub offer: Option<std::sync::Arc<crate::key_exchange::KexOffer>>,
     /// Initiator: a rekey task is running.
     pub busy: bool,
+    /// Initiator: the KEM the innermost layer's peer accepted at setup.
+    /// Rekeys use it, not our current preference, which that peer may
+    /// refuse. `None` falls back to our preferred KEM.
+    pub kem: Option<tarnet_api::types::KemAlgo>,
+    /// Initiator: the extensions sent with the pending request; bound into
+    /// the new keys.
+    request_ext: Ext,
     reply: Option<RekeyReply>,
 }
 
@@ -1967,9 +1914,10 @@ impl LayerRekeyState {
         }
     }
 
-    pub fn initiator(chain: [u8; 32]) -> Self {
+    pub fn initiator(chain: [u8; 32], kem: tarnet_api::types::KemAlgo) -> Self {
         Self {
             chain: Some(chain),
+            kem: Some(kem),
             ..Default::default()
         }
     }
@@ -1986,7 +1934,10 @@ impl LayerRekeyState {
     /// rekey happened yet.
     /// `suite` is the layer's pair; the new keys keep it.
     pub fn respond(&mut self, suite: Choice, chain: [u8; 32], msg: &LayerRekeyMsg) -> Result<(Vec<u8>, Option<HopKey>)> {
-        let request = tarnet_api::bundle::h("tarnet local layer rekey request", &[&[msg.kem_algo], &msg.kem]);
+        let request = tarnet_api::bundle::h(
+            "tarnet local layer rekey request",
+            &[&[msg.kem_algo], &msg.kem, &msg.ext.to_bytes()],
+        );
         if let Some(reply) = &self.reply {
             if reply.generation == msg.generation {
                 if reply.request != request {
@@ -2011,7 +1962,8 @@ impl LayerRekeyState {
         let (secret, ct) = crate::key_exchange::kex_accept(algo, &msg.kem, suite.hash)?;
         let secret = Zeroizing::new(secret);
         let chain = self.chain.unwrap_or(chain);
-        let (keys, next) = layer_rekey_keys(suite, &secret, &chain, msg.generation, &msg.kem, &ct);
+        let (keys, next) =
+            layer_rekey_keys(suite, &secret, &chain, msg.generation, msg.kem_algo, &msg.kem, &ct, &msg.ext, &Ext::new());
         self.generation = msg.generation;
         self.chain = Some(next);
         self.installed_at = Some(Instant::now());
@@ -2035,14 +1987,16 @@ impl LayerRekeyState {
         let offer = self
             .offer
             .get_or_insert_with(|| {
-                std::sync::Arc::new(crate::key_exchange::KexOffer::new(crate::suite::policy().preferred_kem()))
+                let kem = self.kem.unwrap_or_else(|| crate::suite::policy().preferred_kem());
+                std::sync::Arc::new(crate::key_exchange::KexOffer::new(kem))
             })
             .clone();
+        self.request_ext = Ext::new();
         LayerRekeyMsg {
             generation: self.generation + 1,
             kem_algo: offer.algo_byte(),
             kem: offer.pubkey_bytes(),
-            ext: Ext::new(),
+            ext: self.request_ext.clone(),
         }
     }
 
@@ -2062,7 +2016,17 @@ impl LayerRekeyState {
         let secret = Zeroizing::new(offer.complete(&answer.kem, suite.hash)?);
         let pk = offer.pubkey_bytes();
         let chain = self.chain.unwrap_or(chain);
-        let (keys, next) = layer_rekey_keys(suite, &secret, &chain, answer.generation, &pk, &answer.kem);
+        let (keys, next) = layer_rekey_keys(
+            suite,
+            &secret,
+            &chain,
+            answer.generation,
+            answer.kem_algo,
+            &pk,
+            &answer.kem,
+            &self.request_ext,
+            &answer.ext,
+        );
         self.generation = answer.generation;
         self.chain = Some(next);
         self.installed_at = Some(Instant::now());
@@ -2072,26 +2036,28 @@ impl LayerRekeyState {
 }
 
 /// The service's answer carried by JOIN and JOINED:
-/// `kem_ct_len(u16) || kem_ct || confirm(16)`.
-pub fn build_join(kem_ct: &[u8], confirm: &[u8; 16]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(2 + kem_ct.len() + 16);
-    out.extend_from_slice(&(kem_ct.len() as u16).to_be_bytes());
+/// `kem_ct_len(u32) || kem_ct || confirm(16)`.
+/// The service's JOIN answer to the client: `ct_len(u32) || kem_ct || ext ||
+/// confirm(16)`. `ext` lets the service tell the client things in its one
+/// reply (an end-to-end layer version, say); it is in the rendezvous
+/// transcript, so the confirm tag covers it.
+pub fn build_join(kem_ct: &[u8], ext: &Ext, confirm: &[u8; 16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(3 + kem_ct.len() + 16);
+    crate::codec::write_len(&mut out, kem_ct.len());
     out.extend_from_slice(kem_ct);
+    ext.encode(&mut out);
     out.extend_from_slice(confirm);
     out
 }
 
-pub fn parse_join(data: &[u8]) -> Result<(&[u8], [u8; 16])> {
-    let short = || Error::Wire("JOIN answer malformed".into());
-    let len = data
-        .get(..2)
-        .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
-        .ok_or_else(short)?;
-    // Exactly the ciphertext and the confirm tag, nothing after.
-    if data.len() != 2 + len + 16 {
-        return Err(short());
-    }
-    Ok((&data[2..2 + len], data[2 + len..].try_into().unwrap()))
+pub fn parse_join(data: &[u8]) -> Result<(Vec<u8>, Ext, [u8; 16])> {
+    let mut r = crate::codec::Reader::new(data);
+    let len = r.read_len()?;
+    let kem_ct = r.read_bytes(len)?;
+    let ext = r.read_ext(&[])?;
+    let confirm = r.read_array::<16>()?;
+    r.finish()?;
+    Ok((kem_ct, ext, confirm))
 }
 
 /// Build a rendezvous cookie payload (used by both ESTABLISH and JOIN).
@@ -2110,23 +2076,28 @@ pub fn parse_rendezvous_cookie_payload(data: &[u8], label: &str) -> Result<[u8; 
     Ok(cookie)
 }
 
-/// RENDEZVOUS_ESTABLISH payload: cookie(32)
+/// RENDEZVOUS_ESTABLISH payload: `cookie(32) || ext`. `ext` carries
+/// requests to the rendezvous point (none defined yet; unknown ones are
+/// ignored), so features such as proof-of-work can be added without a break.
 pub fn build_rendezvous_establish_payload(cookie: &[u8; 32]) -> Vec<u8> {
-    build_rendezvous_cookie_payload(cookie)
+    let mut out = build_rendezvous_cookie_payload(cookie);
+    Ext::new().encode(&mut out);
+    out
 }
 
 /// Parse a RENDEZVOUS_ESTABLISH payload.
 pub fn parse_rendezvous_establish_payload(data: &[u8]) -> Result<[u8; 32]> {
-    if data.len() != 32 {
-        return Err(Error::Wire("RENDEZVOUS_ESTABLISH payload is not a cookie".into()));
-    }
-    parse_rendezvous_cookie_payload(data, "RENDEZVOUS_ESTABLISH")
+    let mut r = crate::codec::Reader::new(data);
+    let cookie = r.read_array::<32>()?;
+    r.read_ext(&[])?;
+    r.finish()?;
+    Ok(cookie)
 }
 
-/// RENDEZVOUS_JOIN payload: `cookie(32) || join_len(u16) || join || ext`.
+/// RENDEZVOUS_JOIN payload: `cookie(32) || join_len(u32) || join || ext`.
 pub fn build_rendezvous_join_payload(cookie: &[u8; 32], join: &[u8]) -> Vec<u8> {
     let mut out = cookie.to_vec();
-    out.extend_from_slice(&u16::try_from(join.len()).expect("join too long").to_be_bytes());
+    crate::codec::write_len(&mut out, join.len());
     out.extend_from_slice(join);
     Ext::new().encode(&mut out);
     out
@@ -2136,9 +2107,13 @@ pub fn build_rendezvous_join_payload(cookie: &[u8; 32], join: &[u8]) -> Vec<u8> 
 pub fn parse_rendezvous_join_payload(data: &[u8]) -> Result<([u8; 32], &[u8])> {
     let cookie = parse_rendezvous_cookie_payload(data, "RENDEZVOUS_JOIN")?;
     let short = || Error::Wire("RENDEZVOUS_JOIN payload too short".into());
-    let len = data.get(32..34).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize).ok_or_else(short)?;
-    let join = data.get(34..34 + len).ok_or_else(short)?;
-    let (_, rest) = Ext::decode(&data[34 + len..], &[]).map_err(|e| Error::Wire(e.to_string()))?;
+    let len = data
+        .get(32..36)
+        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+        .filter(|n| *n <= crate::wire::MAX_PAYLOAD)
+        .ok_or_else(short)?;
+    let join = data.get(36..36 + len).ok_or_else(short)?;
+    let (_, rest) = Ext::decode(&data[36 + len..], &[]).map_err(|e| Error::Wire(e.to_string()))?;
     if !rest.is_empty() {
         return Err(Error::Wire("trailing bytes after RENDEZVOUS_JOIN".into()));
     }
@@ -2157,7 +2132,7 @@ pub fn intro_register_message(intro_point: &PeerId, transcript: &[u8; 32], ext: 
 }
 
 /// INTRO_REGISTER payload:
-/// `service_id(32) || pk_len(u16) || signing_pk || sig_len(u16) || sig || ext`.
+/// `service_id(32) || pk_len(u32) || signing_pk || sig_len(u32) || sig || ext`.
 pub fn build_intro_register_payload(
     service_id: &tarnet_api::types::ServiceId,
     signing_pk: &[u8],
@@ -2166,7 +2141,7 @@ pub fn build_intro_register_payload(
 ) -> Vec<u8> {
     let mut out = service_id.as_bytes().to_vec();
     for field in [signing_pk, sig] {
-        out.extend_from_slice(&(field.len() as u16).to_be_bytes());
+        crate::codec::write_len(&mut out, field.len());
         out.extend_from_slice(field);
     }
     ext.encode(&mut out);
@@ -2187,11 +2162,12 @@ pub fn verify_intro_register(
     let mut at = 32;
     let mut field = || -> Result<&[u8]> {
         let len = data
-            .get(at..at + 2)
-            .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
+            .get(at..at + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+            .filter(|n| *n <= crate::wire::MAX_PAYLOAD)
             .ok_or_else(short)?;
-        let bytes = data.get(at + 2..at + 2 + len).ok_or_else(short)?;
-        at += 2 + len;
+        let bytes = data.get(at + 4..at + 4 + len).ok_or_else(short)?;
+        at += 4 + len;
         Ok(bytes)
     };
     let pk = field()?;
@@ -2215,6 +2191,45 @@ pub fn verify_intro_register(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn introduce_names_the_static_key_it_is_sealed_to() {
+        use crate::identity::{KemKeypair, Keypair};
+        use crate::suite::KemAlgo;
+        let service = Keypair::generate_light_identity();
+        let sid = service.identity.service_id();
+        let suite = SuitePolicy::default().preferred();
+        let intro = Introduction {
+            rendezvous: PeerId([7; 32]),
+            rendezvous_hints: vec![PeerId([8; 32])],
+            cookie: [9; 32],
+            mode: tarnet_api::service::PortMode::ReliableOrdered,
+            port: "80".into(),
+            client_kem_algo: KemAlgo::MlKem1024P521 as u8,
+            client_eph_pk: vec![1, 2, 3],
+            ext: Ext::new(),
+        };
+        for algo in [KemAlgo::MlKem1024P521, KemAlgo::Hqc256P521] {
+            let pk = service.identity.static_kem(algo).kem_pubkey_bytes();
+            let (secret, ct) = KemKeypair::encapsulate_to(&pk, algo, suite.hash).unwrap();
+            let sealed = build_introduce_payload(&intro, algo as u8, &ct, &secret, &sid, suite);
+            let (opened, got) = parse_introduce_payload(&sealed, &service.identity, &sid, suite).unwrap();
+            assert_eq!(got, secret);
+            assert_eq!(opened.cookie, intro.cookie);
+            // Relabelled as the other KEM, it doesn't open.
+            let mut wrong = sealed.clone();
+            wrong[0] = if algo == KemAlgo::MlKem1024P521 { KemAlgo::Hqc256P521 } else { KemAlgo::MlKem1024P521 } as u8;
+            assert!(parse_introduce_payload(&wrong, &service.identity, &sid, suite).is_err());
+            // A KEM we don't know is refused.
+            wrong[0] = 0x7f;
+            assert!(parse_introduce_payload(&wrong, &service.identity, &sid, suite).is_err());
+        }
+        // The HQC key is stable across loads.
+        assert_eq!(
+            service.identity.static_kem(KemAlgo::Hqc256P521).kem_pubkey_bytes(),
+            service.identity.clone().static_kem(KemAlgo::Hqc256P521).kem_pubkey_bytes()
+        );
+    }
+
     #[test]
     fn client_auth_binds_circuit_target_mode_and_port() {
         use crate::identity::{CertStore, Keypair};
@@ -2487,6 +2502,41 @@ mod tests {
         assert_eq!(parsed.data, b"hello onion");
     }
 
+    #[test]
+    fn create_route_ext_is_read_by_relays_and_bound() {
+        let mut req = request(pid(7), vec![pid(1)]);
+        req.route_ext.set(4, b"pow".to_vec());
+        let bytes = req.to_bytes();
+        let route = CreateRoute::from_bytes(&bytes).unwrap();
+        assert_eq!(route.route_ext.get(4), Some(&b"pow"[..]));
+        let back = CreateRequest::from_bytes(&bytes).unwrap();
+        assert_eq!(back, req);
+        let mut plain = req.clone();
+        plain.route_ext = Ext::new();
+        assert_ne!(req.raw_transcript(b"ct", &Ext::new()), plain.raw_transcript(b"ct", &Ext::new()));
+        // Each relay acts on it: an unknown critical entry is refused there.
+        let mut crit = req.clone();
+        crit.route_ext.set(0x8004, vec![]);
+        assert!(CreateRoute::from_bytes(&crit.to_bytes()).is_err());
+    }
+
+    #[test]
+    fn join_answer_carries_a_bound_ext() {
+        let mut ext = Ext::new();
+        ext.set(5, vec![1]);
+        let bytes = build_join(&[9; 40], &ext, &[3; 16]);
+        let (ct, back, confirm) = parse_join(&bytes).unwrap();
+        assert_eq!((ct, back.get(5), confirm), (vec![9; 40], Some(&[1u8][..]), [3; 16]));
+        let mut long = bytes.clone();
+        long.push(0);
+        assert!(parse_join(&long).is_err());
+        // The ext is in the transcript, so the confirm tag covers it.
+        let suite = SuitePolicy::default().preferred();
+        let (_, a, _) = rendezvous_keys(suite, &[1; 32], &[2; 32], b"s", b"c", &Ext::new());
+        let (_, b, _) = rendezvous_keys(suite, &[1; 32], &[2; 32], b"s", b"c", &ext);
+        assert_ne!(a, b);
+    }
+
     fn request(dest: PeerId, hints: Vec<PeerId>) -> CreateRequest {
         CreateRequest::new(SuitePolicy::default().preferred(), 0x02, vec![0xBB; 1216], dest, hints)
     }
@@ -2498,15 +2548,20 @@ mod tests {
         let bytes = req.to_bytes();
         assert_eq!(CreateRequest::from_bytes(&bytes).unwrap(), req);
         assert!(CreateRequest::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        // The body starts after destination, hints and its length.
+        let body_at = 32 + 1 + 32 * 3 + 4;
         let mut other_version = bytes.clone();
-        other_version[0] = CELL_CRYPTO_VERSION - 1;
+        other_version[body_at] = CELL_CRYPTO_VERSION + 1;
         assert!(CreateRequest::from_bytes(&other_version).is_err());
+        // Relays still route a body they can't read.
+        let route = CreateRoute::from_bytes(&other_version).unwrap();
+        assert_eq!((route.destination, route.hints.len()), (pid(7), 3));
         // Flags: low bits refused until defined, high bits ignored.
         let mut flags = bytes.clone();
-        flags[5] = 0x01;
+        flags[body_at + 5] = 0x01;
         assert!(CreateRequest::from_bytes(&flags).is_err());
-        flags[5] = 0x80;
-        assert!(CreateRequest::from_bytes(&flags).is_ok());
+        flags[body_at + 5] = 0x80;
+        assert_eq!(CreateRequest::from_bytes(&flags).unwrap().flags, 0x80);
         // The pair is checked against policy, not by the decoder.
         let mut unknown = request(pid(7), vec![]);
         unknown.cipher = 0x7777;
@@ -2693,7 +2748,7 @@ mod tests {
         let repair = RelayCell {
             command: RelayCellCommand::Repair,
             stream_id: 0,
-            data: repair_payload(pieces_slot(&pieces).unwrap(), { let mut h = [0u8; 32]; h[0] = 0x80; h }),
+            data: repair_payload(pieces_slot(&pieces).unwrap(), { let mut h = [0u8; PIECE_SET_BITS / 8]; h[0] = 0x80; h }),
         };
         let reply = seal_outward(&mut hop.backward.clone(), 0, &repair.to_cell());
         let (origin, decoded) = circuit.recv_relay_message(&reply).unwrap();
@@ -2724,7 +2779,7 @@ mod tests {
         let RepairStep::Ask(payload) = a.repair(&watcher, t0 + gap, gap, retry) else { panic!("should ask") };
         let (asked, have) = parse_repair(&payload).unwrap();
         assert_eq!(asked, slot);
-        let mut expected = [0u8; 32];
+        let mut expected = [0u8; PIECE_SET_BITS / 8];
         expected[0] = 0b1010_0000; // pieces 0 and 2
         assert_eq!(have, expected);
         // The next ask waits for the answer to cross the circuit.
@@ -2764,14 +2819,14 @@ mod tests {
         assert_eq!(asks, MAX_RELAY_REPAIRS as usize);
         let mut sent = SentRelay::<()>::default();
         sent.record((), &pieces, t0);
-        let answered = (0..100).filter(|_| !sent.missing((), slot, [0; 32], t0).is_empty()).count();
+        let answered = (0..100).filter(|_| !sent.missing((), slot, [0; PIECE_SET_BITS / 8], t0).is_empty()).count();
         assert_eq!(answered, MAX_REPAIRS_ANSWERED);
         // Nothing is kept for a single-cell message, or past its lifetime.
         let (_, one) = pieces_of(10, 1);
         sent.record((), &one, t0);
         let mut fresh = SentRelay::<()>::default();
         fresh.record((), &pieces, t0);
-        assert!(fresh.missing((), slot, [0; 32], t0 + SENT_RELAY_TTL).is_empty());
+        assert!(fresh.missing((), slot, [0; PIECE_SET_BITS / 8], t0 + SENT_RELAY_TTL).is_empty());
     }
 
     #[test]
@@ -2866,68 +2921,6 @@ mod tests {
         };
         assert!(cell.pieces().is_err());
     }
-
-    #[test]
-    fn congestion_window_slow_start() {
-        let mut cw = CongestionWindow::new();
-        assert_eq!(cw.cwnd, CWND_INIT);
-        assert!(cw.slow_start);
-
-        // Simulate sending and receiving SENDMEs
-        for _ in 0..SENDME_INC {
-            cw.on_send();
-        }
-        cw.on_sendme();
-        assert_eq!(cw.cwnd, CWND_INIT + SENDME_INC);
-        assert!(cw.slow_start);
-    }
-
-    #[test]
-    fn congestion_window_exits_slow_start() {
-        let mut cw = CongestionWindow::new();
-        // Push cwnd past SS_MAX
-        while cw.cwnd < SS_MAX {
-            cw.on_sendme();
-        }
-        assert!(!cw.slow_start);
-    }
-
-    #[test]
-    fn congestion_window_loss() {
-        let mut cw = CongestionWindow::new();
-        let start = CWND_MAX; // use a value well above CWND_MIN
-        cw.cwnd = start;
-        cw.slow_start = false;
-        cw.on_loss();
-        assert_eq!(cw.cwnd, start / 2);
-        cw.on_loss();
-        assert_eq!(cw.cwnd, start / 4);
-        // Repeated halving eventually clamps at CWND_MIN
-        while cw.cwnd > CWND_MIN {
-            cw.on_loss();
-        }
-        assert_eq!(cw.cwnd, CWND_MIN);
-        cw.on_loss();
-        assert_eq!(cw.cwnd, CWND_MIN, "should not go below CWND_MIN");
-    }
-
-    #[test]
-    fn congestion_window_sendme_trigger() {
-        let mut cw = CongestionWindow::new();
-        for i in 0..SENDME_INC - 1 {
-            assert!(
-                !cw.on_deliver([i as u8; DIGEST_SIZE]),
-                "should not trigger at {}",
-                i
-            );
-        }
-        assert!(
-            cw.on_deliver([0xFF; DIGEST_SIZE]),
-            "should trigger at SENDME_INC"
-        );
-    }
-
-    // --- Replay window tests ---
 
     #[test]
     fn replay_window_accepts_sequential() {

@@ -41,6 +41,7 @@ const ROOT_LABEL: &str = "tarnet root v3";
 const SIGN_LABEL: &str = "tarnet sign v3";
 const BLIND_LABEL: &str = "tarnet blind v3";
 const KEM_LABEL: &str = "tarnet kem v3";
+const KEM_HQC_LABEL: &str = "tarnet kem hqc v3";
 
 fn random<const N: usize>() -> Zeroizing<[u8; N]> {
     let mut b = Zeroizing::new([0u8; N]);
@@ -158,11 +159,25 @@ impl KeySet {
 
 /// Check an algorithm list: non-empty, every entry in `allowed`, no
 /// duplicates. Returns it sorted.
-fn algo_list(list: &[u32], allowed: &[u32], what: &'static str) -> Result<Vec<u32>, &'static str> {
+///
+/// `allowed = None` skips the trust check: used when loading stored keys, so a
+/// release that stops trusting an algorithm still loads the identity (and can
+/// recertify it onto trusted ones). Trust is enforced when signing and
+/// verifying, and when creating or recertifying.
+/// The `REVOKES_BELOW` field, when there is a revocation to carry.
+fn revokes_below_field(below: u64) -> Option<Field> {
+    (below > 0).then(|| Field {
+        ty: cert::field::REVOKES_BELOW,
+        flags: 0,
+        value: below.to_be_bytes().to_vec(),
+    })
+}
+
+fn algo_list(list: &[u32], allowed: Option<&[u32]>, what: &'static str) -> Result<Vec<u32>, &'static str> {
     let mut v = list.to_vec();
     v.sort_unstable();
     v.dedup();
-    if v.is_empty() || v.len() != list.len() || !v.iter().all(|a| allowed.contains(a)) {
+    if v.is_empty() || v.len() != list.len() || !allowed.map_or(true, |al| v.iter().all(|a| al.contains(a))) {
         return Err(what);
     }
     Ok(v)
@@ -198,6 +213,11 @@ pub struct SigningKeypair {
 
 impl SigningKeypair {
     fn machine(seed: &[u8; 32], backups: Option<[[u8; 32]; 2]>) -> Result<Self, &'static str> {
+        Self::machine_using(seed, backups, &policy::machine())
+    }
+
+    /// [`machine`](Self::machine) signing with the first of `prefer` it has.
+    fn machine_using(seed: &[u8; 32], backups: Option<[[u8; 32]; 2]>, prefer: &[u32]) -> Result<Self, &'static str> {
         let sk = derive_or_err(MACHINE_LABEL, seed, algo::MLDSA44, &[])?;
         let backups = match backups {
             Some(b) => b,
@@ -210,23 +230,42 @@ impl SigningKeypair {
             }
         };
         let pk = sk.public();
-        let signer = bundle::encode(
-            Kind::Machine,
-            &[
-                (algo::MLDSA44, SlotData::Key(&pk)),
-                (algo::MLDSA87, SlotData::Leaf(backups[0])),
-                (algo::SLHDSA_SHAKE_128F, SlotData::Leaf(backups[1])),
-            ],
-        );
+        // The machine signs with the first of its three keys this node
+        // doesn't refuse, and reveals only that one; the others stay leaves,
+        // so the PeerId is the same whichever it uses (spec, "Machines").
+        let slots = [algo::MLDSA44, algo::MLDSA87, algo::SLHDSA_SHAKE_128F];
+        let using = prefer
+            .iter()
+            .copied()
+            .find(|a| slots.contains(a))
+            .ok_or("every machine signature algorithm is refused")?;
+        let (signing_key, used_pk) = if using == algo::MLDSA44 {
+            (sk, pk.clone())
+        } else {
+            let k = derive_or_err(MACHINE_LABEL, seed, using, &[])?;
+            let i = if using == algo::MLDSA87 { 0 } else { 1 };
+            let kpk = k.public();
+            if bundle::leaf(using, &kpk) != backups[i] {
+                return Err("machine backup key no longer derives to its committed leaf");
+            }
+            (k, kpk)
+        };
+        let leaves = [bundle::leaf(algo::MLDSA44, &pk), backups[0], backups[1]];
+        let slot_data: Vec<(u32, SlotData)> = slots
+            .iter()
+            .zip(leaves)
+            .map(|(a, leaf)| (*a, if *a == using { SlotData::Key(&used_pk) } else { SlotData::Leaf(leaf) }))
+            .collect();
+        let signer = bundle::encode(Kind::Machine, &slot_data);
         Ok(Self {
             role: Role::Machine { backups },
-            keys: KeySet(vec![(algo::MLDSA44, Arc::new(sk))]),
+            keys: KeySet(vec![(using, Arc::new(signing_key))]),
             signer,
         })
     }
 
-    fn direct(seed: &[u8; 32], algos: &[u32]) -> Result<Self, &'static str> {
-        let algos = algo_list(algos, policy::DIRECT, "untrusted direct identity algorithm")?;
+    fn direct(seed: &[u8; 32], algos: &[u32], allowed: Option<&[u32]>) -> Result<Self, &'static str> {
+        let algos = algo_list(algos, allowed, "untrusted direct identity algorithm")?;
         let mut keys = Vec::new();
         for a in algos {
             keys.push((a, Arc::new(derive_or_err(ROOT_LABEL, seed, a, &[])?)));
@@ -249,8 +288,9 @@ impl SigningKeypair {
         signing: &[u32],
         g: u32,
         falcon: Option<Arc<SecretKey>>,
+        allowed: Option<&[u32]>,
     ) -> Result<(KeySet, Arc<P521Sk>), &'static str> {
-        let algos = algo_list(signing, policy::SIGNING, "untrusted identity signing algorithm")?;
+        let algos = algo_list(signing, allowed, "untrusted identity signing algorithm")?;
         let mut keys = Vec::new();
         for a in algos {
             let k = if a == algo::FALCON512 {
@@ -268,12 +308,12 @@ impl SigningKeypair {
     /// Create a rooted identity's certificate and keys. Signs with every
     /// root: slow with SLH-DSA roots (about a second).
     fn rooted_new(seed: &[u8; 32], roots: &[u32], signing: &[u32], seq: u64, g: u32) -> Result<Self, &'static str> {
-        let roots = algo_list(roots, policy::ROOTS, "untrusted root algorithm")?;
+        let roots = algo_list(roots, Some(&policy::roots()), "untrusted root algorithm")?;
         let mut root_keys = Vec::new();
         for a in roots {
             root_keys.push((a, Arc::new(derive_or_err(ROOT_LABEL, seed, a, &[])?)));
         }
-        Self::certify(seed, &KeySet(root_keys), signing, seq, g, None)
+        Self::certify(seed, &KeySet(root_keys), signing, seq, g, None, &[], 0)
     }
 
     fn certify(
@@ -283,14 +323,18 @@ impl SigningKeypair {
         seq: u64,
         g: u32,
         falcon: Option<Arc<SecretKey>>,
+        carry: &[Field],
+        revokes_below: u64,
     ) -> Result<Self, &'static str> {
-        let (keys, blind) = Self::rooted_keys(seed, signing, g, falcon)?;
+        let (keys, blind) = Self::rooted_keys(seed, signing, g, falcon, Some(&policy::signing()))?;
         let mut fields: Vec<Field> = keys
             .publics()
             .iter()
             .map(|(a, pk)| Field::key(cert::field::SIGN_KEY, *a, pk))
             .collect();
         fields.push(Field::key(cert::field::BLIND_KEY, algo::P521, blind.public()));
+        fields.extend(carry.iter().cloned());
+        fields.extend(revokes_below_field(revokes_below));
         let root_publics = roots.publics();
         let root_refs: Vec<(u32, &[u8])> = root_publics.iter().map(|(a, k)| (*a, &k[..])).collect();
         let mut bytes = cert::encode_body(seq, &root_refs, fields);
@@ -444,6 +488,18 @@ impl KemKeypair {
         Self::from_parts(p521, PqDk::MlKem1024(tarnet_pq::MlKem1024Dk::from_seed(out[..64].try_into().unwrap())))
     }
 
+    /// A static HQC key, generation `g`, derived from a seed under its own
+    /// label, so a service can publish intro records under both KEMs.
+    fn derive_static_hqc(seed: &[u8; 32], g: u32) -> Self {
+        let mut out = Zeroizing::new([0u8; 32 + tarnet_pq::P521_SCALAR_LEN]);
+        bundle::h_into(KEM_HQC_LABEL, &[seed, &g.to_be_bytes()], &mut *out);
+        let mut scalar = Zeroizing::new([0u8; tarnet_pq::P521_SCALAR_LEN]);
+        scalar.copy_from_slice(&out[32..]);
+        scalar[0] &= 0x01;
+        let p521 = P521Sk::from_bytes(&scalar).expect("derived P-521 scalar in range");
+        Self::from_parts(p521, PqDk::Hqc256(tarnet_pq::Hqc256Dk::from_seed(out[..32].try_into().unwrap())))
+    }
+
     /// KEM public key bytes: `p521_pk(67) || pq_ek`.
     pub fn kem_pubkey_bytes(&self) -> Vec<u8> {
         self.pubkey.clone()
@@ -524,6 +580,9 @@ pub struct IdentityKeypair {
     kem_generation: u32,
     pub signing: SigningKeypair,
     pub kem: KemKeypair,
+    /// The HQC static key, derived on first use (HQC key generation is too
+    /// slow to repeat for every INTRODUCE). Shared by clones of one key.
+    hqc: Arc<std::sync::OnceLock<KemKeypair>>,
 }
 
 /// Persisted format version.
@@ -537,6 +596,7 @@ impl IdentityKeypair {
             kem_generation: 0,
             signing,
             kem,
+            hqc: Default::default(),
         }
     }
 
@@ -550,7 +610,7 @@ impl IdentityKeypair {
     /// A new direct identity with these algorithms (trusted for direct use).
     pub fn generate_direct(algos: &[u32]) -> Result<Self, &'static str> {
         let seed = random::<32>();
-        let signing = SigningKeypair::direct(&seed, algos)?;
+        let signing = SigningKeypair::direct(&seed, algos, Some(&policy::direct()))?;
         Ok(Self::from_signing(seed, signing))
     }
 
@@ -566,7 +626,10 @@ impl IdentityKeypair {
     pub fn generate(scheme: IdentityScheme) -> Self {
         match scheme {
             IdentityScheme::Throwaway => Self::generate_direct(&[algo::P521]),
-            IdentityScheme::Rooted => Self::generate_rooted(policy::DEFAULT_ROOTS, policy::DEFAULT_SIGNING),
+            IdentityScheme::Rooted => match policy::defaults() {
+                Some(d) => Self::generate_rooted(d.roots(), d.signing()),
+                None => Err("every default identity algorithm is refused; set identity defaults"),
+            },
         }
         .expect("default algorithms are trusted")
     }
@@ -593,18 +656,38 @@ impl IdentityKeypair {
 
     /// [`recertify`](Self::recertify) with an explicit sequence.
     pub fn recertify_at(&self, seq: u64, signing: &[u32], generation: u32) -> Result<Self, &'static str> {
+        self.recertify_inner(seq, signing, generation, false)
+    }
+
+    /// [`recertify`](Self::recertify) after a compromise: the new
+    /// certificate revokes every older one, so signatures under them stop
+    /// verifying even where replaced certificates are otherwise accepted
+    /// (stored application signatures). A routine rotation or algorithm
+    /// migration uses `recertify`, and its old signatures stand.
+    pub fn recertify_revoking(&self, signing: &[u32], generation: u32) -> Result<Self, &'static str> {
+        let seq = self.signing.cert().ok_or("not a rooted identity")?.seq
+            .checked_add(1).ok_or("certificate sequence exhausted")?;
+        self.recertify_inner(seq, signing, generation, true)
+    }
+
+    fn recertify_inner(&self, seq: u64, signing: &[u32], generation: u32, revoke: bool) -> Result<Self, &'static str> {
         let c = self.signing.cert().ok_or("not a rooted identity")?;
         if c.retired {
             return Err("identity is retired");
         }
         let roots = self.certificate_roots(c)?;
         let falcon = if generation == self.generation() { self.signing.falcon().cloned() } else { None };
-        let signing = SigningKeypair::certify(&self.seed, &roots, signing, seq, generation, falcon)?;
+        // A revocation stays in every later certificate, so a node that
+        // missed the revoking one still learns it.
+        let revokes_below = if revoke { seq } else { c.revokes_below };
+        let signing =
+            SigningKeypair::certify(&self.seed, &roots, signing, seq, generation, falcon, &c.carried, revokes_below)?;
         Ok(Self {
             seed: self.seed.clone(),
             kem_generation: self.kem_generation,
             signing,
             kem: self.kem.clone(),
+            hqc: self.hqc.clone(),
         })
     }
 
@@ -633,6 +716,8 @@ impl IdentityKeypair {
         if let Some((algo, key)) = &old.blind_key {
             fields.push(Field::key(cert::field::BLIND_KEY, *algo, key));
         }
+        fields.extend(old.carried.iter().cloned());
+        fields.extend(revokes_below_field(old.revokes_below));
         fields.push(Field {
             ty: cert::field::RETIRED,
             flags: cert::FLAG_CRITICAL,
@@ -705,6 +790,18 @@ impl IdentityKeypair {
         self.kem_generation
     }
 
+    /// This identity's static key under `algo`, current generation. The
+    /// ML-KEM key is [`kem`](Self::kem); the others are derived on demand.
+    pub fn static_kem(&self, algo: KemAlgo) -> KemKeypair {
+        match algo {
+            KemAlgo::MlKem1024P521 => self.kem.clone(),
+            KemAlgo::Hqc256P521 => self
+                .hqc
+                .get_or_init(|| KemKeypair::derive_static_hqc(&self.seed, self.kem_generation))
+                .clone(),
+        }
+    }
+
     /// Serialize for persistence:
     ///
     /// ```text
@@ -755,7 +852,7 @@ impl IdentityKeypair {
         let mut r = crate::codec::Reader::new(data);
         let bad = |_| "identity key material truncated";
         if r.read_u8().map_err(bad)? != STORED_VERSION {
-            return Err("identity is not in the v3 format (wire v12 needs new identities and machine keys)");
+            return Err("identity key material is in a stored format this release doesn't read");
         }
         let kind = SigningAlgo::from_u8(r.read_u8().map_err(bad)?)?;
         let seed = Zeroizing::new(r.read_array::<32>().map_err(bad)?);
@@ -772,7 +869,7 @@ impl IdentityKeypair {
                 for _ in 0..n {
                     algos.push(r.read_u32().map_err(bad)?);
                 }
-                SigningKeypair::direct(&seed, &algos)?
+                SigningKeypair::direct(&seed, &algos, None)?
             }
             SigningAlgo::Rooted => {
                 let generation = r.read_u32().map_err(bad)?;
@@ -780,7 +877,17 @@ impl IdentityKeypair {
                 let falcon_sk = Zeroizing::new(r.read_bytes(falcon_len).map_err(bad)?);
                 let cert_len = r.read_u32().map_err(bad)? as usize;
                 let cert = Cert::parse(&r.read_bytes(cert_len).map_err(bad)?)?;
-                if !certs::verify_roots(&cert) {
+                // Our own file: the roots must derive from the seed (parse
+                // already tied them to the SID). Not checked against today's
+                // trust policy, so a distrusted root algorithm doesn't lock the
+                // owner out of recertifying.
+                for (a, pk) in &cert.roots {
+                    if derive_or_err(ROOT_LABEL, &seed, *a, &[])?.public() != *pk {
+                        return Err("stored certificate roots don't derive from the seed");
+                    }
+                }
+                let root_algos: Vec<u32> = cert.roots.iter().map(|(a, _)| *a).collect();
+                if !policy::check(&cert.root_refs(), &root_algos, &cert.signed_message(), cert.signatures()) {
                     return Err("stored certificate not signed by its roots");
                 }
                 let falcon = if falcon_len == 0 {
@@ -799,11 +906,25 @@ impl IdentityKeypair {
                     }))
                 };
                 let algos: Vec<u32> = cert.sign_keys.iter().map(|(a, _)| *a).collect();
-                let (keys, blind) = SigningKeypair::rooted_keys(&seed, &algos, generation, falcon)?;
-                if keys.publics() != cert.sign_keys || cert.blind_key.as_ref().map(|(_, k)| &k[..]) != Some(&blind.public()[..]) {
+                let (keys, blind) = SigningKeypair::rooted_keys(&seed, &algos, generation, falcon, None)?;
+                // A certificate without a P-521 blind key (a later release
+                // may move TNS to another scheme) still loads; it just has
+                // no P-521 blinding.
+                let blind_ok = match &cert.blind_key {
+                    Some((_, k)) => k[..] == blind.public()[..],
+                    None => true,
+                };
+                if keys.publics() != cert.sign_keys || !blind_ok {
                     return Err("identity keys no longer derive to the stored certificate");
                 }
-                SigningKeypair::rooted_from(Arc::new(cert), keys, blind, generation)
+                let has_blind = cert.blind_key.is_some();
+                let mut signing = SigningKeypair::rooted_from(Arc::new(cert), keys, blind, generation);
+                if !has_blind {
+                    if let Role::Rooted { blind, .. } = &mut signing.role {
+                        *blind = None;
+                    }
+                }
+                signing
             }
         };
         r.finish().map_err(|_| "trailing bytes after identity key material")?;
@@ -816,6 +937,7 @@ impl IdentityKeypair {
             kem_generation,
             signing,
             kem,
+            hqc: Default::default(),
         })
     }
 
@@ -823,8 +945,10 @@ impl IdentityKeypair {
         self.signing.algo()
     }
 
-    pub fn kem_algo(&self) -> KemAlgo {
-        KemAlgo::MlKem1024P521
+    /// The KEMs this identity can be reached under: every one this node
+    /// accepts, best first (static keys for each derive from the seed).
+    pub fn kem_algos(&self) -> Vec<KemAlgo> {
+        crate::suite::policy().kems().to_vec()
     }
 
     /// The identity scheme (machines report [`IdentityScheme::Rooted`]'s
@@ -869,8 +993,14 @@ impl Keypair {
     /// break. For tests and short-lived identities.
     pub fn generate_light_identity() -> Self {
         Self {
-            identity: IdentityKeypair::generate_rooted(&[algo::MLDSA87], policy::DEFAULT_SIGNING)
-                .expect("ML-DSA-87 roots are trusted"),
+            // One fast root: ML-DSA-87 unless refused, else the first root
+            // still trusted.
+            identity: {
+                let roots = policy::roots();
+                let root = if roots.contains(&algo::MLDSA87) { algo::MLDSA87 } else { roots[0] };
+                let signing = policy::defaults().map(|d| d.signing().to_vec()).unwrap_or_else(policy::signing);
+                IdentityKeypair::generate_rooted(&[root], &signing).expect("a trusted root and key")
+            },
         }
     }
 
@@ -878,7 +1008,12 @@ impl Keypair {
     /// ML-DSA-44 key, no backups, which a key used once never needs.
     pub fn generate_disposable() -> Self {
         Self {
-            identity: IdentityKeypair::generate_direct(&[algo::MLDSA44]).expect("ML-DSA-44 is trusted for direct use"),
+            // The first post-quantum direct algorithm not refused.
+            identity: IdentityKeypair::generate_direct(&[policy::direct()
+                .into_iter()
+                .find(|a| *a != algo::P521)
+                .unwrap_or(algo::MLDSA44)])
+            .expect("a post-quantum direct algorithm is trusted"),
         }
     }
 
@@ -1001,6 +1136,32 @@ pub fn check_signed(
     msg: &[u8],
     sig: &[u8],
 ) -> Verdict {
+    check_signed_inner(certs, signed_by, kind, signer, msg, sig, false)
+}
+
+/// [`check_signed`] for a signature checked after the fact (a stored
+/// application signature): a rooted signer's certificate may be one a newer
+/// certificate replaced, unless the identity revoked it (`revokes-below`).
+/// A retired certificate still signs nothing.
+pub fn check_signed_historic(
+    certs: &CertStore,
+    signed_by: SignedBy,
+    signer: &[u8],
+    msg: &[u8],
+    sig: &[u8],
+) -> Verdict {
+    check_signed_inner(certs, signed_by, None, signer, msg, sig, true)
+}
+
+fn check_signed_inner(
+    certs: &CertStore,
+    signed_by: SignedBy,
+    kind: Option<u8>,
+    signer: &[u8],
+    msg: &[u8],
+    sig: &[u8],
+    historic: bool,
+) -> Verdict {
     let Some(s) = Signer::parse(signer) else {
         return Verdict::Invalid;
     };
@@ -1021,11 +1182,11 @@ pub fn check_signed(
         }
     }
     let ok = match &s {
-        Signer::Bundle(b) => certs.check_signature(&b.revealed(), policy::trusted(b.kind), msg, sig),
-        Signer::Rooted(r) => match certs.lookup(r) {
+        Signer::Bundle(b) => certs.check_signature(&b.revealed(), &policy::trusted(b.kind), msg, sig),
+        Signer::Rooted(r) => match if historic { certs.lookup_historic(r) } else { certs.lookup(r) } {
             Lookup::Found(c) if c.retired => false,
-            Lookup::Found(c) => certs.check_signature(&c.sign_key_refs(), policy::SIGNING, msg, sig),
-            Lookup::Missing if certs.is_superseded(r) => false,
+            Lookup::Found(c) => certs.check_signature(&c.sign_key_refs(), &policy::signing(), msg, sig),
+            Lookup::Missing if certs.is_superseded(r) && !historic => false,
             Lookup::Missing => return Verdict::NeedCert(*r),
         },
     };
@@ -1195,6 +1356,34 @@ mod tests {
     }
 
     #[test]
+    fn reissue_keeps_fields_this_release_doesnt_know() {
+        let seed = [5u8; 32];
+        let roots: Vec<_> = policy::DEFAULT_ROOTS
+            .iter()
+            .map(|a| (*a, Arc::new(derive_or_err(ROOT_LABEL, &seed, *a, &[]).unwrap())))
+            .collect();
+        let future = vec![
+            Field { ty: 0x0999, flags: 0x10, value: vec![1, 2, 3] },
+            Field::key(cert::field::BLIND_KEY, 0x7f00_0001, &[7; 40]),
+        ];
+        let s = SigningKeypair::certify(&seed, &KeySet(roots), policy::DEFAULT_SIGNING, 0, 0, None, &future, 0).unwrap();
+        let id = IdentityKeypair::from_signing(Zeroizing::new(seed), s);
+        let mut carried = id.signing.cert().unwrap().carried.clone();
+        carried.sort_by(|a, b| (a.ty, &a.value).cmp(&(b.ty, &b.value)));
+        let mut want = future.clone();
+        want.sort_by(|a, b| (a.ty, &a.value).cmp(&(b.ty, &b.value)));
+        assert_eq!(carried, want);
+        // Key rotation and retirement both copy them.
+        let rotated = id.recertify(policy::DEFAULT_SIGNING, 1).unwrap();
+        assert_eq!(rotated.signing.cert().unwrap().carried.len(), 2);
+        let next = IdentityKeypair::generate_rooted(policy::DEFAULT_ROOTS, policy::DEFAULT_SIGNING).unwrap();
+        let retired = rotated.certify_successor(&next).unwrap();
+        assert_eq!(retired.signing.cert().unwrap().carried.len(), 2);
+        // And the stored form loads.
+        assert!(IdentityKeypair::from_bytes(&rotated.to_bytes()).is_ok());
+    }
+
+    #[test]
     fn stored_rooted_identity_requires_a_valid_certificate() {
         let identity = Keypair::generate_light_identity().identity;
         let mut bytes = identity.to_bytes();
@@ -1255,6 +1444,7 @@ mod tests {
             &descriptor.key.0,
             descriptor.record_type,
             descriptor.sequence,
+            &descriptor.ext,
             &descriptor.value,
             &descriptor.signer,
             descriptor.signer_algo,
@@ -1272,7 +1462,7 @@ mod tests {
         other.cert_id[0] ^= 1;
         assert!(matches!(
             crate::dht::verify_incoming_record(
-                &descriptor.key.0, descriptor.record_type, descriptor.sequence, &other.to_bytes(),
+                &descriptor.key.0, descriptor.record_type, descriptor.sequence, &descriptor.ext, &other.to_bytes(),
                 &descriptor.signer, descriptor.signer_algo, &descriptor.signer_pubkey, &descriptor.signature, certs,
             ),
             Err(Rejected::Invalid(_))
@@ -1396,6 +1586,24 @@ mod tests {
     }
 
     #[test]
+    fn a_machine_can_move_to_a_backup_key_without_a_new_peer_id() {
+        let seed = [5u8; 32];
+        let main = SigningKeypair::machine(&seed, None).unwrap();
+        let certs = CertStore::new();
+        let peer = |s: &SigningKeypair| match Signer::parse(&s.signer).unwrap() {
+            Signer::Bundle(b) => b.peer_id(),
+            _ => unreachable!(),
+        };
+        for backup in [algo::MLDSA87, algo::SLHDSA_SHAKE_128F] {
+            let moved = SigningKeypair::machine_using(&seed, None, &[backup]).unwrap();
+            assert_eq!(peer(&moved), peer(&main));
+            let sig = moved.sign(b"m");
+            // Nodes on today's trust lists accept it as is.
+            assert!(verify_signed(&certs, SignedBy::Peer(&peer(&main)), None, &moved.signer, b"m", &sig));
+        }
+    }
+
+    #[test]
     fn machine_derivation_is_frozen() {
         // Any change here changes every PeerId: an identity reset.
         let seed = Zeroizing::new([7u8; 32]);
@@ -1410,6 +1618,38 @@ mod tests {
             "4728b8cb883b05bab8ef2017400aef426148cb303177636d52d969055fa66427",
             "machine key derivation changed: every PeerId would change"
         );
+    }
+
+    /// Every seed-derived key, pinned. A library bump (pqcrypto, hqc-kem,
+    /// slh-dsa, p521) that changed a seed-to-key mapping would change SIDs,
+    /// or silently change keys peers hold, and lock owners out of their
+    /// certificates. Any failure here is an identity reset: don't update
+    /// the values, fix the derivation.
+    #[test]
+    fn identity_derivations_are_frozen() {
+        let digest = |b: &[u8]| hex(&tarnet_api::bundle::h("tarnet test kat", &[b]));
+        let seed = [9u8; 32];
+        let rooted = SigningKeypair::rooted_new(&seed, policy::DEFAULT_ROOTS, policy::DEFAULT_SIGNING, 0, 0).unwrap();
+        let cert = rooted.cert().unwrap().clone();
+        let sign: Vec<u8> = cert.sign_keys.iter().flat_map(|(a, k)| a.to_be_bytes().into_iter().chain(k.iter().copied())).collect();
+        let direct = SigningKeypair::direct(&seed, &[algo::P521], None).unwrap();
+        let got = [
+            hex(&cert.sid.0),
+            digest(&sign),
+            digest(&cert.blind_key.as_ref().unwrap().1),
+            hex(&direct.signer_id()),
+            digest(&KemKeypair::derive_static(&seed, 0).kem_pubkey_bytes()),
+            digest(&KemKeypair::derive_static_hqc(&seed, 0).kem_pubkey_bytes()),
+        ];
+        let want = [
+            "8b3b3a79273ba3850aee21359d2eb5cef9115dd3a5bd0fd22e8c2fbcd6ac3fa1", // rooted SID
+            "31a42972c3e46a00b22714a1e24e51f3f9e7e077cbd3e6264fa028235ef09c09", // everyday keys
+            "e9e1dfd72b05bc6fb1a5efb78b7282e268a669b449c151a916ae78a35641a818", // P-521 blind key
+            "2ea7523c3113430cc9dc94c37d22fced26aca9854dad0bb8bd8e532016ffb43c", // direct P-521 SID
+            "51dcbb0b26601e806581a3f60ea61ca587e2c832c8eaed33d43188ef2ffd7915", // static ML-KEM
+            "8111944384ab3712194b82d677abf242f27a89ba1e1d8347ccb03489e5f51e2c", // static HQC
+        ];
+        assert_eq!(got.map(|s| s.to_string()), want.map(String::from), "a frozen derivation changed");
     }
 
     fn hex(b: &[u8]) -> String {

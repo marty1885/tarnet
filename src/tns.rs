@@ -197,6 +197,7 @@ const TAG_ZONE: u8 = 1;
 const TAG_CONTENT_REF: u8 = 2;
 const TAG_TEXT: u8 = 3;
 const TAG_ALIAS: u8 = 4;
+// 5 is reserved (an old record kind); never reassign it.
 const TAG_INTRO_POINT: u8 = 6;
 const TAG_PEER: u8 = 7;
 const TAG_SERVICE: u8 = 8;
@@ -551,12 +552,8 @@ fn pool_seal_aad(namespace: &ServiceId, label: &str, pair: &[u8]) -> Vec<u8> {
     tns_dht_key(namespace, label).as_bytes().iter().chain(pair).copied().collect()
 }
 
-/// Seal plaintext under the name-derived key and the publisher's preferred
-/// pair. Returns `hash(u16) || cipher(u16) || salt(32) || aead`.
-pub(crate) fn seal(namespace: &ServiceId, label: &str, plaintext: &[u8]) -> Vec<u8> {
-    seal_with(crate::suite::policy().preferred(), namespace, label, plaintext)
-}
-
+/// Seal plaintext under the name-derived key and `suite`. Returns
+/// `hash(u16) || cipher(u16) || salt(32) || aead`.
 pub(crate) fn seal_with(suite: crate::suite::Choice, namespace: &ServiceId, label: &str, plaintext: &[u8]) -> Vec<u8> {
     use crate::suite::CipherOps as _;
     let pair = suite.to_bytes();
@@ -926,13 +923,21 @@ async fn fetch_records(node: &Node, zone: &ServiceId, label: &str) -> Vec<TnsRec
             stream::unfold(search, move |search| async move {
                 let mut search = search?;
                 while let Some(rec) = search.next().await {
-                    let certs = node.certs().clone();
-                    let zone = pk.clone();
-                    let label = label.to_string();
-                    let opened = crate::cpu::offload(move || {
-                        publication::open(&certs, &zone, &label, lane, rec.record())
-                    }).await;
-                    if let Some(o) = opened {
+                    let attempt = |rec: crate::dht::DhtRecord| {
+                        let certs = node.certs().clone();
+                        let zone = pk.clone();
+                        let label = label.to_string();
+                        crate::cpu::offload(move || publication::open_or_need(&certs, &zone, &label, lane, &rec))
+                    };
+                    let mut opened = attempt(rec.record().clone()).await;
+                    // Signed under a certificate we haven't seen (the owner
+                    // recertified): fetch it once, then try again.
+                    if let Err(Some(r)) = opened {
+                        if node.fetch_cert(r, None).await {
+                            opened = attempt(rec.record().clone()).await;
+                        }
+                    }
+                    if let Ok(o) = opened {
                         if o.sequence >= floor && o.expires > Instant::now() {
                             return Some(((o.records, o.sequence, o.expires), Some(search)));
                         }
@@ -1303,6 +1308,7 @@ async fn publish_label_snapshot(
     // The descriptor carries the certificate: once it is out, labels
     // published soon after need not repeat it.
     let descriptor = descriptor && !node.cert_recently_published(owner).await;
+    let replaced = if descriptor { node.replaced_certs(&owner.identity.service_id()).await } else { Vec::new() };
     let ttl = node.record_ttl();
     // Mining and private signing do not block the async executor. Bound the
     // job to one label's four candidates; the zone map stays local.
@@ -1312,7 +1318,7 @@ async fn publish_label_snapshot(
         tokio::task::spawn_blocking(move || -> Result<Vec<crate::dht::VerifiedRecord>> {
             let mut records = Vec::new();
             if descriptor {
-                records.extend(crate::dht::VerifiedRecord::new_zone_key(&signer, sequence, ttl));
+                records.extend(crate::dht::VerifiedRecord::new_zone_descriptors(&signer, sequence, ttl, &replaced));
             }
             for lane in 0..publication::LANES {
                 records.push(publication::build(&signer, &label, lane, sequence, &set, ttl)?);
@@ -1346,7 +1352,8 @@ pub(crate) async fn refresh_zone_except(node: &Node, zone_keypair: &Keypair, ski
     // out there is fresh. A throwaway's is small and always refreshed.
     let mut result = Ok(());
     if !node.cert_recently_published(zone_keypair).await {
-        let descriptor = crate::dht::VerifiedRecord::new_zone_key(zone_keypair, sequence, node.record_ttl());
+        let replaced = node.replaced_certs(&sid).await;
+        let descriptor = crate::dht::VerifiedRecord::new_zone_descriptors(zone_keypair, sequence, node.record_ttl(), &replaced);
         result = node.dht_publish_tns_batch(&sid, descriptor).await;
         if result.is_ok() {
             node.note_cert_published(zone_keypair).await;
@@ -1859,7 +1866,7 @@ mod tests {
             TnsRecord::Identity(ServiceId::from_signing_pubkey(&[1; 32])),
             TnsRecord::Identity(ServiceId::from_signing_pubkey(&[2; 32])),
         ];
-        let blob = seal(&zone, label, &serialize_record_set(&records));
+        let blob = seal_with(crate::suite::policy().preferred(), &zone, label, &serialize_record_set(&records));
         let decrypted = deserialize_record_set(&unseal(&zone, label, &blob).unwrap()).unwrap();
         assert_eq!(decrypted, records);
     }
@@ -1929,6 +1936,7 @@ mod tests {
                 let expires = crate::dht::expires_in(Duration::from_secs(600));
                 // Build a ZoneKey at the victim's descriptor key, signed by junk_kp.
                 let rec = crate::dht::DhtRecord {
+                    ext: Default::default(),
                     key: descriptor_key,
                     record_type: RecordType::ZoneKey,
                     sequence: seq,
@@ -1942,6 +1950,7 @@ mod tests {
                         descriptor_key.as_bytes(),
                         RecordType::ZoneKey,
                         seq,
+                        &Default::default(),
                         &value,
                     )),
                 };
@@ -2007,7 +2016,7 @@ mod tests {
         let records = vec![TnsRecord::Identity(ServiceId::from_signing_pubkey(
             &[1; 32],
         ))];
-        let blob = seal(&zone, label, &serialize_record_set(&records));
+        let blob = seal_with(crate::suite::policy().preferred(), &zone, label, &serialize_record_set(&records));
         assert!(unseal(&wrong_zone, label, &blob).is_err());
     }
 
@@ -2017,7 +2026,7 @@ mod tests {
         let records = vec![TnsRecord::Identity(ServiceId::from_signing_pubkey(
             &[1; 32],
         ))];
-        let blob = seal(&zone, "www", &serialize_record_set(&records));
+        let blob = seal_with(crate::suite::policy().preferred(), &zone, "www", &serialize_record_set(&records));
         assert!(unseal(&zone, "mail", &blob).is_err());
     }
 

@@ -328,13 +328,15 @@ enum IdentityCommand {
         #[arg(long, default_value_t = 1)]
         outbound_hops: u8,
         /// Root algorithms, comma-separated: they sign the identity's
-        /// certificate and its address commits to them. Default:
-        /// slh-dsa-shake-256s,ml-dsa-87 (two families: either can break).
-        /// Also: slh-dsa-sha2-256s.
+        /// certificate and its address commits to them. Default: the
+        /// daemon's identity.default_roots (slh-dsa-shake-256s,ml-dsa-87
+        /// unless configured; two families, so either can break). Also:
+        /// slh-dsa-sha2-256s.
         #[arg(long, value_delimiter = ',')]
         roots: Vec<String>,
         /// Everyday signing algorithms, comma-separated; every one signs.
-        /// Default: ml-dsa-65. Also: ml-dsa-87, falcon-512.
+        /// Default: the daemon's identity.default_signing (ml-dsa-65 unless
+        /// configured). Also: ml-dsa-87, falcon-512.
         #[arg(long, value_delimiter = ',')]
         signing: Vec<String>,
     },
@@ -721,12 +723,13 @@ async fn cmd_identity(cli: &Cli, cmd: &IdentityCommand) {
                 if identities.is_empty() {
                     println!("No identities.");
                 } else {
-                    for (label, sid, privacy, hops, scheme, signing, kem) in &identities {
+                    for (label, sid, privacy, hops, scheme, signing, kems) in &identities {
+                        let kem = kems.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(", ");
                         println!("{}", label);
                         println!("  ServiceId:     {}", sid);
                         println!("  Scheme:        {}", scheme);
                         println!("  Signing:       {}", signing);
-                        println!("  KEM:           {}", kem);
+                        println!("  KEMs:          {}", kem);
                         println!("  Privacy:       {:?}", privacy);
                         println!("  Outbound hops: {}", hops);
                     }

@@ -83,8 +83,13 @@ pub const REKEY_INTERVAL: u64 = 65536;
 /// Handshake deadline floor. A handshake fails after this long without
 /// receiving anything from the peer; see [`handshake_deadline`].
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Approximate total size of a handshake, for scaling its deadline to slow links.
-const HANDSHAKE_BYTES: u64 = 6 * 1024;
+/// Size of the largest handshake message to allow for when scaling the
+/// deadline to slow links. The deadline restarts on each whole message, so
+/// it must cover the largest one a peer may send, not today's (~6 KB): a
+/// later release's handshake may carry an HQC ciphertext and an SLH-DSA
+/// machine signature (tens of KB), and nodes deployed now must not time it
+/// out. Matches the handshake receive buffer's limit.
+const HANDSHAKE_BYTES: u64 = 64 * 1024;
 /// A handshake that keeps trickling bytes is still cut off after this many
 /// deadlines, so a peer can't hold a handshake slot open forever.
 const HANDSHAKE_HARD_CAP_FACTOR: u32 = 10;
@@ -505,9 +510,17 @@ struct PendingRekey {
     sent_at: std::time::Instant,
 }
 
-/// How long the initiator waits for a rekey reply before resending the request.
-/// Rekey and its reply are ordinary link messages and may be lost.
+/// Shortest wait for a rekey reply before resending the request. Rekey and
+/// its reply are ordinary link messages and may be lost. The wait grows
+/// with the time the request and its reply take on the link
+/// ([`PeerLink::rekey_retry_interval`]): a post-quantum rekey is tens of KB,
+/// tens of seconds on a slow radio, and resending every second would queue
+/// copies faster than they leave.
 pub const REKEY_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Room assumed for a rekey reply beyond the request's own size (the KEM
+/// ciphertext: HQC's is about 14.5 KB).
+const REKEY_REPLY_ALLOWANCE: u64 = 16 * 1024;
 
 /// New rekey requests a peer may have answered in a burst, and per second
 /// after it. Each costs us an encapsulation and a signature; an honest peer
@@ -550,9 +563,14 @@ fn rekey_tag(kem_pubkey: &[u8]) -> [u8; 32] {
     tarnet_api::bundle::h("tarnet rekey request", &[kem_pubkey])
 }
 
-/// The responder's key confirmation (message 4).
-fn compute_confirm_hash(hash: HashId, session: &[u8; 32]) -> [u8; 32] {
-    hash.hash("tarnet link v3 confirm", &[session])
+/// The responder's key confirmation (message 4): a MAC over the final
+/// transcript under a key derived for it alone, so the session secret never
+/// appears in the clear (not even hashed).
+fn compute_confirm_hash(hash: HashId, session: &[u8; 32], th3: &[u8; 32]) -> [u8; 32] {
+    let key = hash.kdf("tarnet link v4 confirm key", &[session]);
+    let mut out = [0u8; 32];
+    hash.mac_into(&key, "tarnet link v4 confirm responder", &[th3], &mut out);
+    out
 }
 
 fn len32(x: &[u8]) -> [u8; 4] {
@@ -623,9 +641,9 @@ impl HandshakeKeys {
     /// handshake key.
     fn seal(&self, key: &[u8; 32], th: &[u8; 32], side: &Sealed) -> Vec<u8> {
         let mut plain = Zeroizing::new(Vec::with_capacity(4 + side.bundle.len() + side.sig.len() + side.ext.len()));
-        plain.extend_from_slice(&(side.bundle.len() as u16).to_be_bytes());
+        crate::codec::write_len(&mut plain, side.bundle.len());
         plain.extend_from_slice(&side.bundle);
-        plain.extend_from_slice(&(side.sig.len() as u16).to_be_bytes());
+        crate::codec::write_len(&mut plain, side.sig.len());
         plain.extend_from_slice(&side.sig);
         plain.extend_from_slice(&side.ext);
         self.suite.cipher.seal(key, &ZERO_NONCE, th, &plain)
@@ -639,9 +657,9 @@ impl HandshakeKeys {
                 .ok_or_else(|| Error::Crypto("handshake identity failed to decrypt".into()))?,
         );
         let mut r = crate::codec::Reader::new(&plain);
-        let len = r.read_u16()? as usize;
+        let len = r.read_len()?;
         let bundle = r.read_bytes(len)?;
-        let len = r.read_u16()? as usize;
+        let len = r.read_len()?;
         let sig = r.read_bytes(len)?;
         let start = r.pos;
         r.read_ext(&[])?;
@@ -1107,7 +1125,7 @@ impl PeerLink {
         // the handshake — the confirm may have been lost or overtaken.
         let mut crypto = crypto;
         let mut early_frames = std::collections::VecDeque::new();
-        let expected_peer_confirm = compute_confirm_hash(suite.hash, &session);
+        let expected_peer_confirm = compute_confirm_hash(suite.hash, &session, &th3);
         loop {
             let raw = io.recv_raw().await?;
             if raw.len() >= SEQ_SIZE + TAG_SIZE {
@@ -1232,12 +1250,16 @@ impl PeerLink {
                 (Some(_), None) => return Err(Error::Wire("second Hello without the retry it follows".into())),
                 (None, None) => {}
             }
-            if let Some(kem) = policy.accept_kem(hello.kem_algo) {
-                break (hello, wire.payload, kem);
-            }
+            // Use the share only if it is under our first choice from the
+            // initiator's offer. Accepting any KEM we merely accept would let
+            // an unauthenticated peer make us run the costly one (HQC: a
+            // 7.3 KB share in, a 14.5 KB ciphertext out) whenever it likes.
             let asked = policy
                 .choose_kem(&hello.offer)
                 .ok_or_else(|| Error::Wire("initiator offers no KEM we accept".into()))?;
+            if hello.kem_algo == asked.as_u8() {
+                break (hello, wire.payload, asked);
+            }
             retry = Some((hello.kem_algo, asked));
             io.send(HandshakeRetry::new(asked.as_u8()).to_wire().encode()).await?;
         };
@@ -1289,7 +1311,7 @@ impl PeerLink {
         let crypto = LinkCrypto::derive(suite, &session, false).with_chain(&session, th3, &hello.nonce, &nonce);
 
         let our_confirm = HandshakeConfirmMsg {
-            confirm_hash: compute_confirm_hash(suite.hash, &session),
+            confirm_hash: compute_confirm_hash(suite.hash, &session, &th3),
         }
         .to_wire()
         .encode();
@@ -2016,6 +2038,11 @@ impl PeerLink {
         self.negotiated_version
     }
 
+    /// The KEM this link rekeys under (the one its handshake used).
+    pub fn kem_algo(&self) -> KemAlgo {
+        self.rekey_kem_algo
+    }
+
     /// Check if a re-key is warranted based on traffic in either direction,
     /// or one is still waiting for its reply.
     pub async fn needs_rekey(&self) -> bool {
@@ -2053,7 +2080,7 @@ impl PeerLink {
                 }
             }
             if let Some(pending) = self.pending_rekey.lock().await.as_ref() {
-                let at = pending.sent_at + REKEY_RETRY_INTERVAL;
+                let at = pending.sent_at + self.rekey_retry_interval(pending.request.len());
                 retry_at = Some(retry_at.map_or(at, |old| old.min(at)));
             }
             // Quiet links still rekey when their keys turn an hour old.
@@ -2073,6 +2100,13 @@ impl PeerLink {
                 } => {}
             }
         }
+    }
+
+    /// How long to wait for a rekey reply: three times the airtime of the
+    /// request and its reply, at least [`REKEY_RETRY_INTERVAL`].
+    fn rekey_retry_interval(&self, request_len: usize) -> Duration {
+        let both = 2 * request_len as u64 + REKEY_REPLY_ALLOWANCE;
+        REKEY_RETRY_INTERVAL.max(self.tx_time(both) * 3)
     }
 
     /// Begin an in-band rekey by sending our ephemeral KEM public key, or
@@ -2101,7 +2135,7 @@ impl PeerLink {
 
         let mut pending = self.pending_rekey.lock().await;
         if let Some(p) = pending.as_mut() {
-            if p.sent_at.elapsed() < REKEY_RETRY_INTERVAL {
+            if p.sent_at.elapsed() < self.rekey_retry_interval(p.request.len()) {
                 return Ok(());
             }
             p.sent_at = std::time::Instant::now();
@@ -2118,6 +2152,7 @@ impl PeerLink {
             (c.epoch + 1, c.link_nonces)
         };
         let mut rekey_msg = RekeyMsg {
+            ext: Default::default(),
             epoch,
             kem_algo: self.rekey_kem_algo.as_u8(),
             kem_pubkey: eph_kem.kem_pubkey_bytes(),
@@ -2217,6 +2252,7 @@ impl PeerLink {
             let kem_ss = Zeroizing::new(kem_ss);
 
             let mut reply = RekeyMsg {
+                ext: Default::default(),
                 epoch: peer_rekey.epoch,
                 kem_algo: self.rekey_kem_algo.as_u8(),
                 kem_pubkey: Vec::new(),
@@ -3487,10 +3523,10 @@ mod tests {
     #[test]
     fn confirm_hash_depends_on_hash_and_session() {
         let secret = [99u8; 32];
-        let h = compute_confirm_hash(HashId::Blake3, &secret);
-        assert_eq!(h, compute_confirm_hash(HashId::Blake3, &secret));
-        assert_ne!(h, compute_confirm_hash(HashId::Shake256, &secret));
-        assert_ne!(h, compute_confirm_hash(HashId::Blake3, &[0u8; 32]));
+        let h = compute_confirm_hash(HashId::Blake3, &secret, &[1; 32]);
+        assert_eq!(h, compute_confirm_hash(HashId::Blake3, &secret, &[1; 32]));
+        assert_ne!(h, compute_confirm_hash(HashId::Shake256, &secret, &[1; 32]));
+        assert_ne!(h, compute_confirm_hash(HashId::Blake3, &[0u8; 32], &[1; 32]));
     }
 
     fn policy(refuse: &[&str]) -> SuitePolicy {
@@ -3522,9 +3558,10 @@ mod tests {
         }
     }
 
-    /// KEMs: the initiator's share is used when the responder takes it;
-    /// otherwise one retry moves both to the responder's first choice from
-    /// the initiator's offer. Every handshake message fits `HS_BUF`, HQC's
+    /// KEMs: the initiator's share is used when it is under the responder's
+    /// first choice from the initiator's offer; otherwise one retry moves
+    /// both to that choice (a peer can't make the responder run a KEM it
+    /// merely accepts). Every handshake message fits `HS_BUF`, HQC's
     /// included.
     #[tokio::test]
     async fn handshake_negotiates_the_kem_with_at_most_one_retry() {
@@ -3533,7 +3570,7 @@ mod tests {
         let cases = [
             // (initiator, responder, agreed KEM, retried)
             (ranked(vec![MlKem, Hqc]), ranked(vec![MlKem, Hqc]), MlKem, false),
-            (ranked(vec![Hqc, MlKem]), ranked(vec![MlKem, Hqc]), Hqc, false),
+            (ranked(vec![Hqc, MlKem]), ranked(vec![MlKem, Hqc]), MlKem, true),
             (ranked(vec![MlKem, Hqc]), ranked(vec![Hqc]), Hqc, true),
             (ranked(vec![Hqc, MlKem]), ranked(vec![MlKem]), MlKem, true),
         ];

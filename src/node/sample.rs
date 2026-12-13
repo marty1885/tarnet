@@ -101,7 +101,11 @@ impl Node {
     pub(super) async fn handle_sample_walk(&self, from: PeerId, payload: &[u8]) -> Result<()> {
         let msg = SampleWalkMsg::from_bytes(payload)?;
         let Some((next, steps)) = self.walk_from_here(msg.steps.min(MAX_STEPS)).await else {
-            // The walk ends here. A client-only node is no relay.
+            // The walk ends here, so this node consumes the extensions.
+            if msg.ext.unknown_critical(&[]).is_some() {
+                return Ok(());
+            }
+            // A client-only node is no relay.
             let sample = if self.is_client_only() {
                 None
             } else {
@@ -112,6 +116,7 @@ impl Node {
                 })
             };
             let result = SampleResultMsg {
+                ext: Default::default(),
                 token: msg.token,
                 sample,
             };
@@ -129,7 +134,7 @@ impl Node {
         if self.sampling.forwarded.lock().await.try_insert(token, forwarded).is_err() {
             return Ok(());
         }
-        let walk = SampleWalkMsg { token, steps };
+        let walk = SampleWalkMsg { token, steps, ext: msg.ext };
         self.send_to_peer_deferred(&next, &walk.to_wire().encode())
             .await
     }
@@ -139,6 +144,12 @@ impl Node {
         {
             let mut waiters = self.sampling.waiters.lock().await;
             if waiters.get(&msg.token).is_some_and(|w| w.first_hop == from) {
+                // Ours: relays passed extensions they didn't recognise; we
+                // refuse an unknown critical one (a bad answer, not ours to
+                // guess at).
+                if msg.ext.unknown_critical(&[]).is_some() {
+                    return Ok(());
+                }
                 let w = waiters.remove(&msg.token).expect("checked");
                 let _ = w.tx.send(msg.sample);
                 return Ok(());
@@ -168,6 +179,7 @@ impl Node {
             s
         });
         let result = SampleResultMsg {
+            ext: msg.ext,
             token: fwd.prev_token,
             sample,
         };
@@ -187,7 +199,7 @@ impl Node {
             .lock()
             .await
             .insert(token, Waiter { first_hop, tx });
-        let walk = SampleWalkMsg { token, steps };
+        let walk = SampleWalkMsg { token, steps, ext: Default::default() };
         if self
             .send_to_peer_deferred(&first_hop, &walk.to_wire().encode())
             .await

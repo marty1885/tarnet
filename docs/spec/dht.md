@@ -119,13 +119,13 @@ Messages:
 ```
 DhtPut         (0x0200)  walk_header || record
 DhtGet         (0x0201)  walk_header || key(64) || query_token(32)
-DhtGetResponse (0x0202)  query_token(32) || key(64) || count(u16) || records
+DhtGetResponse (0x0202)  query_token(32) || key(64) || count(u16) || records || ext   (v13; ext passed on unchanged)
 DhtWatch       (0x0203)  walk_header || key(64) || query_token(32) || expiration_secs(u32)
 DhtWatchNotify (0x0204)  query_token(32) || record                               (DhtPut minus the walk header)
 DhtNeighbor    (0x0205)  dht_version(u8) || flags(u8)   bit0 STORES, bit1 NO_TRANSIT; sent on link-up by relay-only and leaf nodes
-DhtGetCancel   (0x0206)  key(64) || query_token(32)
-CertRequest    (0x0600)  sid(32) || cert_id(32) || offset(u32)
-CertChunk      (0x0601)  sid(32) || cert_id(32) || total(u32) || offset(u32) || data   (up to 16 KiB; nodes send 4 KiB)
+DhtGetCancel   (0x0206)  key(64) || query_token(32) || ext   (v13; ext passed on unchanged)
+CertRequest    (0x0600)  sid(32) || cert_id(32) || offset(u32) || ext   (v13)
+CertChunk      (0x0601)  sid(32) || cert_id(32) || total(u32) || offset(u32) || ext || data   (v13; readers take any chunk a message holds; nodes send 4 KiB)
 ```
 
 `CertRequest`/`CertChunk` fetch a certificate from a neighbour, piece by
@@ -137,10 +137,19 @@ carries the certificate. A neighbour serves any certificate it holds, at most
 10 s, so a certificate crosses links down to about 400 B/s. Circuits carry
 the same exchange as relay commands `CertRequest`/`CertData` (0x19/0x1A).
 
-`record` is the unchanged signed record encoding: `key(64) || record_type(u8) ||
-sequence(u64) || signer(32) || ttl(u32) || value_len(u16) || value ||
-sig_len(u16) || signature || signer_algo(u8) || pk_len(u16) || signer_pubkey`.
+`record` is the signed record encoding: `key(64) || record_type(u8) ||
+sequence(u64) || signer(32) || ttl(u32) || ext || value_len(u32) || value ||
+sig_len(u32) || signature || signer_algo(u8) || pk_len(u32) || signer_pubkey`.
 `ttl` is the lifetime left, in seconds; it is not signed (see below).
+`ext` (wire v13) is an extension block inside the signature, stored and
+served as received, so record-level fields (a signed expiry, a second
+signer) can be added without a new signature label. Walk hops pass a
+record with a critical entry they don't know; the node that stores or uses
+it refuses it. Walk flag bits a node doesn't know are passed on unchanged.
+Every node a walk visits acts on its header, so each refuses an unknown
+critical entry in the walk header's own ext. Unsigned `Content` records
+carry no ext (nothing would authenticate it). A node that remembers a TNS
+candidate as checked keys the memo on the record's ext too.
 Wire v10 replaces `signer_algo || pk_len || signer_pubkey` and the signature
 with an identity v2 key bundle and a policy signature; see [identity v2](identity.md).
 
@@ -160,7 +169,8 @@ neighbour cannot tell from a walking message whether the sender started it".
 They learn which keys it publishes and looks up, not what is in them.
 
 Unknown record types are signature-checked generically (signer key, algorithm,
-signature over `"tarnet dht record v1" || key || type || sequence || value`) and kept newest-per-signer
+signature over `"tarnet dht record v2" || key || type || sequence || ext ||
+value_len(u32) || value`) and kept newest-per-signer
 under the usual per-key and global caps, so future record types pass through
 older storing nodes. Only `Content` is unsigned, and it is self-certifying
 instead (below).
@@ -176,11 +186,12 @@ older nodes then refuse it, which costs only replication.
 ### Content: content-hash keys
 
 Unsigned content uses content-hash keys, as Freenet's CHKs do. The plaintext
-is encrypted under a key derived from it (`enc_key = BLAKE3-derive("tarnet
-content v2 encryption key", plaintext)`, with a nonce derived from `enc_key`),
-giving a blob that is a pure function of the plaintext. The reader's 64-byte
-**handle** is `enc_key(32) || chk(32)`, where `chk = BLAKE3(blob)`, and the DHT
-key is `H64("tarnet content key v2" || chk)`.
+is encrypted under a key derived from it, giving a blob that is a pure
+function of the plaintext. The reader's 64-byte **handle** is
+`enc_key(32) || chk(32)`, and the DHT key is derived from `chk`. Wire v13
+names the hashes and cipher in the blob and derives `enc_key` and `chk`
+under two unrelated hashes; see "Content, wire v13" below. (v12 used BLAKE3
+for both.)
 
 A storing node sees only the blob, but recomputes its key from it, and drops a
 content record stored anywhere else. Exactly one blob is valid per key, so
@@ -196,13 +207,15 @@ record's identity or version.
 
 `SignedContent` at a content key wraps the same blob, encrypted under the DHT
 key and signed; different signers keep separate records.
+Resource-pool claims are `SignedContent` records at a pool label's location,
+signed by a disposable key; see [pool](pool.md).
 
 **Wire v13** changes content and signed values ([agility](agility.md),
 "Stored objects"):
 
 ```
 blob    = hash(u16) || cipher(u16) || cipher.aead(enc_key, 0, hash || cipher, plaintext)
-enc_key = hash("tarnet content v3 key", plaintext, 32)
+enc_key = hash("tarnet content v4 key", hash || cipher || plaintext, 32)
 chk     = H("tarnet content chk v3", blob, 32)
 handle  = enc_key(32) || chk(32)
 key     = H("tarnet content key v3", chk, 64)
@@ -223,6 +236,9 @@ lifetime instead:
 * A record arriving with the sequence already held (a republish, or anyone
   replaying it) changes nothing: the copy held keeps its deadline. Only a
   higher sequence, which only the owner can sign, brings a new lifetime.
+  If the same type, value and extensions arrive under a different valid
+  signature (the owner re-signed under a new certificate, which keeps the
+  sequence), the node takes the new signature and keeps the deadline.
 * A record that expired at a node is not stored there again unless its
   sequence is higher. The node remembers this for the TTL cap after the
   latest such expiry, the longest any copy could claim to live, in a table
@@ -278,7 +294,17 @@ TNS uses an identity-signed `ZoneKey` descriptor (type 4), containing a fixed
 protocol marker for a direct identity or the certificate for a rooted one
 (inline when the record fits in one message, else a certificate pointer;
 see [TNS](tns.md), "Identity key discovery"),
-and independent encrypted `TnsLabel` candidates (type 5). Legacy zone roots (type 3) are rejected. A label has four separately
+and independent encrypted `TnsLabel` candidates (type 5). Legacy zone roots (type 3) are rejected.
+A rooted identity also publishes, with its descriptor, a `CertArchive`
+record (type 6) for each certificate it replaced (its newest 8), so
+signatures made under them can still be checked ([identity](identity.md),
+"Replaced certificates"). It lives at
+`H64("tarnet replaced cert v1", sid || cert_id)`, which storage nodes check
+against the signer's SID and the certificate the value names (inline, or a
+certificate pointer to `Content` chunks; an inline certificate must be the
+signer's own). A storage node holds at most 8 per signer; it is signed by the identity
+under its current certificate, mutable by sequence like the descriptor,
+and capped at the TNS lifetime. A label has four separately
 addressed lanes and the TTL its publisher chose (10 minutes by default, 1 minute to 6 hours). Its outer sequence is zero and its signer
 slot identifies immutable ciphertext, not an identity. The admission gate checks
 the blinded ECC key's location, candidate digest, size-weighted hash puzzle,

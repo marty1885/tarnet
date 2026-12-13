@@ -28,6 +28,15 @@ impl<'a> Reader<'a> {
         Ok(ext)
     }
 
+    /// An extension block decoded without enforcing criticality (forwarders
+    /// and storage); see [`Ext::decode_lenient`](tarnet_api::ext::Ext::decode_lenient).
+    pub(crate) fn read_ext_lenient(&mut self) -> Result<tarnet_api::ext::Ext> {
+        let (ext, rest) = tarnet_api::ext::Ext::decode_lenient(&self.data[self.pos..])
+            .map_err(|e| Error::Wire(e.to_string()))?;
+        self.pos = self.data.len() - rest.len();
+        Ok(ext)
+    }
+
     /// A hash and cipher offer (`docs/spec/agility.md`, "Live exchanges").
     pub(crate) fn read_offer(&mut self) -> Result<tarnet_api::suite::Offer> {
         let (offer, rest) = tarnet_api::suite::Offer::decode(&self.data[self.pos..])
@@ -104,6 +113,16 @@ impl<'a> Reader<'a> {
         Ok(v)
     }
 
+    /// A length prefix for a variable-size field: `u32`, at most one
+    /// message's payload ([`crate::wire::MAX_PAYLOAD`]).
+    pub(crate) fn read_len(&mut self) -> Result<usize> {
+        let n = self.read_u32()? as usize;
+        if n > crate::wire::MAX_PAYLOAD {
+            return Err(Error::Wire(format!("field length {n} exceeds a message")));
+        }
+        Ok(n)
+    }
+
     pub(crate) fn read_rest(&mut self) -> Vec<u8> {
         let v = self.data[self.pos..].to_vec();
         self.pos = self.data.len();
@@ -122,12 +141,19 @@ impl Reader<'_> {
     }
 }
 
-/// Write a peer list as [`Reader::read_peers`] reads it. Senders build lists
-/// within `max`; a longer one is a bug, and is cut to `max` rather than
-/// sent for the next hop to refuse.
-pub(crate) fn write_peers(buf: &mut Vec<u8>, peers: &[PeerId], max: usize) {
-    debug_assert!(peers.len() <= max, "peer list of {} over {}", peers.len(), max);
-    let peers = &peers[..peers.len().min(max).min(u8::MAX as usize)];
+/// Write a peer list as [`Reader::read_peers`] reads it, losslessly (up
+/// to the u8 count). Writer limits belong where lists are built, not here: a
+/// node that decodes and re-encodes a message (a forwarder, or a verifier
+/// rebuilding signed bytes) must reproduce what a newer node sent, even if
+/// its list is longer than this release would build.
+/// Write a variable-size field's length prefix (`u32`; see
+/// [`Reader::read_len`]).
+pub(crate) fn write_len(buf: &mut Vec<u8>, n: usize) {
+    buf.extend_from_slice(&(n as u32).to_be_bytes());
+}
+
+pub(crate) fn write_peers(buf: &mut Vec<u8>, peers: &[PeerId]) {
+    let peers = &peers[..peers.len().min(u8::MAX as usize)];
     buf.push(peers.len() as u8);
     for p in peers {
         buf.extend_from_slice(p.as_bytes());

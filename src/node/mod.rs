@@ -72,6 +72,9 @@ fn jittered_interval(period: Duration) -> tokio::time::Interval {
     interval
 }
 const DHT_EXPIRY_INTERVAL: Duration = Duration::from_secs(60);
+/// How often changed certificate floors are written to state.db. A crash
+/// loses at most this much; the network re-teaches anything newer.
+const CERT_FLOOR_SAVE_INTERVAL: Duration = Duration::from_secs(60);
 /// How often a node republishes the (non-hello) records it published itself.
 /// Owners republishing is what keeps DHT records alive.
 const OWN_RECORD_REPUBLISH_INTERVAL: Duration = Duration::from_secs(1800);
@@ -309,6 +312,13 @@ pub struct CircuitState {
     /// Pending circuit extensions: circuit_id → oneshot sender for CircuitCreated.
     /// Used to wake the telescoping build when a hop confirms.
     pub pending_extends: Arc<Mutex<HashMap<u32, oneshot::Sender<Vec<u8>>>>>,
+    /// Waypoints a layer setup failed at, and how many candidate pairs to
+    /// skip next time: a waypoint whose policy changed since its hello
+    /// refuses the pair we picked, and the next build tries another.
+    pub suite_fallback: Arc<std::sync::Mutex<crate::bounded::BoundedMap<PeerId, usize>>>,
+    /// The same for tunnel key exchanges: how many KEMs to skip toward a
+    /// destination that left one unanswered.
+    pub tunnel_kem_fallback: Arc<std::sync::Mutex<crate::bounded::BoundedMap<PeerId, usize>>>,
     /// Expected peer for an initial CircuitCreated response (before hop keys exist).
     pub pending_create_peers: Arc<Mutex<HashMap<u32, PeerId>>>,
     /// Pending relay extends: outbound_circuit_id → (inbound_from, inbound_circuit_id).
@@ -378,6 +388,17 @@ impl CircuitState {
             table: Arc::new(Mutex::new(CircuitTable::new())),
             outbound: Arc::new(Mutex::new(HashMap::new())),
             pending_extends: Arc::new(Mutex::new(HashMap::new())),
+            // Short: anyone on the path can fake a failure, and that
+            // must not pin a waypoint or destination to a non-preferred
+            // choice for long. A real refusal costs one failed try per period.
+            suite_fallback: Arc::new(std::sync::Mutex::new(crate::bounded::BoundedMap::new(
+                4096,
+                Duration::from_secs(30 * 60),
+            ))),
+            tunnel_kem_fallback: Arc::new(std::sync::Mutex::new(crate::bounded::BoundedMap::new(
+                4096,
+                Duration::from_secs(10 * 60),
+            ))),
             pending_create_peers: Arc::new(Mutex::new(HashMap::new())),
             relay_extend_pending: Arc::new(Mutex::new(crate::bounded::BoundedMap::new(
                 circuit::MAX_PENDING_LEGS,
@@ -902,18 +923,79 @@ impl Drop for PeerLanes {
     }
 }
 
-/// Restore a Keypair from persisted identity data. Anything but valid v2
-/// key material is fatal: an identity never comes back weaker or as someone
-/// else.
-fn restore_keypair_from_persisted(entry: &crate::state::PersistedIdentity) -> Keypair {
-    match Keypair::from_full_bytes(&entry.signing_key_material) {
-        Ok(kp) => kp,
-        Err(e) => panic!(
-            "identity '{}' can't be loaded: {e}. Identities from before wire v10 \
-             must be recreated: remove the daemon's state.db (its identities and \
-             TNS labels are lost).",
+/// Restore a Keypair from persisted identity data. An identity never comes
+/// back weaker or as someone else: material that doesn't load exactly is
+/// refused. Loading doesn't apply today's trust lists (see
+/// `IdentityKeypair::from_bytes`), so this fails only on corrupt or foreign
+/// material, or a library that changed a frozen derivation.
+fn restore_keypair_from_persisted(entry: &crate::state::PersistedIdentity) -> Result<Keypair> {
+    Keypair::from_full_bytes(&entry.signing_key_material)
+        .map_err(|e| Error::Protocol(format!("identity '{}' can't be loaded: {e}", entry.label)))
+}
+
+/// A rooted identity none of whose everyday keys this node still trusts
+/// (an algorithm refused after a break) moves to the creation defaults'
+/// everyday algorithms: a new certificate under the same roots, so the SID
+/// and every address stay. Saved before use; the new certificate reaches
+/// the network with the identity's next publication.
+fn recertify_if_refused(
+    kp: Keypair,
+    entry: &crate::state::PersistedIdentity,
+    db: Option<&StateDb>,
+    defaults: &crate::identity::policy::RootedDefaults,
+) -> Keypair {
+    recertify_unless_trusted(kp, entry, db, defaults, &crate::identity::policy::signing())
+}
+
+fn recertify_unless_trusted(
+    kp: Keypair,
+    entry: &crate::state::PersistedIdentity,
+    db: Option<&StateDb>,
+    defaults: &crate::identity::policy::RootedDefaults,
+    trusted: &[u32],
+) -> Keypair {
+    let Some(cert) = kp.identity.signing.cert() else {
+        return kp;
+    };
+    if cert.retired || cert.sign_keys.iter().any(|(a, _)| trusted.contains(a)) {
+        return kp;
+    }
+    // A key this release doesn't know (written by a newer one, then
+    // downgraded) isn't a refused one: recertifying would overwrite its key
+    // material. Leave the identity alone; it can't sign here until upgraded.
+    if cert.sign_keys.iter().any(|(a, _)| tarnet_api::bundle::key_len(*a).is_none()) {
+        log::warn!(
+            "identity '{}': its everyday keys use algorithms this release doesn't know; left as is",
             entry.label
-        ),
+        );
+        return kp;
+    }
+    let generation = kp.identity.generation();
+    match kp.identity.recertify(defaults.signing(), generation) {
+        Ok(identity) => {
+            let kp = Keypair { identity };
+            log::warn!(
+                "identity '{}': every everyday key is refused; recertified onto {:?} (same SID)",
+                entry.label,
+                defaults.signing().iter().map(|a| tarnet_api::bundle::name(*a)).collect::<Vec<_>>()
+            );
+            if let Some(db) = db {
+                // The old certificate stays fetchable, so signatures made
+                // under it can still be checked.
+                if let Err(e) = db.save_replaced_cert(&cert.sid, &cert.bytes) {
+                    log::error!("identity '{}': keeping its old certificate failed: {e}", entry.label);
+                }
+                let row = PersistedIdentity::from_keypair(&entry.label, &kp, entry.privacy, entry.outbound_hops, entry.is_default);
+                if let Err(e) = db.save_identity(&row) {
+                    log::error!("identity '{}': saving its new certificate failed: {e}", entry.label);
+                }
+            }
+            kp
+        }
+        Err(e) => {
+            log::error!("identity '{}': every everyday key is refused and recertifying failed: {e}", entry.label);
+            kp
+        }
     }
 }
 
@@ -926,14 +1008,20 @@ impl Node {
             0,
             StorageLimits::default(),
             None,
-            Default::default(),
+            // The release defaults less the refuse list, as `with_db`.
+            crate::identity::policy::defaults().unwrap_or_default(),
         )
     }
 
     /// Create a node backed by a persistent `StateDb`.
     /// Loads identities, DHT records, and metadata from the database.
     pub fn with_db(identity: Keypair, db: Arc<StateDb>, storage_limits: StorageLimits) -> Self {
-        Self::with_db_and_identity_defaults(identity, db, storage_limits, Default::default())
+        Self::with_db_and_identity_defaults(
+            identity,
+            db,
+            storage_limits,
+            crate::identity::policy::defaults().unwrap_or_default(),
+        )
     }
 
     /// Apply creation defaults to new identities, including a fresh default zone.
@@ -943,7 +1031,11 @@ impl Node {
         storage_limits: StorageLimits,
         identity_defaults: crate::identity::policy::RootedDefaults,
     ) -> Self {
-        let identities = db.load_identities().unwrap_or_default();
+        // A read error must not look like a first run: that would mint a new
+        // default identity over the stored one.
+        let identities = db
+            .load_identities()
+            .unwrap_or_else(|e| panic!("can't read identities from state.db ({e}); it is left untouched"));
         let hello_seq = db
             .get_metadata("hello_sequence")
             .unwrap_or(None)
@@ -974,6 +1066,9 @@ impl Node {
         identity_defaults: crate::identity::policy::RootedDefaults,
     ) -> Self {
         let peer_id = identity.peer_id();
+        // Identities whose rows didn't load: their data must survive the
+        // startup sweep, for a release that can load them.
+        let mut load_failures = 0usize;
         let identity_store = if identities.is_empty() {
             // A persistent node gets a full identity (about a second); an
             // in-memory one's default identity dies with it, so a single
@@ -1006,14 +1101,28 @@ impl Node {
                 .or_else(|| identities.first());
             match default_entry {
                 Some(entry) => {
-                    let kp = restore_keypair_from_persisted(entry);
+                    // Without its default identity the node can't start. The
+                    // row is left in state.db: don't delete it, a fixed
+                    // release may load it.
+                    let kp = restore_keypair_from_persisted(entry).unwrap_or_else(|e| {
+                        panic!("{e}. state.db is left untouched; keep a backup of it.")
+                    });
+                    let kp = recertify_if_refused(kp, entry, db.as_deref(), &identity_defaults);
                     let mut store =
                         IdentityStore::with_default(kp, entry.privacy, entry.outbound_hops);
                     for id in &identities {
                         if id.is_default || id.label == "default" {
                             continue;
                         }
-                        let kp = restore_keypair_from_persisted(id);
+                        // Skip one that won't load; its row stays in state.db.
+                        let kp = match restore_keypair_from_persisted(id) {
+                            Ok(kp) => recertify_if_refused(kp, id, db.as_deref(), &identity_defaults),
+                            Err(e) => {
+                                log::error!("{e}; skipping it (state.db is left untouched)");
+                                load_failures += 1;
+                                continue;
+                            }
+                        };
                         let full_bytes = kp.to_full_bytes();
                         let _ = store.import(&id.label, &full_bytes, id.privacy, id.outbound_hops);
                     }
@@ -1030,8 +1139,29 @@ impl Node {
             }
         };
         let certs = crate::identity::CertStore::new();
+        // Floors and revocations survive a restart: without them a node
+        // would accept a replaced or revoked certificate as current until it
+        // saw the newer one again.
+        if let Some(db) = &db {
+            match db.cert_floors() {
+                Ok(rows) => certs.seed_floors(rows),
+                Err(e) => {
+                    log::warn!("loading certificate floors failed: {e}");
+                    certs.seed_floors(Vec::new());
+                }
+            }
+        }
         let mut identity_store = identity_store;
         identity_store.attach_certs(certs.clone());
+        // Our identities' replaced certificates: our own old signatures
+        // check without a fetch.
+        if let Some(ref db) = db {
+            for (_, sid, ..) in identity_store.list() {
+                for old in db.replaced_certs(&sid).unwrap_or_default() {
+                    let _ = certs.insert_historic(&old);
+                }
+            }
+        }
         // Restore joined pools (virtual-cluster memberships) from the DB.
         let mut pool_store = PoolStore::new();
         if let Some(ref db) = db {
@@ -1057,7 +1187,9 @@ impl Node {
         // Startup sweep (`docs/spec/identity.md`, "Persistence invariants"):
         // rows bound to identities that no longer exist go before anything
         // loads them.
-        if let Some(db) = &db {
+        if load_failures > 0 {
+            log::warn!("Startup sweep skipped: {load_failures} identity row(s) didn't load and their data is kept");
+        } else if let Some(db) = &db {
             let live: Vec<_> = identity_store.list().into_iter().map(|e| e.1).collect();
             let mut own_signers = vec![peer_id];
             own_signers.extend(live.iter().filter_map(|sid| identity_store.keypair_for(sid).map(|k| k.peer_id())));
@@ -1068,7 +1200,12 @@ impl Node {
             }
         }
         let dht_store = match &db {
-            Some(db) => DhtStore::open(&peer_id, storage_limits, db.clone(), &certs),
+            Some(db) => DhtStore::open(&peer_id, storage_limits, db.clone(), &certs, |signer| {
+                identity_store
+                    .keypair_for(&tarnet_api::types::ServiceId(*signer.as_bytes()))
+                    .filter(|kp| kp.peer_id() == *signer)
+                    .cloned()
+            }),
             None => DhtStore::with_limits(&peer_id, storage_limits),
         };
         let links = Arc::new(Mutex::new(LinkTable::new()));
@@ -1936,9 +2073,7 @@ impl Node {
         tokio::spawn(async move {
             while let Some(ev) = circuit_drop_rx.recv().await {
                 // Send CircuitDestroy to first hop
-                let destroy = CircuitDestroyMsg {
-                    circuit_id: ev.first_hop_circuit_id,
-                };
+                let destroy = CircuitDestroyMsg::new(ev.first_hop_circuit_id);
                 let _ = cd_sender
                     .to_peer(
                         &ev.first_hop,
@@ -2086,6 +2221,36 @@ impl Node {
         let pke_ref = self.pending_key_exchanges.clone();
         let rend_ref = self.hidden.rendezvous.clone();
         let intro_seen_ref = self.hidden.introduce_seen.clone();
+        if let Some(db) = self.db.clone() {
+            let certs = self.certs.clone();
+            tokio::spawn(async move {
+                let mut interval = jittered_interval(CERT_FLOOR_SAVE_INTERVAL);
+                loop {
+                    interval.tick().await;
+                    let rows = certs.take_changed_floors();
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    let db = db.clone();
+                    let (res, rows) = match tokio::task::spawn_blocking(move || {
+                        let r = db.save_cert_floors(&rows);
+                        (r, rows)
+                    })
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            log::warn!("saving certificate floors panicked: {e}");
+                            continue;
+                        }
+                    };
+                    if let Err(e) = res {
+                        log::warn!("saving certificate floors failed, retrying later: {e}");
+                        certs.requeue_floors(&rows);
+                    }
+                }
+            });
+        }
         tokio::spawn(async move {
             let mut interval = jittered_interval(DHT_EXPIRY_INTERVAL);
             loop {
@@ -2162,6 +2327,7 @@ impl Node {
                         }
                         if ch.open_resend_due(now) {
                             let open = ChannelOpenMsg {
+                                ext: Default::default(),
                                 channel_id: ch.channel_id,
                                 port: ch.port,
                                 reliable: ch.reliable,
@@ -2188,12 +2354,13 @@ impl Node {
                     let (encrypted, hints) = {
                         let mut tt = retransmit_tunnel_table.lock().await;
                         let Some(t) = tt.get_mut(&remote) else { continue };
-                        match t.encrypt(&inner) {
+                        match t.encrypt(&crate::tunnel::frame_payload(crate::tunnel::PAYLOAD_CHANNEL, &inner)) {
                             Ok(data) => (data, t.hints.clone()),
                             Err(_) => continue,
                         }
                     };
                     let msg = EncryptedDataMsg {
+                        ext: Default::default(),
                         origin: retransmit_identity.peer_id(),
                         destination: remote,
                         ttl: crate::wire::DATA_TTL,
@@ -2236,7 +2403,7 @@ impl Node {
                             data: data.clone(),
                         };
                         let inner = channel_data.to_wire().encode();
-                        let encrypted = match tunnel.encrypt(&inner) {
+                        let encrypted = match tunnel.encrypt(&crate::tunnel::frame_payload(crate::tunnel::PAYLOAD_CHANNEL, &inner)) {
                             Ok(data) => data,
                             Err(e) => {
                                 log::warn!("Tunnel encryption failed for {:?}: {}", remote, e);
@@ -2244,6 +2411,7 @@ impl Node {
                             }
                         };
                         let msg = EncryptedDataMsg {
+                            ext: Default::default(),
                             origin: retransmit_identity.peer_id(),
                             destination: remote,
                             ttl: crate::wire::DATA_TTL,
@@ -2503,7 +2671,17 @@ impl Node {
         }
 
         let (link_id, is_first) = self.links.lock().await.insert(peer_id, link.clone());
-        log::info!("Link up: {:?} (link_id={})", peer_id, link_id);
+        let suite = link.suite().await;
+        log::info!(
+            "Link up: {:?} (link_id={}, wire v{}, hash {}, cipher {}, kem {}, peer signs with {:?})",
+            peer_id,
+            link_id,
+            link.negotiated_version(),
+            suite.hash,
+            suite.cipher,
+            link.kem_algo().name(),
+            link.remote_signing_algo(),
+        );
 
         if is_first {
             self.governor.lock().await.peer_connected(peer_id);
@@ -2722,7 +2900,7 @@ impl Node {
             // Tell the surviving side of a relay pair that its path is gone.
             // Do not hold circuit state locks across link backpressure.
             if *from != peer_id {
-                let destroy = CircuitDestroyMsg { circuit_id: *cid }.to_wire().encode();
+                let destroy = CircuitDestroyMsg::new(*cid).to_wire().encode();
                 let _ = self
                     .sender
                     .to_peer(from, &destroy, sender::Queue::Critical)
@@ -3825,9 +4003,11 @@ mod tests {
             key.as_bytes(),
             RecordType::SignedContent,
             sequence,
+            &Default::default(),
             &value,
         ));
         crate::dht::VerifiedRecord::verify_incoming(DhtRecord {
+            ext: Default::default(),
             key,
             record_type: RecordType::SignedContent,
             sequence,
@@ -3884,7 +4064,7 @@ mod tests {
         let responder = Node::new(Keypair::generate());
         let initiator = Keypair::generate();
         let offer = |nonce: [u8; 32]| {
-            let kex = crate::key_exchange::KexOffer::new(initiator.identity.kem_algo());
+            let kex = crate::key_exchange::KexOffer::new(KemAlgo::MlKem1024P521);
             let mut ke = TunnelKeyExchangeMsg {
                 kem_algo: kex.algo_byte(),
                 offer: crate::suite::SuitePolicy::default().offer(),
@@ -4232,6 +4412,7 @@ mod tests {
         let respond = |key: DhtId| {
             let rec = signed(&signer, key, 1, b"value".to_vec());
             DhtGetResponseMsg {
+                ext: Default::default(),
                 query_token: token,
                 key: *key.as_bytes(),
                 records: vec![rec.record().to_response_record()],
@@ -4269,11 +4450,11 @@ mod tests {
             .lock().unwrap()
             .try_insert(token, dht::QueryToken { prev, key, next: vec![next], cancelled: false })
             .unwrap();
-        let cancel = DhtGetCancelMsg { key, query_token: token }.to_wire();
+        let cancel = DhtGetCancelMsg { key, query_token: token, ext: Default::default() }.to_wire();
         node.handle_message(stranger, 0, cancel.clone()).await.unwrap();
         assert!(!node.query_tokens.lock().unwrap().get(&token).unwrap().cancelled);
         // Another key under the token is not this walk.
-        let wrong = DhtGetCancelMsg { key: [0x33; 64], query_token: token }.to_wire();
+        let wrong = DhtGetCancelMsg { key: [0x33; 64], query_token: token, ext: Default::default() }.to_wire();
         node.handle_message(prev, 0, wrong).await.unwrap();
         assert!(!node.query_tokens.lock().unwrap().get(&token).unwrap().cancelled);
 
@@ -4301,7 +4482,7 @@ mod tests {
 
         let original_identity = Keypair::generate();
         assert_eq!(original_identity.identity.signing_algo(), SigningAlgo::Machine);
-        assert_eq!(original_identity.identity.kem_algo(), KemAlgo::MlKem1024P521);
+        assert_eq!(original_identity.identity.kem_algos(), crate::suite::policy().kems().to_vec());
 
         let db = Arc::new(StateDb::open(&path).unwrap());
         let _original = Node::with_db(
@@ -4320,10 +4501,110 @@ mod tests {
             .expect("default identity should exist");
         assert_eq!(default.4, IdentityScheme::Rooted);
         assert_eq!(default.5, SigningAlgo::Rooted);
-        assert_eq!(default.6, KemAlgo::MlKem1024P521);
+        assert_eq!(default.6, crate::suite::policy().kems().to_vec());
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+}
+
+#[cfg(test)]
+mod recertify_tests {
+    use super::*;
+    use tarnet_api::bundle::algo;
+
+    #[test]
+    fn an_identity_whose_everyday_keys_are_refused_moves_and_keeps_its_sid() {
+        let kp = Keypair { identity: crate::identity::IdentityKeypair::generate_rooted(&[algo::MLDSA87], &[algo::MLDSA65]).unwrap() };
+        let sid = kp.identity.signing.cert().unwrap().sid;
+        let seq = kp.identity.signing.cert().unwrap().seq;
+        let entry = PersistedIdentity::from_keypair("t", &kp, tarnet_api::types::PrivacyLevel::Public, 1, false);
+        let defaults = crate::identity::policy::RootedDefaults::from_names(None, Some(&["falcon-512".into()])).unwrap();
+        let path = std::env::temp_dir().join(format!("tarnet-recertify-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = StateDb::open(&path).unwrap();
+
+        // Still trusted: untouched.
+        let same = recertify_unless_trusted(kp.clone(), &entry, Some(&db), &defaults, &[algo::MLDSA65, algo::FALCON512]);
+        assert_eq!(same.identity.signing.cert().unwrap().seq, seq);
+
+        // ML-DSA-65 refused: a new certificate onto Falcon, same SID, saved.
+        let moved = recertify_unless_trusted(kp, &entry, Some(&db), &defaults, &[algo::FALCON512]);
+        let c = moved.identity.signing.cert().unwrap();
+        assert_eq!(c.sid, sid);
+        assert_eq!(c.seq, seq + 1);
+        assert!(c.sign_keys.iter().all(|(a, _)| *a == algo::FALCON512));
+        let saved = db.load_identities().unwrap();
+        let reloaded = restore_keypair_from_persisted(&saved[0]).unwrap();
+        assert_eq!(reloaded.identity.signing.cert().unwrap().seq, seq + 1);
+        // The replaced certificate is kept, and publishes as a record only
+        // its identity could have written.
+        let old = db.replaced_certs(&sid).unwrap();
+        assert_eq!(old.len(), 1);
+        let ttl = std::time::Duration::from_secs(60);
+        let records = crate::dht::VerifiedRecord::new_zone_descriptors(&moved, 2, ttl, &old);
+        let archive = records.iter().find(|r| r.record().record_type == crate::types::RecordType::CertArchive).unwrap();
+        let certs = crate::identity::CertStore::new();
+        certs.insert(&c.bytes).unwrap();
+        assert!(crate::dht::VerifiedRecord::verify_incoming(archive.record().clone(), &certs).is_ok());
+        let mut moved_key = archive.record().clone();
+        moved_key.key = crate::dht::cert_archive_key(&tarnet_api::types::ServiceId([9; 32]), &tarnet_api::cert::cert_id(&old[0]));
+        assert!(crate::dht::VerifiedRecord::verify_incoming(moved_key, &certs).is_err());
+        assert_eq!(crate::dht::cert_archive_id(&archive.record().value), Some(tarnet_api::cert::cert_id(&old[0])));
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn own_records_are_re_signed_when_their_identity_recertifies() {
+        let kp = Keypair { identity: crate::identity::IdentityKeypair::generate_rooted(&[algo::MLDSA87], &[algo::MLDSA65]).unwrap() };
+        let moved = Keypair { identity: kp.identity.recertify(&[algo::FALCON512], kp.identity.generation()).unwrap() };
+        let path = std::env::temp_dir().join(format!("tarnet-resign-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Arc::new(StateDb::open(&path).unwrap());
+        let ttl = std::time::Duration::from_secs(600);
+        let (record, _) = crate::dht::VerifiedRecord::new_signed_content(&kp, b"mine", 7, ttl);
+        let key = record.record().key;
+        let peer = Keypair::generate().peer_id();
+        {
+            let certs = crate::identity::CertStore::new();
+            certs.insert_pinned(&kp.identity.signing.cert().unwrap().bytes).unwrap();
+            let mut store = DhtStore::open(&peer, StorageLimits::default(), db.clone(), &certs, |_| None);
+            assert!(store.put(record));
+        }
+        // Restarted on the new certificate: without our keys the record is
+        // dropped; with them it comes back re-signed, same key and sequence.
+        let certs = crate::identity::CertStore::new();
+        certs.insert_pinned(&moved.identity.signing.cert().unwrap().bytes).unwrap();
+        let store = DhtStore::open(&peer, StorageLimits::default(), db.clone(), &certs, |signer| {
+            (*signer == moved.peer_id()).then(|| moved.clone())
+        });
+        let held = store.get(&key);
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].sequence, 7);
+        assert!(crate::dht::VerifiedRecord::verify_incoming(held[0].clone(), &certs).is_ok());
+        // A peer still holding the old copy takes the re-signed one at the
+        // same sequence, keeping its deadline.
+        {
+            let old_certs = crate::identity::CertStore::new();
+            old_certs.insert(&kp.identity.signing.cert().unwrap().bytes).unwrap();
+            let (old, _) = crate::dht::VerifiedRecord::new_signed_content(&kp, b"mine", 7, ttl);
+            let mut peer_store = DhtStore::new(&peer);
+            assert!(peer_store.put_from(old, crate::dht::RecordSource::Peer(peer)));
+            old_certs.insert(&moved.identity.signing.cert().unwrap().bytes).unwrap();
+            let fresh = crate::dht::VerifiedRecord::verify_incoming(held[0].clone(), &old_certs).unwrap();
+            assert!(peer_store.put_from(fresh, crate::dht::RecordSource::Peer(peer)));
+            let now = peer_store.get(&key);
+            assert_eq!(now.len(), 1);
+            assert!(crate::dht::VerifiedRecord::verify_incoming(now[0].clone(), &old_certs).is_ok());
+        }
+        drop(store);
+        // And the re-signed copy is what was persisted.
+        let again = DhtStore::open(&peer, StorageLimits::default(), db.clone(), &certs, |_| None);
+        assert_eq!(again.get(&key).len(), 1);
+        drop(again);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 }

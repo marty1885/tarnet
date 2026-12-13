@@ -262,7 +262,7 @@ impl Drop for SearchRound {
                     .walks
                     .into_iter()
                     .map(|(query_token, hop)| {
-                        (hop, DhtGetCancelMsg { key: c.key, query_token }.to_wire().encode())
+                        (hop, DhtGetCancelMsg { key: c.key, query_token, ext: Default::default() }.to_wire().encode())
                     })
                     .collect();
                 let sender = c.sender;
@@ -623,6 +623,7 @@ impl Node {
             return;
         }
         let response = DhtGetResponseMsg {
+            ext: Default::default(),
             query_token: get.query_token,
             key: get.key,
             records,
@@ -662,6 +663,11 @@ impl Node {
             // anything: holding results for someone else's lookup only
             // records what passed through.
             return self.send_to_peer_deferred(&prev, &resp.to_wire().encode()).await;
+        }
+        // We asked: the reply is ours to consume.
+        if resp.ext.unknown_critical(&[]).is_some() {
+            log::debug!("DhtGetResponse from {:?} carries a critical extension we don't know, dropping", from);
+            return Ok(());
         }
 
         // Ours: verified records go to the search that asked. Nothing is
@@ -704,6 +710,10 @@ impl Node {
     /// the walk and its responses, and tell the hops we passed it to.
     pub(super) async fn handle_dht_get_cancel(&self, from: PeerId, payload: &[u8]) -> Result<()> {
         let cancel = DhtGetCancelMsg::from_bytes(payload)?;
+        // Every hop acts on a cancel, so each refuses what it can't honour.
+        if cancel.ext.unknown_critical(&[]).is_some() {
+            return Ok(());
+        }
         let next = {
             let mut qt = self.query_tokens.lock().unwrap();
             match qt.get_mut(&cancel.query_token) {
@@ -966,7 +976,8 @@ impl Node {
     /// Next signed-content sequence, and above `floor` (persisted like any).
     async fn next_signed_content_sequence_above(&self, floor: u64) -> u64 {
         let mut seq = self.signed_content_sequence.lock().await;
-        *seq = (*seq).max(floor) + 1;
+        // Never below wall-clock seconds (see `next_hello_sequence`).
+        *seq = (*seq).max(floor).max(crate::dht::unix_secs()) + 1;
         let sequence = *seq;
         self.db_set_metadata("signed_content_sequence", sequence);
         sequence
@@ -979,7 +990,13 @@ impl Node {
     pub(crate) async fn dht_publish(&self, record: VerifiedRecord) -> Result<()> {
         // A record too large to store is too large to send: say so rather
         // than send a PUT nobody keeps.
-        let max = self.dht_store.lock().await.limits().max_value_bytes;
+        let max = self
+            .dht_store
+            .lock()
+            .await
+            .limits()
+            .max_value_bytes
+            .min(crate::tns::publication::MAX_VALUE_BYTES);
         if record.record().value.len() > max {
             return Err(Error::Protocol(format!(
                 "DHT record value of {} bytes exceeds {}",
@@ -988,6 +1005,16 @@ impl Node {
             )));
         }
         let put = record.record().to_put_msg();
+        // The whole message must fit one link message, with room for the
+        // walk path to grow: a large value plus a large signature (SLH-DSA
+        // is 17–30 KB) can pass the value cap and still not fit.
+        let walk_room = 32 * 32 + 64;
+        if put.to_bytes().len() + walk_room > crate::wire::MAX_PAYLOAD {
+            return Err(Error::Protocol(format!(
+                "DHT record of {} bytes with its signature doesn't fit one message",
+                put.to_bytes().len()
+            )));
+        }
         let outcome = self
             .dht_store
             .lock()

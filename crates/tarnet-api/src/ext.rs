@@ -120,6 +120,33 @@ impl Ext {
         Ok((Self { entries }, rest))
     }
 
+    /// Decode a block without enforcing criticality: for a node that only
+    /// passes the message on, or holds it for others. The consumer checks
+    /// [`unknown_critical`](Self::unknown_critical) before acting on it.
+    pub fn decode_lenient(data: &[u8]) -> Result<(Self, &[u8]), ExtError> {
+        let mut known = Vec::new();
+        // Accept every critical type by naming each one present.
+        let (&count, mut rest) = data.split_first().ok_or(ExtError::Truncated)?;
+        for _ in 0..count {
+            if rest.len() < 4 {
+                return Err(ExtError::Truncated);
+            }
+            let ty = u16::from_be_bytes([rest[0], rest[1]]);
+            let len = u16::from_be_bytes([rest[2], rest[3]]) as usize;
+            rest = rest.get(4 + len..).ok_or(ExtError::Truncated)?;
+            known.push(ty);
+        }
+        Self::decode(data, &known)
+    }
+
+    /// The first critical entry not in `known`, if any.
+    pub fn unknown_critical(&self, known: &[u16]) -> Option<u16> {
+        self.entries
+            .iter()
+            .map(|(ty, _)| *ty)
+            .find(|ty| ty & CRITICAL != 0 && !known.contains(ty))
+    }
+
     /// Decode a block that must end `data` exactly.
     pub fn decode_exact(data: &[u8], known: &[u16]) -> Result<Self, ExtError> {
         match Self::decode(data, known)? {

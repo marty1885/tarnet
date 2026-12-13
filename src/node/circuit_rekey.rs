@@ -163,7 +163,7 @@ impl Node {
             let hop = map
                 .get_mut(&(circuit_id, from))
                 .ok_or_else(|| Error::Protocol("rekey for unknown circuit".into()))?;
-            let (answer, staged) = hop.rekey.respond(hop.keys.suite(), hop.transcript, &msg)?;
+            let (answer, staged) = hop.rekey.respond(hop.keys.suite(), hop.keys.rekey_seed(), &msg)?;
             if let Some(keys) = &staged {
                 hop.pending = Some(keys.backward.clone());
             }

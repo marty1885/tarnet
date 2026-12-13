@@ -360,8 +360,11 @@ impl ServiceApi for LocalServiceApi {
         };
         if !check(self.node.certs()) {
             // A rooted signer whose certificate we haven't seen: fetch it.
+            // Only for the identity asked about: a signature naming another
+            // identity can't verify, so fetching for it is wasted work an
+            // attacker could ask for.
             if let Some(tarnet_api::bundle::Signer::Rooted(r)) = tarnet_api::bundle::Signer::parse(&signature.bundle) {
-                if self.node.fetch_cert(r, None).await {
+                if r.sid == identity && self.node.fetch_replaced_cert(r).await {
                     return Ok(check(self.node.certs()));
                 }
             }
@@ -377,15 +380,39 @@ impl ServiceApi for LocalServiceApi {
         ))
     }
 
+    async fn identity_certificate(&self, identity: ServiceId, cert_id: [u8; 32]) -> ApiResult<Option<Vec<u8>>> {
+        let r = tarnet_api::bundle::RootedRef { sid: identity, cert_id };
+        let found = |certs: &tarnet::identity::CertStore| match certs.lookup_historic(&r) {
+            tarnet::identity::Lookup::Found(c) => Some(c.bytes.clone()),
+            tarnet::identity::Lookup::Missing => None,
+        };
+        if let Some(bytes) = found(self.node.certs()) {
+            return Ok(Some(bytes));
+        }
+        self.node.fetch_replaced_cert(r).await;
+        Ok(found(self.node.certs()))
+    }
+
+    async fn import_certificate(&self, certificate: &[u8]) -> ApiResult<ServiceId> {
+        let certs = self.node.certs().clone();
+        let bytes = certificate.to_vec();
+        let cert = tokio::task::spawn_blocking(move || certs.insert_historic(&bytes))
+            .await
+            .map_err(|e| ApiError::Service(e.to_string()))?
+            .map_err(|e| ApiError::Service(e.to_string()))?;
+        Ok(cert.sid)
+    }
+
     async fn identity_kem_decap(
         &self,
         identity: ServiceId,
+        kem: tarnet_api::types::KemAlgo,
         hash: tarnet_api::suite::HashId,
         context: &[u8],
         ciphertext: &[u8],
     ) -> ApiResult<[u8; 32]> {
         self.node
-            .identity_kem_decap(&identity, hash, context, ciphertext)
+            .identity_kem_decap(&identity, kem, hash, context, ciphertext)
             .await
             .map_err(|e| ApiError::Service(e.to_string()))
     }
@@ -404,9 +431,9 @@ impl ServiceApi for LocalServiceApi {
             .map_err(|e| ApiError::Service(e.to_string()))
     }
 
-    async fn identity_kem_pubkey(&self, identity: ServiceId) -> ApiResult<Vec<u8>> {
+    async fn identity_kem_pubkey(&self, identity: ServiceId, kem: tarnet_api::types::KemAlgo) -> ApiResult<Vec<u8>> {
         self.node
-            .identity_kem_pubkey(&identity)
+            .identity_kem_pubkey(&identity, kem)
             .await
             .map_err(|e| ApiError::Service(e.to_string()))
     }
@@ -638,7 +665,7 @@ impl ServiceApi for LocalServiceApi {
             u8,
             tarnet_api::types::IdentityScheme,
             tarnet_api::types::SigningAlgo,
-            tarnet_api::types::KemAlgo,
+            Vec<tarnet_api::types::KemAlgo>,
         )>,
     > {
         Ok(self.node.list_identities().await)

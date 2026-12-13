@@ -23,12 +23,12 @@ impl Default for StorageLimits {
             max_total_bytes: 16 * 1024 * 1024,
             max_records_per_key: 16,
             max_bytes_per_key: 256 * 1024,
-            // Must leave room for the DhtPut wire envelope (~2 KB worst case:
-            // 64-byte key + 256-byte bloom + Falcon+Ed25519 signature & pubkey +
-            // fixed fields) so a stored record always fits MAX_PAYLOAD (65535)
-            // and can be forwarded. A record that can't be forwarded is useless
-            // and would silently fail to propagate, so reject it at store time.
-            max_value_bytes: 60 * 1024,
+            // What a storage node admits: above what this release writes
+            // (`tns::publication::MAX_VALUE_BYTES`, enforced in
+            // `dht_publish`), so a later release can write up to this much
+            // and today's nodes still store it. The wire's u16 length bounds
+            // value plus envelope anyway.
+            max_value_bytes: crate::tns::publication::READ_MAX_VALUE_BYTES,
         }
     }
 }
@@ -49,6 +49,8 @@ pub struct PersistedRecord {
     pub signature: Vec<u8>,
     pub signer_algo: u8,
     pub signer_pubkey: Vec<u8>,
+    /// The record's signed extension block, encoded.
+    pub ext: Vec<u8>,
 }
 
 impl PersistedRecord {
@@ -76,6 +78,7 @@ impl PersistedRecord {
             signature: record.signature.to_vec(),
             signer_algo: record.signer_algo,
             signer_pubkey: record.signer_pubkey.clone(),
+            ext: record.ext.to_bytes(),
         })
     }
 
@@ -95,7 +98,10 @@ impl PersistedRecord {
             None => RecordSource::Local,
             Some(p) => RecordSource::Peer(PeerId(p)),
         };
+        // Accepted once, so only a corrupt row fails here; drop it.
+        let ext = tarnet_api::ext::Ext::decode_exact(&self.ext, &[]).ok()?;
         let record = DhtRecord {
+            ext,
             key: DhtId(self.key),
             record_type: RecordType::from_u8(self.record_type),
             sequence: self.sequence,
@@ -141,7 +147,8 @@ impl PersistedIdentity {
             signing_key_material: kp.to_full_bytes(),
             kem_key_material: Vec::new(),
             signing_algo: kp.identity.signing_algo() as u8,
-            kem_algo: kp.identity.kem_algo() as u8,
+            // Informational: the node's preferred KEM when saved.
+            kem_algo: crate::suite::policy().preferred_kem().as_u8(),
             privacy,
             outbound_hops,
             is_default,
@@ -161,6 +168,16 @@ pub struct StateDb {
 // We protect it with std::sync::Mutex, so StateDb is Send + Sync.
 unsafe impl Sync for StateDb {}
 
+/// Layout version stored in `PRAGMA user_version` (1 = wire v13). A later
+/// layout raises it and migrates up from each older one; this release
+/// refuses a database with a higher one.
+const SCHEMA_VERSION: u32 = 1;
+
+/// Replaced certificates kept per identity for republishing.
+pub(crate) const MAX_REPLACED_CERTS: usize = 8;
+/// Certificate floors persisted (about 90 bytes each).
+pub(crate) const MAX_CERT_FLOORS: usize = 100_000;
+
 impl StateDb {
     /// Open (or create) the database at `path`.
     /// Creates tables, enables WAL mode, sets busy timeout.
@@ -172,8 +189,27 @@ impl StateDb {
         }
 
         let conn = Connection::open(path).map_err(sqlite_err)?;
+        // Identity seeds live here: readable by this user only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+                log::warn!("restricting {} to this user failed: {e}", path.display());
+            }
+        }
         conn.busy_timeout(Duration::from_secs(5))
             .map_err(sqlite_err)?;
+        // A database a newer release laid out is refused before anything
+        // migrates it down (and drops what this release doesn't know).
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(sqlite_err)?;
+        if version > SCHEMA_VERSION {
+            return Err(Error::Protocol(format!(
+                "state.db has schema version {version}, newer than this release's {SCHEMA_VERSION}; \
+                 run a newer tarnetd (the file is left untouched)"
+            )));
+        }
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(sqlite_err)?;
         conn.pragma_update(None, "synchronous", "NORMAL")
@@ -220,10 +256,25 @@ impl StateDb {
                  label TEXT NOT NULL,
                  PRIMARY KEY (sid, label)
              );
+             CREATE TABLE IF NOT EXISTS cert_floors (
+                 sid BLOB PRIMARY KEY,
+                 seq INTEGER NOT NULL,
+                 cert_id BLOB NOT NULL,
+                 revoked_below INTEGER NOT NULL,
+                 updated INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS replaced_certs (
+                 sid BLOB NOT NULL,
+                 cert_id BLOB NOT NULL,
+                 bytes BLOB NOT NULL,
+                 PRIMARY KEY (sid, cert_id)
+             );
              DROP TABLE IF EXISTS tns_zone_records;",
         )
         .map_err(sqlite_err)?;
         ensure_dht_records_table(&conn).map_err(sqlite_err)?;
+        // Set once the migrations above succeeded.
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(sqlite_err)?;
         // Old roots exposed every record value to their storage nodes. Never
         // reload or republish that cache after the opaque-label wire break.
         conn.execute("DELETE FROM dht_records WHERE record_type = 3", [])
@@ -259,6 +310,105 @@ impl StateDb {
         Ok(())
     }
 
+    /// Keep a certificate identity `sid` replaced, to republish it at
+    /// `cert_archive_key`. The newest [`MAX_REPLACED_CERTS`] are kept.
+    pub(crate) fn save_replaced_cert(&self, sid: &tarnet_api::types::ServiceId, bytes: &[u8]) -> Result<()> {
+        let id = tarnet_api::cert::cert_id(bytes);
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT OR IGNORE INTO replaced_certs(sid, cert_id, bytes) VALUES(?1, ?2, ?3)",
+            params![sid.as_bytes().as_slice(), id.as_slice(), bytes],
+        )
+        .map_err(sqlite_err)?;
+        conn.execute(
+            "DELETE FROM replaced_certs WHERE sid = ?1 AND rowid NOT IN
+                 (SELECT rowid FROM replaced_certs WHERE sid = ?1 ORDER BY rowid DESC LIMIT ?2)",
+            params![sid.as_bytes().as_slice(), MAX_REPLACED_CERTS as i64],
+        )
+        .map_err(sqlite_err)?;
+        Ok(())
+    }
+
+    /// Persist certificate floors (sequence and revocation), raising any
+    /// already stored. The most recently updated [`MAX_CERT_FLOORS`] are
+    /// kept.
+    pub(crate) fn save_cert_floors(&self, rows: &[crate::identity::certs::FloorRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO cert_floors(sid, seq, cert_id, revoked_below, updated)
+                     VALUES(?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(updated), 0) + 1 FROM cert_floors))
+                     ON CONFLICT(sid) DO UPDATE SET
+                         cert_id = CASE WHEN excluded.seq > seq THEN excluded.cert_id ELSE cert_id END,
+                         seq = MAX(seq, excluded.seq),
+                         revoked_below = MAX(revoked_below, excluded.revoked_below),
+                         updated = excluded.updated",
+                )
+                .map_err(sqlite_err)?;
+            for r in rows {
+                stmt.execute(params![
+                    r.sid.as_bytes().as_slice(),
+                    r.seq.min(i64::MAX as u64) as i64,
+                    r.cert_id.as_slice(),
+                    r.revoked_below.min(i64::MAX as u64) as i64
+                ])
+                .map_err(sqlite_err)?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM cert_floors WHERE sid NOT IN
+                 (SELECT sid FROM cert_floors ORDER BY updated DESC LIMIT ?1)",
+            params![MAX_CERT_FLOORS as i64],
+        )
+        .map_err(sqlite_err)?;
+        tx.commit().map_err(sqlite_err)
+    }
+
+    /// Persisted certificate floors, most recently updated first.
+    pub(crate) fn cert_floors(&self) -> Result<Vec<crate::identity::certs::FloorRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT sid, seq, cert_id, revoked_below FROM cert_floors ORDER BY updated DESC")
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?, row.get::<_, Vec<u8>>(2)?, row.get::<_, i64>(3)?))
+            })
+            .map_err(sqlite_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (sid, seq, id, revoked) = row.map_err(sqlite_err)?;
+            // Skip a corrupt row rather than fail startup.
+            let (Ok(sid), Ok(cert_id)) = (<[u8; 32]>::try_from(sid), <[u8; 32]>::try_from(id)) else {
+                continue;
+            };
+            out.push(crate::identity::certs::FloorRow {
+                sid: tarnet_api::types::ServiceId(sid),
+                seq: seq as u64,
+                cert_id,
+                revoked_below: revoked as u64,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Certificates identity `sid` replaced, oldest first.
+    pub(crate) fn replaced_certs(&self, sid: &tarnet_api::types::ServiceId) -> Result<Vec<Vec<u8>>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT bytes FROM replaced_certs WHERE sid = ?1 ORDER BY rowid")
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![sid.as_bytes().as_slice()], |row| row.get(0))
+            .map_err(sqlite_err)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sqlite_err)
+    }
+
     pub(crate) fn tns_tombstones(&self, sid: &tarnet_api::types::ServiceId) -> Result<Vec<String>> {
         let conn = self.lock()?;
         let mut stmt = conn
@@ -281,6 +431,12 @@ impl StateDb {
         conn.execute("DELETE FROM tns_labels WHERE identity = ?1", params![key])
             .map_err(sqlite_err)?;
         conn.execute("DELETE FROM tns_tombstones WHERE sid = ?1", params![sid.as_bytes().as_slice()])
+            .map_err(sqlite_err)?;
+        conn.execute("DELETE FROM replaced_certs WHERE sid = ?1", params![sid.as_bytes().as_slice()])
+            .map_err(sqlite_err)?;
+        // The in-memory floor stays (it guards verification); the disk keeps
+        // no trace of a deleted identity.
+        conn.execute("DELETE FROM cert_floors WHERE sid = ?1", params![sid.as_bytes().as_slice()])
             .map_err(sqlite_err)?;
         Ok(())
     }
@@ -326,6 +482,18 @@ impl StateDb {
         for sid in tomb_sids.iter().filter(|s| <[u8; 32]>::try_from(s.as_slice()).map_or(true, |a| !sids.contains(&a))) {
             deleted += conn
                 .execute("DELETE FROM tns_tombstones WHERE sid = ?1", params![sid])
+                .map_err(sqlite_err)?;
+        }
+        let archived_sids: Vec<Vec<u8>> = conn
+            .prepare("SELECT DISTINCT sid FROM replaced_certs")
+            .map_err(sqlite_err)?
+            .query_map([], |row| row.get(0))
+            .map_err(sqlite_err)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(sqlite_err)?;
+        for sid in archived_sids.iter().filter(|s| <[u8; 32]>::try_from(s.as_slice()).map_or(true, |a| !sids.contains(&a))) {
+            deleted += conn
+                .execute("DELETE FROM replaced_certs WHERE sid = ?1", params![sid])
                 .map_err(sqlite_err)?;
         }
         // Own signed records (not replicas, not unsigned content, not the
@@ -401,10 +569,17 @@ impl StateDb {
                 let privacy_type: u8 = row.get(6)?;
                 let privacy_param: u8 = row.get(7)?;
                 let privacy = match privacy_type {
+                    0 => PrivacyLevel::Public,
                     1 => PrivacyLevel::Hidden {
                         intro_points: privacy_param,
                     },
-                    _ => PrivacyLevel::Public,
+                    // A level a newer release wrote: fail closed.
+                    other => {
+                        log::warn!("identity has unknown privacy type {other}; treating it as hidden");
+                        PrivacyLevel::Hidden {
+                            intro_points: privacy_param.max(1),
+                        }
+                    }
                 };
                 Ok(PersistedIdentity {
                     label: row.get(0)?,
@@ -528,7 +703,7 @@ impl StateDb {
         let mut stmt = conn
             .prepare_cached(
                 "SELECT key, signer, record_type, sequence, ttl_secs, expires_at_unix, source,
-                        value, signature, signer_algo, signer_pubkey
+                        value, signature, signer_algo, signer_pubkey, ext
                  FROM dht_records
                  WHERE expires_at_unix > ?1",
             )
@@ -550,6 +725,7 @@ impl StateDb {
                     signature: row.get(8)?,
                     signer_algo: row.get(9)?,
                     signer_pubkey: row.get(10)?,
+                    ext: row.get(11)?,
                 })
             })
             .map_err(sqlite_err)?;
@@ -565,8 +741,8 @@ impl StateDb {
         conn.prepare_cached(
             "INSERT OR REPLACE INTO dht_records(key, signer, record_type, sequence, ttl_secs,
                                                 expires_at_unix, source, value, signature,
-                                                signer_algo, signer_pubkey)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                                signer_algo, signer_pubkey, ext)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )
         .map_err(sqlite_err)?
         .execute(params![
@@ -581,6 +757,7 @@ impl StateDb {
             &record.signature,
             record.signer_algo,
             &record.signer_pubkey,
+            &record.ext,
         ])
         .map_err(sqlite_err)?;
         Ok(())
@@ -748,7 +925,7 @@ fn unix_now_secs() -> u64 {
 }
 
 /// Columns of `dht_records`, in order.
-const DHT_RECORD_COLUMNS: [&str; 11] = [
+const DHT_RECORD_COLUMNS: [&str; 12] = [
     "key",
     "signer",
     "record_type",
@@ -760,6 +937,7 @@ const DHT_RECORD_COLUMNS: [&str; 11] = [
     "signature",
     "signer_algo",
     "signer_pubkey",
+    "ext",
 ];
 
 /// Create `dht_records`, or recreate it if its columns differ. The table is a
@@ -772,9 +950,35 @@ fn ensure_dht_records_table(conn: &Connection) -> rusqlite::Result<()> {
         .prepare("PRAGMA table_info(dht_records)")?
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<rusqlite::Result<_>>()?;
-    if !columns.is_empty() && columns.iter().map(String::as_str).ne(DHT_RECORD_COLUMNS) {
-        conn.execute_batch("DROP TABLE dht_records")?;
+    // A layout change keeps the rows: this node's own records (source NULL)
+    // live only here. Columns a later layout adds must have defaults so old
+    // rows carry over; if they can't, the old table is dropped as before.
+    let migrate = !columns.is_empty() && columns.iter().map(String::as_str).ne(DHT_RECORD_COLUMNS);
+    if migrate {
+        conn.execute_batch("ALTER TABLE dht_records RENAME TO dht_records_old")?;
     }
+    create_dht_records_table(conn)?;
+    if migrate {
+        let common: Vec<&str> = DHT_RECORD_COLUMNS
+            .iter()
+            .copied()
+            .filter(|c| columns.iter().any(|o| o == c))
+            .collect();
+        let list = common.join(", ");
+        if conn
+            .execute_batch(&format!(
+                "INSERT OR IGNORE INTO dht_records ({list}) SELECT {list} FROM dht_records_old"
+            ))
+            .is_err()
+        {
+            log::warn!("dht_records layout changed and old rows couldn't be kept");
+        }
+        conn.execute_batch("DROP TABLE dht_records_old")?;
+    }
+    Ok(())
+}
+
+fn create_dht_records_table(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS dht_records (
              key BLOB NOT NULL,
@@ -788,6 +992,7 @@ fn ensure_dht_records_table(conn: &Connection) -> rusqlite::Result<()> {
              signature BLOB NOT NULL,
              signer_algo INTEGER NOT NULL,
              signer_pubkey BLOB NOT NULL,
+             ext BLOB NOT NULL DEFAULT X'00',
              PRIMARY KEY (key, signer)
          );",
     )
@@ -844,6 +1049,7 @@ mod tests {
 
         // DHT record
         let record = PersistedRecord {
+            ext: vec![0],
             key: [1u8; 64],
             record_type: RecordType::SignedContent.as_u8(),
             sequence: 3,
@@ -885,6 +1091,7 @@ mod tests {
         let db = StateDb::open(&path).unwrap();
 
         let record = PersistedRecord {
+            ext: vec![0],
             key: [1u8; 64],
             record_type: 1,
             sequence: 1,
@@ -927,6 +1134,7 @@ mod tests {
 
         for (seq, value) in [(0u64, b"first".to_vec()), (0u64, b"second".to_vec())] {
             let record = PersistedRecord {
+                ext: vec![0],
                 key,
                 record_type: RecordType::Content.as_u8(),
                 sequence: seq,
@@ -956,6 +1164,7 @@ mod tests {
         let key = [7u8; 64];
         let signer = [8u8; 32];
         let record = PersistedRecord {
+            ext: vec![0],
             key,
             record_type: RecordType::Content.as_u8(),
             sequence: 0,
@@ -1024,6 +1233,7 @@ mod tests {
         let value = b"hello-record-value".to_vec();
 
         let mut put = DhtPutMsg {
+            ext: Default::default(),
             key,
             record_type: RecordType::Hello,
             sequence: 1,
@@ -1046,6 +1256,7 @@ mod tests {
         ));
 
         let record = DhtRecord {
+            ext: Default::default(),
             key: crate::types::DhtId(key),
             record_type: RecordType::Hello,
             sequence: 1,
@@ -1066,6 +1277,7 @@ mod tests {
         let loaded = loaded_records[0].clone().into_stored().unwrap().0;
 
         let forwarded_put = DhtPutMsg {
+            ext: Default::default(),
             key: *loaded.key.as_bytes(),
             record_type: loaded.record_type,
             sequence: loaded.sequence,
@@ -1100,6 +1312,22 @@ mod tests {
             "signature must verify after persist→load→forward round-trip"
         );
 
+        cleanup(&path);
+    }
+
+    #[test]
+    fn newer_schema_is_refused_untouched() {
+        let path = temp_db_path("newer-schema");
+        drop(StateDb::open(&path).unwrap());
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+        }
+        assert!(StateDb::open(&path).is_err());
+        let conn = Connection::open(&path).unwrap();
+        let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION + 1);
+        drop(conn);
         cleanup(&path);
     }
 

@@ -147,15 +147,32 @@ pub struct DirStore {
     /// seq. Remembered for `MAX_ADDRESS_TTL`, the longest any copy could live.
     dead: crate::bounded::BoundedMap<PeerId, u32>,
     max: usize,
+    /// Encoded bytes held, and the most allowed: records are as large as
+    /// their signature makes them (an SLH-DSA one is about 17 KB, and the
+    /// signed extension block may pad one toward 64 KB), so a count alone
+    /// doesn't bound memory.
+    bytes: usize,
+    max_bytes: usize,
 }
 
 impl DirStore {
     pub fn new(max: usize) -> Self {
+        Self::with_byte_budget(max, max.max(1).saturating_mul(64 * 1024))
+    }
+
+    /// At most `max` records and `max_bytes` encoded bytes.
+    pub fn with_byte_budget(max: usize, max_bytes: usize) -> Self {
         Self {
             records: HashMap::new(),
             dead: crate::bounded::BoundedMap::new(max.max(1), MAX_ADDRESS_TTL),
             max: max.max(1),
+            bytes: 0,
+            max_bytes,
         }
+    }
+
+    fn cost(record: &AddressRecord) -> usize {
+        record.to_bytes().len()
     }
 
     /// Store a record the caller has verified. A repeat of the stored
@@ -186,22 +203,40 @@ impl DirStore {
             if old.same_version(&record) {
                 return true;
             }
-        } else if self.records.len() >= self.max {
+        }
+        let cost = Self::cost(&record);
+        if cost > self.max_bytes {
+            return false;
+        }
+        // A newer version replaces the old one's bytes.
+        let replacing = self.records.get(&record.peer).map_or(0, |(old, _)| Self::cost(old));
+        let over = |s: &Self| {
+            (replacing == 0 && s.records.len() >= s.max) || s.bytes - replacing.min(s.bytes) + cost > s.max_bytes
+        };
+        if over(self) {
             self.gc(now);
-            if self.records.len() >= self.max {
-                let (victim, at) = self
-                    .records
-                    .iter()
-                    .min_by_key(|(_, (_, t))| *t)
-                    .map(|(p, (_, t))| (*p, *t))
-                    .expect("full store is non-empty");
-                if at >= expires {
-                    return false;
-                }
-                self.records.remove(&victim);
+        }
+        while over(self) {
+            let Some((victim, at)) = self
+                .records
+                .iter()
+                .filter(|(p, _)| **p != record.peer)
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(p, (_, t))| (*p, *t))
+            else {
+                return false;
+            };
+            if at >= expires {
+                return false;
+            }
+            if let Some((old, _)) = self.records.remove(&victim) {
+                self.bytes -= Self::cost(&old).min(self.bytes);
             }
         }
-        self.records.insert(record.peer, (record, expires));
+        if let Some((old, _)) = self.records.insert(record.peer, (record, expires)) {
+            self.bytes -= Self::cost(&old).min(self.bytes);
+        }
+        self.bytes += cost;
         true
     }
 
@@ -221,13 +256,16 @@ impl DirStore {
 
     pub fn gc(&mut self, now: Instant) {
         let mut gone = Vec::new();
+        let mut freed = 0;
         self.records.retain(|peer, (record, t)| {
             if *t > now {
                 return true;
             }
             gone.push((*peer, record.seq));
+            freed += Self::cost(record);
             false
         });
+        self.bytes -= freed.min(self.bytes);
         // Remembered for the full cap after each death, the latest included.
         for (peer, seq) in gone {
             let seq = self.dead.get(&peer).map_or(seq, |s| (*s).max(seq));
@@ -246,6 +284,7 @@ impl DirStore {
 
     pub fn clear(&mut self) {
         self.records.clear();
+        self.bytes = 0;
     }
 }
 
@@ -422,6 +461,27 @@ mod tests {
         assert!(store.get(&kp.peer_id(), later).is_none());
         store.gc(later);
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn store_is_bounded_by_bytes() {
+        let (a, b, c) = (Keypair::generate(), Keypair::generate(), Keypair::generate());
+        let one = record(&a, 1, 60).into_inner().to_bytes().len();
+        // Room for two records of this size, not three.
+        let mut store = DirStore::with_byte_budget(16, one * 2 + one / 2);
+        let now = Instant::now();
+        assert!(store.put(record(&a, 1, 30), now));
+        assert!(store.put(record(&b, 1, 60), now));
+        // The third evicts the one expiring soonest.
+        assert!(store.put(record(&c, 1, 90), now));
+        assert_eq!(store.len(), 2);
+        assert!(store.get(&a.peer_id(), now).is_none());
+        // A newer version of a held record replaces its bytes.
+        assert!(store.put(record(&c, 2, 90), now));
+        assert_eq!(store.len(), 2);
+        // A record expiring before everything held is refused when full.
+        let d = Keypair::generate();
+        assert!(!store.put(record(&d, 1, 10), now));
     }
 
     #[test]

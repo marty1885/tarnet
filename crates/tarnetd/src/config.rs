@@ -30,14 +30,17 @@ impl Default for Config {
     }
 }
 
-/// `[crypto]`: hashes, ciphers and KEMs this node refuses (`docs/spec/agility.md`,
-/// "Trust policy"). An emergency lever: no rebuild needed to stop trusting a
-/// broken primitive.
+/// `[crypto]`: hashes, ciphers, KEMs and signature algorithms this node
+/// refuses (`docs/spec/agility.md`, "Trust policy"). An emergency lever: no
+/// rebuild needed to stop trusting a broken primitive.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CryptoConfig {
     /// Names: "blake3", "shake256", "chacha", "aes", "serpent",
-    /// "mlkem1024_p521", "hqc256_p521".
+    /// "mlkem1024_p521", "hqc256_p521", and signature algorithms by their
+    /// bundle names ("ml-dsa-44", "ml-dsa-65", "ml-dsa-87", "falcon-512",
+    /// "slh-dsa-shake-128f", "slh-dsa-shake-256s", "slh-dsa-sha2-256s",
+    /// "p-521").
     pub refuse: Vec<String>,
 }
 

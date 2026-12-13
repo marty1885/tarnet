@@ -17,7 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::error::{ApiError, ApiResult};
 use crate::service::{Listener, ListenerOptions, PortMode};
-use crate::types::{IdentityScheme, KemAlgo, PeerId, PrivacyLevel, ServiceId, SigningAlgo};
+use crate::types::{PeerId, PrivacyLevel, ServiceId};
 
 // ── Frame types ──
 
@@ -121,6 +121,11 @@ pub const METHOD_DROP_EPHEMERAL: u16 = 0x0038;
 pub const METHOD_CONNECT_TO_AS: u16 = 0x0039;
 /// Create a rooted identity with chosen root and signing algorithms.
 pub const METHOD_CREATE_IDENTITY_WITH_KEYS: u16 = 0x003A;
+/// The certificate an application signature names, current or replaced.
+pub const METHOD_IDENTITY_CERTIFICATE: u16 = 0x003B;
+/// Give the daemon a certificate (possibly a replaced one) to check stored
+/// application signatures against.
+pub const METHOD_IMPORT_CERTIFICATE: u16 = 0x003C;
 
 // ── Response status codes ──
 
@@ -155,6 +160,12 @@ pub enum IpcFrame {
     Event {
         event_type: u16,
         payload: Vec<u8>,
+    },
+    /// A frame kind a later release added. Frames are length-prefixed, so
+    /// the receiver skips it and the session carries on.
+    Unknown {
+        frame_type: u8,
+        body: Vec<u8>,
     },
 }
 
@@ -193,6 +204,12 @@ impl IpcFrame {
                 buf.push(FRAME_EVENT);
                 buf.extend_from_slice(&event_type.to_be_bytes());
                 buf.extend_from_slice(payload);
+                buf
+            }
+            IpcFrame::Unknown { frame_type, body } => {
+                let mut buf = Vec::with_capacity(1 + body.len());
+                buf.push(*frame_type);
+                buf.extend_from_slice(body);
                 buf
             }
         };
@@ -247,7 +264,7 @@ impl IpcFrame {
                     payload,
                 })
             }
-            other => Err(ApiError::Protocol(format!("unknown frame type: {}", other))),
+            other => Ok(IpcFrame::Unknown { frame_type: other, body: data[1..].to_vec() }),
         }
     }
 }
@@ -453,16 +470,33 @@ pub struct IdentityVerifyReq {
     pub signature: crate::service::AppSignature,
 }
 
+/// Ask for the certificate `cert_id` of `identity`.
+#[derive(Serialize, Deserialize)]
+pub struct IdentityCertificateReq {
+    pub identity: ServiceId,
+    pub cert_id: [u8; 32],
+}
+
 /// Decapsulate `ciphertext` to `identity`'s static KEM key.
 #[derive(Serialize, Deserialize)]
 pub struct IdentityKemDecapReq {
     pub identity: ServiceId,
+    /// A KEM registry id (`crate::types::KemAlgo`), raw so an id this side
+    /// doesn't know is an error from the daemon, not a decode failure.
+    pub kem: u8,
     /// A hash registry id (`crate::suite::HashId`).
     pub hash: u16,
     #[serde(with = "serde_bytes")]
     pub context: Vec<u8>,
     #[serde(with = "serde_bytes")]
     pub ciphertext: Vec<u8>,
+}
+
+/// Request `identity`'s static public key under KEM `kem` (a raw registry id).
+#[derive(Serialize, Deserialize)]
+pub struct IdentityKemPubkeyReq {
+    pub identity: ServiceId,
+    pub kem: u8,
 }
 
 /// A signed content entry returned from DHT.
@@ -520,9 +554,13 @@ pub struct IdentityEntry {
     pub service_id: ServiceId,
     pub privacy: PrivacyLevel,
     pub outbound_hops: u8,
-    pub scheme: IdentityScheme,
-    pub signing_algo: SigningAlgo,
-    pub kem_algo: KemAlgo,
+    /// Raw registry ids, not enums: a client that predates an id a newer
+    /// daemon reports skips that entry instead of failing the whole list.
+    pub scheme: u8,
+    pub signing_algo: u8,
+    /// KEMs the identity can be reached under, best first. A client drops
+    /// ids it doesn't know from the list.
+    pub kem_algos: Vec<u8>,
 }
 
 /// Event: connection data received.

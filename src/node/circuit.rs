@@ -62,10 +62,92 @@ pub(super) struct CircuitAttemptGuard {
     pub(super) armed: bool,
 }
 
+type LayerCandidate = (crate::suite::Choice, tarnet_api::types::KemAlgo);
+
+/// `all` narrowed to the entries `ok` accepts, or `all` if none is.
+fn keep<T: Copy>(all: Vec<T>, ok: &dyn Fn(&T) -> bool) -> Vec<T> {
+    let some: Vec<T> = all.iter().copied().filter(|x| ok(x)).collect();
+    if some.is_empty() { all } else { some }
+}
+
+/// See [`Node::hop_candidates`]: `first`, then combinations stepping every
+/// list forward together (any one refused primitive is passed within a few
+/// tries), then the rest of the hash × cipher × KEM product, so some
+/// candidate avoids any combination of refusals that leaves a pair. Rotated
+/// left by `skip`.
+fn layer_candidates(
+    first: LayerCandidate,
+    hashes: &[tarnet_api::suite::HashId],
+    ciphers: &[tarnet_api::suite::CipherId],
+    kems: &[tarnet_api::types::KemAlgo],
+    skip: usize,
+) -> Vec<LayerCandidate> {
+    let mut out = vec![first];
+    let at = |len: usize, pos: Option<usize>, i: usize| (pos.unwrap_or(0) + i) % len;
+    let (h0, c0, k0) = (
+        hashes.iter().position(|h| *h == first.0.hash),
+        ciphers.iter().position(|x| *x == first.0.cipher),
+        kems.iter().position(|k| *k == first.1),
+    );
+    let n = hashes.len().max(ciphers.len()).max(kems.len());
+    for i in 1..n.max(2) {
+        let cand = (
+            crate::suite::Choice {
+                hash: hashes[at(hashes.len(), h0, i)],
+                cipher: ciphers[at(ciphers.len(), c0, i)],
+            },
+            kems[at(kems.len(), k0, i)],
+        );
+        if !out.contains(&cand) {
+            out.push(cand);
+        }
+    }
+    for h in hashes {
+        for x in ciphers {
+            for k in kems {
+                let cand = (crate::suite::Choice { hash: *h, cipher: *x }, *k);
+                if !out.contains(&cand) {
+                    out.push(cand);
+                }
+            }
+        }
+    }
+    let len = out.len();
+    out.rotate_left(skip % len);
+    out
+}
+
 #[cfg(test)]
 mod audit_tests {
     use super::*;
-    use crate::circuit::{CongestionWindow, SENDME_STALL_TIMEOUT};
+
+    #[test]
+    fn layer_candidates_skip_any_one_refused_primitive() {
+        use tarnet_api::suite::{CipherId, HashId};
+        use tarnet_api::types::KemAlgo;
+        let hashes = [HashId::Blake3, HashId::Shake256];
+        let ciphers = [CipherId::ChaCha, CipherId::Aes, CipherId::Serpent];
+        let kems = [KemAlgo::MlKem1024P521, KemAlgo::Hqc256P521];
+        let first = (crate::suite::Choice { hash: HashId::Blake3, cipher: CipherId::ChaCha }, KemAlgo::MlKem1024P521);
+        let c = layer_candidates(first, &hashes, &ciphers, &kems, 0);
+        assert_eq!(c[0], first);
+        // The second differs from the first in every primitive.
+        assert!(c[1].0.hash != first.0.hash && c[1].0.cipher != first.0.cipher && c[1].1 != first.1);
+        // Every cipher shows up within three tries.
+        let seen: std::collections::HashSet<_> = c.iter().take(3).map(|x| x.0.cipher).collect();
+        assert_eq!(seen.len(), 3);
+        // A failure remembered at this waypoint starts the next build later.
+        assert_eq!(layer_candidates(first, &hashes, &ciphers, &kems, 1)[0], c[1]);
+        // Any one hash with any one cipher refused (BLAKE3 + AES, say)
+        // still leaves a candidate.
+        for h in hashes {
+            for x in ciphers {
+                assert!(c.iter().any(|y| y.0.hash != h && y.0.cipher != x), "{h:?} + {x:?}");
+            }
+        }
+        // With one entry per list there is only the one candidate.
+        assert_eq!(layer_candidates(first, &hashes[..1], &ciphers[..1], &kems[..1], 3), vec![first]);
+    }
 
     fn circuit(peer: PeerId) -> OutboundCircuit {
         OutboundCircuit::new(
@@ -159,7 +241,7 @@ mod audit_tests {
             .insert(7, pending_tx);
         node.handle_circuit_destroy(
             remote_peer,
-            &CircuitDestroyMsg { circuit_id: 7 }.to_wire().payload,
+            &CircuitDestroyMsg::new(7).to_wire().payload,
         )
         .await
         .unwrap();
@@ -173,7 +255,7 @@ mod audit_tests {
         assert!(node.circuits.pending_extends.lock().await.contains_key(&7));
         node.handle_circuit_destroy(
             local_peer,
-            &CircuitDestroyMsg { circuit_id: 7 }.to_wire().payload,
+            &CircuitDestroyMsg::new(7).to_wire().payload,
         )
         .await
         .unwrap();
@@ -198,7 +280,7 @@ mod audit_tests {
             },
             tx,
         );
-        let payload = CircuitDestroyMsg { circuit_id: 7 }.to_wire().payload;
+        let payload = CircuitDestroyMsg::new(7).to_wire().payload;
         node.handle_circuit_destroy(stranger, &payload)
             .await
             .unwrap();
@@ -240,7 +322,7 @@ mod audit_tests {
         drop(table);
         node.handle_circuit_destroy(
             upstream,
-            &CircuitDestroyMsg { circuit_id: 7 }.to_wire().payload,
+            &CircuitDestroyMsg::new(7).to_wire().payload,
         )
         .await
         .unwrap();
@@ -355,19 +437,6 @@ mod audit_tests {
         assert!(node.endpoints.streams.lock().await.is_empty());
     }
 
-    #[test]
-    fn first_lost_sendme_starts_a_stall_timer() {
-        let mut cw = CongestionWindow::new();
-        for _ in 0..cw.cwnd {
-            cw.on_send();
-        }
-        assert!(!cw.check_stall());
-        assert!(cw.last_sendme_at.is_some());
-        cw.last_sendme_at = Some(Instant::now() - SENDME_STALL_TIMEOUT);
-        assert!(cw.check_stall());
-        assert!(cw.can_send());
-    }
-
     #[tokio::test]
     async fn lost_peer_closes_outbound_stream_immediately() {
         let node = Node::new(Keypair::generate());
@@ -466,7 +535,7 @@ impl Drop for CircuitAttemptGuard {
             let removed = circuits.outbound.lock().await.remove(&id);
             if removed.is_none() {
                 if let Some(peer) = first_hop {
-                    let destroy = CircuitDestroyMsg { circuit_id: id }.to_wire().encode();
+                    let destroy = CircuitDestroyMsg::new(id).to_wire().encode();
                     let _ = sender
                         .to_peer(&peer, &destroy, super::sender::Queue::Critical)
                         .await;
@@ -1018,9 +1087,7 @@ impl Node {
                 from,
                 next_hop
             );
-            let destroy = CircuitDestroyMsg {
-                circuit_id: next_circuit_id,
-            };
+            let destroy = CircuitDestroyMsg::new(next_circuit_id);
             let _ = self.send_to_peer(&next_hop, &destroy.to_wire().encode()).await;
         }
         self.send_endpoint_relay_cell(from, circuit_id, RelayCellCommand::Truncated, &[])
@@ -1043,7 +1110,17 @@ impl Node {
             circuit_id,
             from_peer: from,
         };
-        let (service_id, mode, port, client_auth) = parse_stream_begin_payload(payload)?;
+        // A StreamBegin we can't read (an unknown mode, an unknown critical
+        // extension) is refused at once rather than left to time out.
+        let (service_id, mode, port, client_auth) = match parse_stream_begin_payload(payload) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = self
+                    .send_endpoint_relay_cell(from, circuit_id, RelayCellCommand::StreamRefused, &[])
+                    .await;
+                return Err(e);
+            }
+        };
 
         // Idempotent: if we already set up a stream on this circuit,
         // just re-send StreamConnected (the first one may have been dropped).
@@ -1343,8 +1420,8 @@ impl Node {
 
     /// Remember a CREATE's ephemeral key. Returns false if another circuit
     /// already used it: the CREATE looped, or was copied.
-    async fn note_create_key(&self, eph_pk: &[u8], key: CircuitKey) -> bool {
-        let id = tarnet_api::bundle::h("tarnet local create key", &[eph_pk]);
+    async fn note_create_key(&self, body: &[u8], key: CircuitKey) -> bool {
+        let id = tarnet_api::bundle::h("tarnet local create key", &[body]);
         let mut seen = self.circuits.create_keys.lock().await;
         match seen.get(&id) {
             Some(k) => *k == key,
@@ -1360,7 +1437,7 @@ impl Node {
     }
 
     async fn refuse_create(&self, to: &PeerId, circuit_id: u32) {
-        let destroy = CircuitDestroyMsg { circuit_id };
+        let destroy = CircuitDestroyMsg::new(circuit_id);
         let _ = self.send_to_peer(to, &destroy.to_wire().encode()).await;
     }
 
@@ -1378,7 +1455,7 @@ impl Node {
             self.send_endpoint_relay_cell(from, inbound_circuit_id, RelayCellCommand::Extended, &[])
                 .await
         };
-        let Ok(req) = CreateRequest::from_bytes(extend_data) else {
+        let Ok(req) = crate::circuit::CreateRoute::from_bytes(extend_data) else {
             return fail().await;
         };
         if req.destination == self.peer_id() {
@@ -1461,7 +1538,7 @@ impl Node {
         drop(reserved);
 
         // A loop that brings this CREATE back to us must be recognised.
-        self.note_create_key(&req.eph_pk, out_key).await;
+        self.note_create_key(&req.body, out_key).await;
         let create = CircuitCreateMsg {
             circuit_id: outbound_id,
             encrypted_payload: extend_data.to_vec(),
@@ -1562,20 +1639,29 @@ impl Node {
             self.refuse_create(&from, msg.circuit_id).await;
             return Ok(());
         }
-        let req = match CreateRequest::from_bytes(&msg.encrypted_payload) {
+        // Relays read only the route; the body is the destination's.
+        let req = match crate::circuit::CreateRoute::from_bytes(&msg.encrypted_payload) {
             Ok(req) => req,
             Err(e) => {
                 self.refuse_create(&from, msg.circuit_id).await;
                 return Err(e);
             }
         };
-        if !self.note_create_key(&req.eph_pk, key).await {
+        if !self.note_create_key(&req.body, key).await {
             log::debug!("CREATE from {:?} reuses a key in flight (loop), refusing", from);
             self.refuse_create(&from, msg.circuit_id).await;
             return Ok(());
         }
 
         if req.destination == self.peer_id() {
+            let req = match CreateRequest::from_route(&req) {
+                Ok(req) => req,
+                Err(e) => {
+                    log::debug!("CREATE from {:?} we can't read: {}", from, e);
+                    self.refuse_create(&from, msg.circuit_id).await;
+                    return Ok(());
+                }
+            };
             return self.answer_create(key, &req, create_hash).await;
         }
 
@@ -1759,9 +1845,7 @@ impl Node {
                 key.circuit_id,
                 key.from_peer
             );
-            let destroy = CircuitDestroyMsg {
-                circuit_id: key.circuit_id,
-            };
+            let destroy = CircuitDestroyMsg::new(key.circuit_id);
             // As if `from_peer` had sent DESTROY: clears our state and
             // passes it on downstream.
             let _ = self
@@ -1912,8 +1996,12 @@ impl Node {
                 ..
             } = action
             {
+                // Pass the reason and extensions on unchanged, so the
+                // initiator learns why (an old relay mustn't erase it).
                 let destroy = CircuitDestroyMsg {
                     circuit_id: next_circuit_id,
+                    reason: msg.reason,
+                    ext: msg.ext.clone(),
                 };
                 let _ = self
                     .send_to_peer_critical(&next_hop, &destroy.to_wire().encode())
@@ -2106,8 +2194,9 @@ impl Node {
 
     /// As an intro point: pass a sealed INTRODUCE to the service registered
     /// for `target_sid`, on its circuit to us. Returns whether one was.
-    /// The service gets `hash || cipher || sealed`: the client's pick
-    /// travels with the seal it is bound into.
+    /// The service gets `ext || hash || cipher || sealed`: `ext` is for the
+    /// intro point to tell the service things (none defined yet), and the
+    /// client's pick travels with the seal it is bound into.
     pub(super) async fn forward_introduce(
         &self,
         target_sid: &tarnet_api::types::ServiceId,
@@ -2127,7 +2216,8 @@ impl Node {
             log::warn!("No service {:?} registered at this intro point", target_sid);
             return false;
         };
-        let mut forwarded = Vec::with_capacity(4 + sealed.len());
+        let mut forwarded = Vec::with_capacity(5 + sealed.len());
+        tarnet_api::ext::Ext::new().encode(&mut forwarded);
         forwarded.extend_from_slice(&hash.to_be_bytes());
         forwarded.extend_from_slice(&cipher.to_be_bytes());
         forwarded.extend_from_slice(sealed);
@@ -2273,13 +2363,14 @@ impl Node {
         keys: LayerKeys,
         transcript: [u8; 32],
     ) {
+        let seed = keys.rekey_seed();
         self.circuits.hop_backward_keys.lock().await.insert(
             (circuit_id, from_peer),
             super::HopBackward {
                 keys,
                 counter: 0,
                 transcript,
-                rekey: crate::circuit::LayerRekeyState::responder(transcript),
+                rekey: crate::circuit::LayerRekeyState::responder(seed),
                 pending: None,
             },
         );
@@ -2342,7 +2433,7 @@ impl Node {
         first_hop: PeerId,
         waypoint: &PeerId,
         hints: &[PeerId],
-    ) -> Result<(HopKey, [u8; 32])> {
+    ) -> Result<(HopKey, [u8; 32], tarnet_api::types::KemAlgo)> {
         // Links the routed CREATE may cross, as far as our table can tell.
         let segment = self
             .routing_table
@@ -2350,9 +2441,12 @@ impl Node {
             .await
             .lookup(waypoint)
             .map_or(2, |r| (r.cost as usize).clamp(1, 32));
-        let suite = self.hop_suite(waypoint).await;
-        let kem_algo = self.hop_kem(waypoint).await;
+        let skip = self.circuits.suite_fallback.lock().unwrap().get(waypoint).copied().unwrap_or(0);
+        let candidates = self.hop_candidates(waypoint).await;
         for attempt in 1..=EXTEND_ATTEMPTS {
+            // A refusal may mean the waypoint no longer takes the pair its
+            // hello advertised: each retry tries the next candidate.
+            let (suite, kem_algo) = candidates[(attempt - 1) % candidates.len()];
             let kex = KexOffer::new(kem_algo);
             let request = CreateRequest::new(suite, kex.algo_byte(), kex.pubkey_bytes(), *waypoint, hints.to_vec());
             let extend_cell = RelayCell {
@@ -2377,6 +2471,7 @@ impl Node {
 
             match tokio::time::timeout(timeout, rx).await {
                 Ok(Ok(data)) if data.is_empty() => {
+                    self.note_suite_failure(waypoint);
                     log::debug!(
                         "EXTEND toward {:?} on circuit {} failed (try {})",
                         waypoint,
@@ -2384,7 +2479,15 @@ impl Node {
                         attempt
                     );
                 }
-                Ok(Ok(data)) => return Self::complete_hop(suite, &kex, &request, &data),
+                Ok(Ok(data)) => {
+                    let (hop, transcript) = Self::complete_hop(suite, &kex, &request, &data)?;
+                    // Remember the candidate that worked, so the next build
+                    // starts there instead of failing on the first again.
+                    if attempt > 1 {
+                        let _ = self.circuits.suite_fallback.lock().unwrap().upsert(*waypoint, skip + attempt - 1);
+                    }
+                    return Ok((hop, transcript, kem_algo));
+                }
                 Ok(Err(_)) => {
                     self.circuits.pending_extends.lock().await.remove(&circuit_id);
                     return Err(Error::Protocol("circuit extend channel dropped".into()));
@@ -2430,6 +2533,40 @@ impl Node {
             .await
             .and_then(|hello| policy.choose(&hello.offer))
             .unwrap_or_else(|| policy.preferred())
+    }
+
+    /// Pairs and KEMs to set up a layer at `waypoint` with, in the order to
+    /// try them: the choice from its hello (or our preference) first, then
+    /// combinations from our own lists that differ from it in every
+    /// primitive we have a second of, so one refused primitive is skipped
+    /// by the next try. Starts later in the list after recent failures
+    /// there.
+    async fn hop_candidates(&self, waypoint: &PeerId) -> Vec<(crate::suite::Choice, tarnet_api::types::KemAlgo)> {
+        let policy = crate::suite::policy();
+        let first = (self.hop_suite(waypoint).await, self.hop_kem(waypoint).await);
+        let skip = self.circuits.suite_fallback.lock().unwrap().get(waypoint).copied().unwrap_or(0);
+        // Fallbacks stay within what the waypoint's signed hello says it
+        // accepts: a forged refusal can only move us to another primitive
+        // both sides accept, never to one the waypoint never offered. An
+        // empty intersection (a stale record) falls back to our own lists.
+        let offer = self.lookup_hello(waypoint).await.map(|h| h.offer);
+        let (hashes, ciphers, kems) = match &offer {
+            Some(o) => (
+                keep(policy.hashes().to_vec(), &|h: &tarnet_api::suite::HashId| o.hashes.contains(&h.as_u16())),
+                keep(policy.ciphers().to_vec(), &|c: &tarnet_api::suite::CipherId| o.ciphers.contains(&c.as_u16())),
+                keep(policy.kems().to_vec(), &|k: &tarnet_api::types::KemAlgo| o.kems.contains(&k.as_u8())),
+            ),
+            None => (policy.hashes().to_vec(), policy.ciphers().to_vec(), policy.kems().to_vec()),
+        };
+        layer_candidates(first, &hashes, &ciphers, &kems, skip)
+    }
+
+    /// A layer setup at `waypoint` failed: the next build starts at the
+    /// next candidate.
+    fn note_suite_failure(&self, waypoint: &PeerId) {
+        let mut map = self.circuits.suite_fallback.lock().unwrap();
+        let next = map.get(waypoint).copied().unwrap_or(0) + 1;
+        let _ = map.upsert(*waypoint, next);
     }
 
     /// The KEM for a CREATE to `waypoint`: our first choice among the KEMs
@@ -2536,9 +2673,10 @@ impl Node {
         let mut hop_keys = Vec::with_capacity(waypoints.len());
 
         // --- First waypoint: a CREATE routed from our first hop ---
-        let kem_algo = self.hop_kem(&waypoints[0]).await;
+        // The first candidate; a failure here moves the next build on to
+        // the next one (see `hop_candidates`).
+        let (suite, kem_algo) = self.hop_candidates(&waypoints[0]).await[0];
         let kex = KexOffer::new(kem_algo);
-        let suite = self.hop_suite(&waypoints[0]).await;
         let request = CreateRequest::new(
             suite,
             kex.algo_byte(),
@@ -2582,10 +2720,15 @@ impl Node {
                 .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
             match tokio::time::timeout(wait, &mut rx).await {
                 Ok(r) => {
-                    break r.map_err(|_| Error::Protocol("circuit create channel dropped".into()))?
+                    break r.map_err(|_| {
+                        // DESTROY: the waypoint (or a hop toward it) refused.
+                        self.note_suite_failure(&waypoints[0]);
+                        Error::Protocol("circuit create channel dropped".into())
+                    })?
                 }
                 Err(_) if tokio::time::Instant::now() >= deadline => {
                     self.circuits.pending_extends.lock().await.remove(&circuit_id);
+                    self.note_suite_failure(&waypoints[0]);
                     return Err(Error::Protocol("circuit create timed out".into()));
                 }
                 Err(_) => {
@@ -2595,6 +2738,8 @@ impl Node {
             }
         };
 
+        // Success keeps whatever candidate offset got us here (it expires
+        // after 30 minutes, and the hello choice comes first again).
         let (first_layer, first_transcript) = Self::complete_hop(suite, &kex, &request, &reply)?;
         hop_keys.push(first_layer);
         log::debug!("Circuit hop 1 ({:?}) established", waypoints[0]);
@@ -2610,6 +2755,7 @@ impl Node {
                 CircuitPhase::Extending { hops_built: 1 },
             );
             circuit.transcripts.push(first_transcript);
+            circuit.rekey.kem = Some(kem_algo);
             let managed = self.manage_circuit(circuit_id, circuit);
             self.circuits
                 .outbound
@@ -2626,7 +2772,7 @@ impl Node {
         // --- Each further waypoint: one EXTEND step ---
         for (i, waypoint) in waypoints.iter().enumerate().skip(1) {
             let hints = self.waypoint_hints(&waypoints, i, target_hints).await;
-            let (hop, transcript) = self
+            let (hop, transcript, kem) = self
                 .extend_step(circuit_id, first_hop, waypoint, &hints)
                 .await?;
             let hops_built = {
@@ -2636,6 +2782,8 @@ impl Node {
                     .ok_or_else(|| Error::Protocol("circuit gone during extension".into()))?;
                 circuit.layers.push(hop);
                 circuit.transcripts.push(transcript);
+                // Rekeys of the innermost layer use the KEM its peer took.
+                circuit.rekey.kem = Some(kem);
                 let hops = circuit.layers.len();
                 circuit.state = CircuitPhase::Extending { hops_built: hops };
                 hops

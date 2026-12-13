@@ -126,7 +126,7 @@ impl Node {
         u8,
         tarnet_api::types::IdentityScheme,
         tarnet_api::types::SigningAlgo,
-        tarnet_api::types::KemAlgo,
+        Vec<tarnet_api::types::KemAlgo>,
     )> {
         self.identity_store.lock().await.list()
     }
@@ -349,7 +349,14 @@ impl Node {
             PrivacyLevel::Public => options.outbound_hops.max(1),
         };
         let keypair = match options.scheme {
-            IdentityScheme::Throwaway => Keypair::generate_throwaway(),
+            IdentityScheme::Throwaway => {
+                // Throwaways are P-521 only; an operator who refused it gets
+                // an error here, not a crash.
+                if !crate::identity::policy::direct().contains(&tarnet_api::bundle::algo::P521) {
+                    return Err(Error::Protocol("P-521 is refused; throwaway identities are unavailable".into()));
+                }
+                Keypair::generate_throwaway()
+            }
             IdentityScheme::Rooted => self.take_pooled_rooted_keypair().await,
         };
         let sid = self
@@ -433,7 +440,9 @@ impl Node {
     /// Next monotonic hello sequence, persisted so it survives restart.
     async fn next_hello_sequence(&self) -> u64 {
         let mut seq = self.hello_sequence.lock().await;
-        *seq += 1;
+        // Never below wall-clock seconds: if state.db is lost but the key
+        // kept, new records still outrank the copies peers hold.
+        *seq = (*seq).max(crate::dht::unix_secs()) + 1;
         let sequence = *seq;
         self.db_set_metadata("hello_sequence", sequence);
         sequence
@@ -519,7 +528,11 @@ pub fn verify_app_signature(
     let Ok(signed) = app_signed_message(context, msg) else {
         return false;
     };
-    crate::identity::verify_signed(certs, crate::identity::SignedBy::Service(sid), None, bundle, &signed, sig)
+    // Application signatures are often checked long after they were made
+    // (stored history), so a replaced certificate still counts unless the
+    // identity revoked it.
+    crate::identity::check_signed_historic(certs, crate::identity::SignedBy::Service(sid), bundle, &signed, sig)
+        == crate::identity::Verdict::Valid
 }
 
 impl Node {
@@ -546,14 +559,15 @@ impl Node {
         Ok((kp.identity.signing.signing_pubkey_bytes(), kp.sign(&signed)))
     }
 
-    /// Decapsulate a hybrid KEM ciphertext to `sid`'s static key. The secret
-    /// leaves only through a KDF bound to `context`:
-    /// `hash("tarnet app kem v3", len(context)(u16) || context || ss)`, with
-    /// `hash` also combining the KEM's secrets. A hash our policy refuses is
-    /// refused.
+    /// Decapsulate a hybrid KEM ciphertext to `sid`'s static key under
+    /// `kem`. The secret leaves only through a KDF bound to the KEM and
+    /// `context`: `hash("tarnet app kem v4", kem(u8) || len(context)(u16) ||
+    /// context || ss)`, with `hash` also combining the KEM's secrets. A KEM
+    /// or hash our policy refuses is refused.
     pub async fn identity_kem_decap(
         &self,
         sid: &tarnet_api::types::ServiceId,
+        kem: tarnet_api::types::KemAlgo,
         hash: crate::suite::HashId,
         context: &[u8],
         ciphertext: &[u8],
@@ -562,20 +576,30 @@ impl Node {
         if !crate::suite::policy().hashes().contains(&hash) {
             return Err(Error::Crypto(format!("hash {} is refused by policy", hash.name())));
         }
+        let kem = crate::suite::policy()
+            .accept_kem(kem.as_u8())
+            .ok_or_else(|| Error::Crypto(format!("KEM {:#04x} is refused by policy", kem.as_u8())))?;
         let len = u16::try_from(context.len()).map_err(|_| Error::Protocol("KEM context too long".into()))?;
         let kp = self.identity_keypair(sid).await?;
         let ss = zeroize::Zeroizing::new(
             kp.identity
-                .kem
+                .static_kem(kem)
                 .decapsulate(ciphertext, hash)
                 .map_err(|e| Error::Crypto(e.into()))?,
         );
-        Ok(*hash.kdf("tarnet app kem v3", &[&len.to_be_bytes(), context, &*ss]))
+        Ok(*hash.kdf("tarnet app kem v4", &[&[kem.as_u8()], &len.to_be_bytes(), context, &*ss]))
     }
 
-    /// `sid`'s static hybrid KEM public key.
-    pub async fn identity_kem_pubkey(&self, sid: &tarnet_api::types::ServiceId) -> Result<Vec<u8>> {
-        Ok(self.identity_keypair(sid).await?.identity.kem.kem_pubkey_bytes())
+    /// `sid`'s static public key under `kem`.
+    pub async fn identity_kem_pubkey(
+        &self,
+        sid: &tarnet_api::types::ServiceId,
+        kem: tarnet_api::types::KemAlgo,
+    ) -> Result<Vec<u8>> {
+        if crate::suite::policy().accept_kem(kem.as_u8()).is_none() {
+            return Err(Error::Crypto(format!("{kem} is refused by policy")));
+        }
+        Ok(self.identity_keypair(sid).await?.identity.static_kem(kem).kem_pubkey_bytes())
     }
 }
 
@@ -600,11 +624,13 @@ mod lifecycle_tests {
 
     /// Every table the persistence invariants know about. A new table must be
     /// added here *and* to the startup sweep and `assert_no_trace`.
-    const KNOWN_TABLES: [&str; 7] = [
+    const KNOWN_TABLES: [&str; 9] = [
+        "cert_floors",
         "dht_records",
         "identities",
         "metadata",
         "pools",
+        "replaced_certs",
         "tns_labels",
         "tns_records",
         "tns_tombstones",
@@ -633,6 +659,8 @@ mod lifecycle_tests {
             assert_eq!(rows(db, "SELECT COUNT(*) FROM tns_labels WHERE identity = CAST(?1 AS TEXT)", key.as_bytes()), 0);
             assert_eq!(rows(db, "SELECT COUNT(*) FROM tns_records WHERE identity = CAST(?1 AS TEXT)", key.as_bytes()), 0);
             assert_eq!(rows(db, "SELECT COUNT(*) FROM tns_tombstones WHERE sid = ?1", sid.as_bytes()), 0);
+            assert_eq!(rows(db, "SELECT COUNT(*) FROM replaced_certs WHERE sid = ?1", sid.as_bytes()), 0);
+            assert_eq!(rows(db, "SELECT COUNT(*) FROM cert_floors WHERE sid = ?1", sid.as_bytes()), 0);
             assert_eq!(rows(db, "SELECT COUNT(*) FROM dht_records WHERE signer = ?1", signer.as_bytes()), 0);
         }
     }

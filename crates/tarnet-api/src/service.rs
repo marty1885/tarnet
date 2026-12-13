@@ -117,9 +117,9 @@ pub enum TnsRecord {
     /// Signed peer record for public service discovery.
     /// Allows resolving ServiceId → PeerId without scanning.
     Peer {
-        /// The signing algorithm used (Ed25519 or FalconEd25519).
+        /// The signing algorithm id of the key bundle.
         signing_algo: u8,
-        /// Full signing public key (32 bytes for Ed25519, 929 for FalconEd25519).
+        /// The full signing key bundle (its size depends on the algorithms).
         signing_pubkey: Vec<u8>,
         /// The PeerId hosting this service.
         peer_id: PeerId,
@@ -361,7 +361,7 @@ pub struct EphemeralOptions {
     pub privacy: crate::types::PrivacyLevel,
     /// Circuit length. Hidden throwaways get at least 3.
     pub outbound_hops: u8,
-    /// Hybrid (the default) or Ed25519-only.
+    /// The identity scheme (see `IdentityScheme`).
     pub scheme: crate::types::IdentityScheme,
 }
 
@@ -385,7 +385,7 @@ impl Default for EphemeralOptions {
 pub trait ServiceApi: Send + Sync {
     // ── Identity ──
 
-    /// Our peer ID (Ed25519 public key).
+    /// Our peer ID (the hash of the machine's key bundle).
     fn peer_id(&self) -> PeerId;
 
     /// Our default service ID.
@@ -532,25 +532,45 @@ pub trait ServiceApi: Send + Sync {
         Err(ApiError::Protocol("identity_verify not supported".into()))
     }
 
-    /// Decapsulate a hybrid KEM ciphertext to `identity`'s static key. The
-    /// secret is returned only after a KDF bound to `context`. `hash`
+    /// The certificate `cert_id` of `identity`, current or replaced, if the
+    /// daemon has it (fetching the current one when needed). An application
+    /// that keeps signed history keeps these beside it, so the signatures
+    /// stay checkable after the identity renews its certificate.
+    async fn identity_certificate(&self, identity: ServiceId, cert_id: [u8; 32]) -> ApiResult<Option<Vec<u8>>> {
+        let _ = (identity, cert_id);
+        Err(ApiError::Protocol("identity_certificate not supported".into()))
+    }
+
+    /// Give the daemon a certificate to check application signatures
+    /// against, typically a replaced one kept with stored history. It is
+    /// checked against its roots, and refused if a newer certificate of the
+    /// identity revoked it. Returns the identity it belongs to.
+    async fn import_certificate(&self, certificate: &[u8]) -> ApiResult<ServiceId> {
+        let _ = certificate;
+        Err(ApiError::Protocol("import_certificate not supported".into()))
+    }
+
+    /// Decapsulate a hybrid KEM ciphertext to `identity`'s static key under
+    /// KEM `kem` (every identity has one static key per KEM). The secret is
+    /// returned only after a KDF bound to `kem` and `context`. `hash`
     /// combines the KEM's two secrets and runs that KDF; the encapsulating
-    /// side must use the same one, and the daemon refuses a hash its policy
-    /// refuses.
+    /// side must use the same one, and the daemon refuses a KEM or hash its
+    /// policy refuses.
     async fn identity_kem_decap(
         &self,
         identity: ServiceId,
+        kem: crate::types::KemAlgo,
         hash: crate::suite::HashId,
         context: &[u8],
         ciphertext: &[u8],
     ) -> ApiResult<[u8; 32]> {
-        let _ = (identity, hash, context, ciphertext);
+        let _ = (identity, kem, hash, context, ciphertext);
         Err(ApiError::Protocol("identity_kem_decap not supported".into()))
     }
 
-    /// `identity`'s static hybrid KEM public key.
-    async fn identity_kem_pubkey(&self, identity: ServiceId) -> ApiResult<Vec<u8>> {
-        let _ = identity;
+    /// `identity`'s static public key under KEM `kem`.
+    async fn identity_kem_pubkey(&self, identity: ServiceId, kem: crate::types::KemAlgo) -> ApiResult<Vec<u8>> {
+        let _ = (identity, kem);
         Err(ApiError::Protocol("identity_kem_pubkey not supported".into()))
     }
 
@@ -674,7 +694,9 @@ pub trait ServiceApi: Send + Sync {
         Err(ApiError::Protocol("choosing identity algorithms is not supported".into()))
     }
 
-    /// List all identities: (label, service_id, privacy, outbound_hops, scheme, signing_algo, kem_algo).
+    /// List all identities: (label, service_id, privacy, outbound_hops,
+    /// scheme, signing_algo, kems). `kems` are the KEMs the identity can be
+    /// reached under (every one the daemon accepts), best first.
     async fn list_identities(
         &self,
     ) -> ApiResult<
@@ -685,7 +707,7 @@ pub trait ServiceApi: Send + Sync {
             u8,
             crate::types::IdentityScheme,
             crate::types::SigningAlgo,
-            crate::types::KemAlgo,
+            Vec<crate::types::KemAlgo>,
         )>,
     >;
 

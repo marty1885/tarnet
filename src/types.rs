@@ -38,6 +38,12 @@ pub enum RecordType {
     ZoneKey,
     /// Immutable opaque TNS candidate, admitted by a blinded ECC envelope.
     TnsLabel,
+    /// A certificate the identity replaced, kept fetchable so signatures
+    /// made under it can still be checked (`docs/spec/identity.md`,
+    /// "Replaced certificates"). Stored at `cert_archive_key(sid, cert_id)`,
+    /// signed by the identity under its current certificate; the value is
+    /// the certificate, or a [`CertPointer`](crate::dht::CertPointer) to it.
+    CertArchive,
     /// Unknown record type from a newer protocol version. Stored and relayed
     /// only if signed by its signer under an algorithm this node trusts (the
     /// generic check); there is no unsigned or opaque lane, so a new kind
@@ -55,6 +61,7 @@ impl RecordType {
             3 => Self::ZoneRoot,
             4 => Self::ZoneKey,
             5 => Self::TnsLabel,
+            6 => Self::CertArchive,
             _ => Self::Unknown(v),
         }
     }
@@ -67,6 +74,7 @@ impl RecordType {
             Self::ZoneRoot => 3,
             Self::ZoneKey => 4,
             Self::TnsLabel => 5,
+            Self::CertArchive => 6,
             Self::Unknown(v) => *v,
         }
     }
@@ -81,7 +89,7 @@ impl RecordType {
 
     /// Whether this record type supports mutable updates via sequence numbers.
     pub fn is_mutable(&self) -> bool {
-        matches!(self, Self::Hello | Self::ZoneKey)
+        matches!(self, Self::Hello | Self::ZoneKey | Self::CertArchive)
     }
 
     /// Whether the storage key must equal the hash of the record's own signer —
@@ -581,7 +589,8 @@ mod tests {
         assert_eq!(RecordType::from_u8(3), RecordType::ZoneRoot);
         assert_eq!(RecordType::from_u8(4), RecordType::ZoneKey);
         assert_eq!(RecordType::from_u8(5), RecordType::TnsLabel);
-        assert_eq!(RecordType::from_u8(6), RecordType::Unknown(6));
+        assert_eq!(RecordType::from_u8(6), RecordType::CertArchive);
+        assert_eq!(RecordType::from_u8(7), RecordType::Unknown(7));
         assert_eq!(RecordType::from_u8(255), RecordType::Unknown(255));
     }
 

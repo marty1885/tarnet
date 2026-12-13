@@ -33,11 +33,6 @@ impl IdentityScheme {
             Self::Rooted => SigningAlgo::Rooted,
         }
     }
-
-    /// Every identity's static KEM is hybrid.
-    pub fn kem_algo(self) -> KemAlgo {
-        KemAlgo::MlKem1024P521
-    }
 }
 
 impl fmt::Display for IdentityScheme {
@@ -156,7 +151,7 @@ pub struct PeerId(pub [u8; 32]);
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ServiceId(pub [u8; 32]);
 
-/// BLAKE2b hash of PeerId used for DHT distance calculations (64 bytes).
+/// DHT id of a PeerId, `H("tarnet dht id v1", …)`, used for DHT distance (64 bytes).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DhtId(pub [u8; 64]);
 
@@ -653,7 +648,6 @@ mod tests {
     fn identity_scheme_maps_to_algos() {
         assert_eq!(IdentityScheme::Throwaway.signing_algo(), SigningAlgo::Direct);
         assert_eq!(IdentityScheme::Rooted.signing_algo(), SigningAlgo::Rooted);
-        assert_eq!(IdentityScheme::Rooted.kem_algo(), KemAlgo::MlKem1024P521);
     }
 
     #[test]

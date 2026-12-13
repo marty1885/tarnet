@@ -837,7 +837,7 @@ mod tests {
             u8,
             IdentityScheme,
             SigningAlgo,
-            KemAlgo,
+            Vec<KemAlgo>,
         )>,
         /// Set to true if tns_publish is called with an Identity record containing
         /// our ServiceId for a *hidden* identity.
@@ -859,7 +859,7 @@ mod tests {
                 u8,
                 IdentityScheme,
                 SigningAlgo,
-                KemAlgo,
+                Vec<KemAlgo>,
             )>,
         ) -> Self {
             Self {
@@ -1072,7 +1072,7 @@ mod tests {
                 u8,
                 IdentityScheme,
                 SigningAlgo,
-                KemAlgo,
+                Vec<KemAlgo>,
             )>,
         > {
             Ok(self.identities.clone())
@@ -1193,7 +1193,7 @@ mod tests {
             2,
             IdentityScheme::Rooted,
             SigningAlgo::Rooted,
-            KemAlgo::MlKem1024P521,
+            vec![KemAlgo::MlKem1024P521],
         )]));
 
         let svc = make_service("myblog", Some("hidden-blog"), None);
@@ -1225,7 +1225,7 @@ mod tests {
             1,
             IdentityScheme::Rooted,
             SigningAlgo::Rooted,
-            KemAlgo::MlKem1024P521,
+            vec![KemAlgo::MlKem1024P521],
         )]));
 
         let svc = make_service("mysite", None, None);
@@ -1253,7 +1253,7 @@ mod tests {
             1,
             IdentityScheme::Rooted,
             SigningAlgo::Rooted,
-            KemAlgo::MlKem1024P521,
+            vec![KemAlgo::MlKem1024P521],
         )]));
 
         let svc = make_service("blog", None, Some("blog"));
@@ -1274,7 +1274,7 @@ mod tests {
             1,
             IdentityScheme::Rooted,
             SigningAlgo::Rooted,
-            KemAlgo::MlKem1024P521,
+            vec![KemAlgo::MlKem1024P521],
         )]));
 
         let mut svc = make_service("blog", None, Some("blog"));
@@ -1301,7 +1301,7 @@ mod tests {
             1,
             IdentityScheme::Rooted,
             SigningAlgo::Rooted,
-            KemAlgo::MlKem1024P521,
+            vec![KemAlgo::MlKem1024P521],
         )]));
 
         let svc = make_service("blog", None, Some("blog"));
@@ -1326,7 +1326,7 @@ mod tests {
             1,
             IdentityScheme::Rooted,
             SigningAlgo::Rooted,
-            KemAlgo::MlKem1024P521,
+            vec![KemAlgo::MlKem1024P521],
         )]));
 
         let mut svc = make_service("relay", None, Some("relay"));
@@ -1358,7 +1358,7 @@ mod tests {
                 1,
                 IdentityScheme::Rooted,
                 SigningAlgo::Rooted,
-                KemAlgo::MlKem1024P521,
+                vec![KemAlgo::MlKem1024P521],
             ),
             (
                 "secret".into(),
@@ -1367,7 +1367,7 @@ mod tests {
                 3,
                 IdentityScheme::Rooted,
                 SigningAlgo::Rooted,
-                KemAlgo::MlKem1024P521,
+                vec![KemAlgo::MlKem1024P521],
             ),
         ]));
 
@@ -1397,7 +1397,7 @@ mod tests {
             1,
             IdentityScheme::Rooted,
             SigningAlgo::Rooted,
-            KemAlgo::MlKem1024P521,
+            vec![KemAlgo::MlKem1024P521],
         )]));
 
         let mut svc = make_service("nopub", None, None);

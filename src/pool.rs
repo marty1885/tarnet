@@ -5,7 +5,7 @@
 //! See memory `project_resource_pool.md` for the full design.
 //!
 //! Phase 1 implements the **closed** pool: keyed by a symmetric key `K` distributed
-//! out-of-band. `pool_root = ServiceId(derive_key("tarnet pool root", K))` is
+//! out-of-band. `pool_root = ServiceId(H("tarnet pool root v2", K))` is
 //! unguessable to non-members, so the registry is both unlistable and unreadable
 //! without `K`. Per-member authenticity comes from each member signing its own claim.
 
@@ -17,7 +17,7 @@ use tarnet_api::types::{PeerId, ServiceId};
 
 use crate::identity::Keypair;
 use crate::node::Node;
-use crate::tns::{build_bundle, build_peer_record, disposable_record_key, open_bundle, seal, tns_dht_key, unseal};
+use crate::tns::{build_bundle, build_peer_record, disposable_record_key, open_bundle, tns_dht_key, unseal};
 use crate::types::Result;
 
 /// Reserved label carrying the list of service names members offer (browse/enumerate).
@@ -120,14 +120,16 @@ impl Default for PoolStore {
 // `require_owner = false`: any member's signature is accepted, bound to pool_root.
 
 /// Assemble a claim record set: Identity(owner) + Peer{owner→peer} + Service{..}.
+/// `peer_id` is the node serving it (the identity's own id is not a peer).
 fn build_claim_records(
     member_keypair: &Keypair,
+    peer_id: &PeerId,
     port: &str,
     weight: u16,
     meta: Vec<u8>,
 ) -> Vec<TnsRecord> {
     let owner = member_keypair.identity.service_id();
-    let peer_id = member_keypair.peer_id();
+    let peer_id = *peer_id;
     vec![
         TnsRecord::Identity(owner),
         build_peer_record(member_keypair, &peer_id),
@@ -150,7 +152,7 @@ pub async fn publish_claim(
     meta: Vec<u8>,
     ttl_secs: u32,
 ) -> Result<()> {
-    let records = build_claim_records(member_keypair, port, weight, meta);
+    let records = build_claim_records(member_keypair, &node.peer_id(), port, weight, meta);
     publish_record_set(node, pool_root, member_keypair, service, &records, ttl_secs).await
 }
 
@@ -181,10 +183,26 @@ async fn publish_record_set(
     let dht_key = tns_dht_key(pool_root, label);
     let sequence = node.next_dht_sequence().await;
     let bundle = build_bundle(member_keypair, pool_root, label, sequence, records);
-    let value = seal(pool_root, label, &bundle);
-    let record_key = disposable_record_key();
-    node.dht_put_signed_at_key(&record_key, dht_key, &value, sequence, ttl_secs)
-        .await
+    // One copy per distinct lane pair, as TNS does, so members whose
+    // policies refuse any one hash and one cipher still read it. Readers
+    // keep one set per member (the same sequence on every copy).
+    let policy = crate::suite::policy();
+    let mut pairs: Vec<crate::suite::Choice> = Vec::new();
+    for lane in 0..4u8 {
+        let pair = crate::tns::publication::lane_pair(&policy, lane);
+        if !pairs.contains(&pair) {
+            pairs.push(pair);
+        }
+    }
+    let mut result = Ok(());
+    for pair in pairs {
+        let value = crate::tns::seal_with(pair, pool_root, label, &bundle);
+        let record_key = disposable_record_key();
+        if let Err(e) = node.dht_put_signed_at_key(&record_key, dht_key, &value, sequence, ttl_secs).await {
+            result = Err(e);
+        }
+    }
+    result
 }
 
 /// Decrypt and authenticate every member's record set at the pool key, one per
@@ -200,7 +218,7 @@ fn decrypt_all_sets(
     node_records: &[crate::dht::DhtRecord],
     pool_root: &ServiceId,
     label: &str,
-) -> Vec<Vec<TnsRecord>> {
+) -> Vec<(ServiceId, Vec<TnsRecord>)> {
     let mut latest: HashMap<ServiceId, (u64, Vec<TnsRecord>)> = HashMap::new();
     for record in node_records {
         if record.record_type != crate::types::RecordType::SignedContent {
@@ -219,18 +237,23 @@ fn decrypt_all_sets(
             }
         }
     }
-    latest.into_values().map(|(_, set)| set).collect()
+    latest.into_iter().map(|(author, (_, set))| (author, set)).collect()
 }
 
-/// Turn one member's decrypted record set into a routable endpoint, if it is one.
-fn record_set_to_endpoint(set: &[TnsRecord]) -> Option<PoolEndpoint> {
+/// Turn one member's decrypted record set into a routable endpoint, if it
+/// is one. The set's signer (`author`) must be the identity it claims, and
+/// its Peer record must be signed by that identity: a member can't publish
+/// an endpoint in another's name.
+fn record_set_to_endpoint(certs: &crate::identity::CertStore, author: &ServiceId, set: &[TnsRecord]) -> Option<PoolEndpoint> {
     let mut owner: Option<ServiceId> = None;
     let mut peer_id: Option<PeerId> = None;
     let mut svc: Option<(String, u16, Vec<u8>)> = None;
     for rec in set {
         match rec {
             TnsRecord::Identity(sid) => owner = Some(*sid),
-            TnsRecord::Peer { peer_id: pid, .. } => peer_id = Some(*pid),
+            rec @ TnsRecord::Peer { .. } => {
+                peer_id = crate::tns::verify_peer_record(certs, rec, author).ok();
+            }
             TnsRecord::Service { port, weight, meta } => {
                 svc = Some((port.clone(), *weight, meta.clone()))
             }
@@ -238,6 +261,9 @@ fn record_set_to_endpoint(set: &[TnsRecord]) -> Option<PoolEndpoint> {
         }
     }
     let owner = owner?;
+    if owner != *author {
+        return None;
+    }
     let (port, weight, meta) = svc?;
     Some(PoolEndpoint {
         owner,
@@ -250,7 +276,7 @@ fn record_set_to_endpoint(set: &[TnsRecord]) -> Option<PoolEndpoint> {
 
 /// The record sets members published under `label`, searched for until
 /// `timeout`: everything that has arrived once the first set has.
-async fn search_sets(node: &Node, pool_root: &ServiceId, label: &str, timeout: Duration) -> Vec<Vec<TnsRecord>> {
+async fn search_sets(node: &Node, pool_root: &ServiceId, label: &str, timeout: Duration) -> Vec<(ServiceId, Vec<TnsRecord>)> {
     let deadline = Instant::now() + timeout;
     let mut search = node.dht_search(tns_dht_key(pool_root, label), deadline).await;
     let mut records = Vec::new();
@@ -284,14 +310,14 @@ pub async fn resolve_endpoints(
     search_sets(node, pool_root, service, timeout)
         .await
         .iter()
-        .filter_map(|s| record_set_to_endpoint(s))
+        .filter_map(|(author, s)| record_set_to_endpoint(node.certs(), author, s))
         .collect()
 }
 
 /// Resolve the pool catalog: the union of service names members have published.
 pub async fn resolve_catalog(node: &Node, pool_root: &ServiceId, timeout: Duration) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    for set in search_sets(node, pool_root, CATALOG_LABEL, timeout).await {
+    for (_, set) in search_sets(node, pool_root, CATALOG_LABEL, timeout).await {
         for rec in set {
             if let TnsRecord::Text(name) = rec {
                 if !names.contains(&name) {

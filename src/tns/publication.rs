@@ -27,6 +27,10 @@ pub const MIN_TTL: u32 = 60;
 /// can still be passed off as current.
 pub const MAX_TTL: u32 = 6 * 3600;
 pub const MAX_VALUE_BYTES: usize = 60 * 1024;
+/// Largest value storage nodes and readers accept: above what this release
+/// writes (and under the wire's u16 length), so a later release can write
+/// more.
+pub const READ_MAX_VALUE_BYTES: usize = 64_000;
 /// The value of a direct identity's ZoneKey descriptor. A rooted identity's
 /// descriptor carries its certificate instead.
 pub const KEY_MARKER: &[u8] = b"tarnet tns public key v3";
@@ -235,12 +239,25 @@ fn valid_work(prefix: &[u8; 32], nonce: u64, bits: u32) -> bool {
     u64::from_be_bytes(out).leading_zeros() >= bits
 }
 
+/// Storage-node admission of a TNS candidate, by envelope version. A
+/// replacement blinding scheme (if P-521 falls) gets a new version here and
+/// in the resolver; nodes that don't know it refuse those candidates while
+/// publishers keep the old lanes too, so the change rolls out without a
+/// flag day (`docs/spec/tns.md`, "Changing the blinding scheme").
 pub fn verify_envelope(record: &DhtRecord) -> std::result::Result<(), &'static str> {
+    match record.value.first() {
+        Some(&VERSION) => verify_envelope_v5(record),
+        _ => Err("TNS envelope version this release doesn't know"),
+    }
+}
+
+/// Version 5: P-521 blinded keys, `H` work puzzle.
+fn verify_envelope_v5(record: &DhtRecord) -> std::result::Result<(), &'static str> {
     if record.record_type != RecordType::TnsLabel
         || record.sequence != 0
         || record.signer_algo != SigningAlgo::Direct as u8
         || record.signer_pubkey.len() != P521_PUBLIC_LEN
-        || record.value.len() > MAX_VALUE_BYTES
+        || record.value.len() > READ_MAX_VALUE_BYTES
     {
         return Err("noncanonical TNS candidate metadata");
     }
@@ -259,7 +276,7 @@ pub fn verify_envelope(record: &DhtRecord) -> std::result::Result<(), &'static s
     ) {
         return Err("insufficient TNS candidate work");
     }
-    let signed = crate::dht::record_signable(record.key.as_bytes(), record.record_type, 0, &record.value);
+    let signed = crate::dht::record_signable(record.key.as_bytes(), record.record_type, 0, &record.ext, &record.value);
     if !tarnet_pq::p521_verify(&record.signer_pubkey, &signed, &record.signature) {
         return Err("invalid TNS envelope signature");
     }
@@ -309,6 +326,46 @@ fn build_expiring(
     seal_candidate(owner, label, lane, &plaintext, ttl)
 }
 
+/// The pair lane `lane` is sealed under, as (hash rank, cipher rank) in
+/// the publisher's lists: (0,0), (1,1), (0,2), (1,0). With two hashes and
+/// three ciphers that leaves a lane for a reader that refuses any one hash
+/// together with any one cipher (readers take any lane they can open).
+pub(crate) fn lane_pair(policy: &crate::suite::SuitePolicy, lane: u8) -> crate::suite::Choice {
+    const RANKS: [(usize, usize); 4] = [(0, 0), (1, 1), (0, 2), (1, 0)];
+    let (hashes, ciphers) = (policy.hashes(), policy.ciphers());
+    let (h, c) = RANKS[lane as usize % RANKS.len()];
+    crate::suite::Choice {
+        hash: hashes[h % hashes.len()],
+        cipher: ciphers[c % ciphers.len()],
+    }
+}
+
+#[cfg(test)]
+mod lane_tests {
+    use super::*;
+    use crate::suite::{CipherId, HashId, SuitePolicy};
+
+    #[test]
+    fn some_lane_survives_any_one_hash_and_one_cipher_refused() {
+        let p = SuitePolicy::default();
+        let lanes: Vec<_> = (0..4u8).map(|l| lane_pair(&p, l)).collect();
+        for h in HashId::ALL {
+            for c in CipherId::ALL {
+                assert!(
+                    lanes.iter().any(|l| l.hash != *h && l.cipher != *c),
+                    "no lane left with {h:?} and {c:?} refused: {lanes:?}"
+                );
+            }
+        }
+        // Any two ciphers refused.
+        for a in CipherId::ALL {
+            for b in CipherId::ALL {
+                assert!(lanes.iter().any(|l| l.cipher != *a && l.cipher != *b), "{a:?} + {b:?}");
+            }
+        }
+    }
+}
+
 fn seal_candidate(
     owner: &Keypair,
     label: &str,
@@ -318,7 +375,7 @@ fn seal_candidate(
 ) -> Result<VerifiedRecord> {
     let sid = owner.identity.service_id();
     let (public, q) = label_key(&ZoneKeys::of(owner)?, label, lane)?;
-    let encrypted = seal_lane(crate::suite::policy().preferred(), &sid, label, lane, &q, plaintext);
+    let encrypted = seal_lane(lane_pair(&crate::suite::policy(), lane), &sid, label, lane, &q, plaintext);
     if encrypted.len() + WORK_HEADER > MAX_VALUE_BYTES {
         return Err(Error::Protocol(
             "TNS record set exceeds the publication limit".into(),
@@ -334,10 +391,11 @@ fn seal_candidate(
     let mut value = vec![VERSION];
     value.extend_from_slice(&work.to_be_bytes());
     value.extend_from_slice(&encrypted);
-    let message = crate::dht::record_signable(q.as_bytes(), RecordType::TnsLabel, 0, &value);
+    let message = crate::dht::record_signable(q.as_bytes(), RecordType::TnsLabel, 0, &Default::default(), &value);
     let (signed_public, signature) = sign_blinded(owner, label, lane, &message)?;
     debug_assert_eq!(public, signed_public);
     let record = DhtRecord {
+        ext: Default::default(),
         key: q,
         record_type: RecordType::TnsLabel,
         sequence: 0,
@@ -365,7 +423,33 @@ pub struct Opened {
 /// Open a label candidate: check its envelope, decrypt it, and verify the
 /// zone's signature inside, including its expiry. A rooted zone's
 /// certificate must be in `certs`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn open(certs: &CertStore, zone: &ZoneKeys, label: &str, lane: u8, record: &DhtRecord) -> Option<Opened> {
+    open_or_need(certs, zone, label, lane, record).ok()
+}
+
+/// [`open`], saying which certificate to fetch when the inner signature
+/// names one the store doesn't hold (the owner recertified since this node
+/// last saw it): `Err(Some(r))`. `Err(None)` for anything else.
+pub fn open_or_need(
+    certs: &CertStore,
+    zone: &ZoneKeys,
+    label: &str,
+    lane: u8,
+    record: &DhtRecord,
+) -> std::result::Result<Opened, Option<tarnet_api::bundle::RootedRef>> {
+    let mut need = None;
+    open_inner(certs, zone, label, lane, record, &mut need).ok_or(need)
+}
+
+fn open_inner(
+    certs: &CertStore,
+    zone: &ZoneKeys,
+    label: &str,
+    lane: u8,
+    record: &DhtRecord,
+    need: &mut Option<tarnet_api::bundle::RootedRef>,
+) -> Option<Opened> {
     let sid = &zone.sid;
     let (public, q) = label_key(zone, label, lane).ok()?;
     if record.key != q || record.signer_pubkey != public || verify_envelope(record).is_err() {
@@ -390,6 +474,12 @@ pub fn open(certs: &CertStore, zone: &ZoneKeys, label: &str, lane: u8, record: &
     let ext = r.read_ext(&[]).ok()?;
     let sig_len = r.read_u16().ok()? as usize;
     let signature = r.read_bytes(sig_len).ok()?;
+    if let Some(tarnet_api::bundle::Signer::Rooted(rr)) = tarnet_api::bundle::Signer::parse(&inner_pk) {
+        if rr.sid == *sid && matches!(certs.lookup(&rr), crate::identity::Lookup::Missing) {
+            *need = Some(rr);
+            return None;
+        }
+    }
     if r.remaining() != 0
         || !crate::identity::verify_signed(
             certs,
@@ -549,7 +639,7 @@ mod tests {
         let ak = attacker.identity.signing.blind_key().unwrap();
         bad.signer_pubkey = ak.public().to_vec();
         bad.signature = ak
-            .sign(&crate::dht::record_signable(bad.key.as_bytes(), bad.record_type, 0, &bad.value), &[0; 32])
+            .sign(&crate::dht::record_signable(bad.key.as_bytes(), bad.record_type, 0, &bad.ext, &bad.value), &[0; 32])
             .to_vec();
         assert!(VerifiedRecord::verify_incoming(bad, &certs).is_err());
         let mut bad = valid;

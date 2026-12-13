@@ -122,8 +122,9 @@ prp(key, block(16)), prp⁻¹       a permutation on 128-bit blocks
 
 * The KEM is **named and negotiated everywhere**: offers list KEM ids, and
   every message carrying a KEM key or ciphertext names its id (link Hello
-  and rekey, CREATE, layer rekey, tunnel exchange, intro records,
-  INTRODUCE). A further KEM is a registry row and its code, never a wire
+  and rekey, CREATE, layer rekey, tunnel exchange, intro records, and
+  INTRODUCE's sealed payload, which names which of the service's static
+  keys it is sealed to). A further KEM is a registry row and its code, never a wire
   break.
 * **The two come from different families.** ML-KEM is a module lattice;
   HQC is code-based, NIST's 2025 pick as the non-lattice backup. P-521 is
@@ -139,7 +140,7 @@ prp(key, block(16)), prp⁻¹       a permutation on 128-bit blocks
   code-based KEM) and Classic McEliece (0.5–1 MB public keys, unusable for
   per-connection keys).
 * **Sizes stay bounded.** The link handshake buffer (`HS_BUF`) and relay
-  messages are capped at 64 KB, the wire's message limit. HQC alone fits in
+  messages are capped at 256 KiB, the wire's message limit. HQC alone fits in
   about 20 KB, but a handshake can also carry a hash-based backup machine
   key and signature, and a later algorithm must not need a flag day to fit.
   The cap is what a node *accepts*; what it sends is the size of the
@@ -167,7 +168,31 @@ changed by release:
 (`[crypto] refuse = ["aes"]`) moves entries to refused. It can only remove;
 it can't enable anything the build doesn't trust. A node that would be left
 without a hash, a cipher or a KEM refuses to start. KEM names:
-`mlkem1024_p521`, `hqc256_p521`.
+`mlkem1024_p521`, `hqc256_p521`. The same list takes signature algorithm
+names (`"ml-dsa-44"`, `"slh-dsa-shake-128f"`, …), which come off the
+signature trust lists ([identity](identity.md), "Signatures and trust
+policy"); a machine whose signing key is refused moves to its committed
+backup with the same PeerId, and a stored rooted identity none of whose
+everyday keys is still trusted is recertified at startup onto the
+creation defaults' everyday algorithms (`identity.default_signing`; same
+roots, same SID), and saved. If that setting is unset and the refusal
+removes the release default (ML-DSA-65), the next trusted everyday
+algorithm (ML-DSA-87, then Falcon-512, then SLH-DSA-SHAKE-128f) takes its
+place with a warning: the refusal alone is enough. The identity's own signed content stored
+under the replaced certificate is re-signed under the new one on load
+(same key, value, sequence and remaining lifetime); its descriptors and
+TNS lanes are republished as usual. Each algorithm size is its own name: refusing
+all of ML-DSA means `"ml-dsa-44"`, `"ml-dsa-65"` and `"ml-dsa-87"`; the
+bare `"ml-dsa"` stops startup as a typo. Names match loosely (case, `-`, `_` and `+`
+are ignored, so `"ML-KEM-1024+P-521"` works). A name that matches nothing
+but looks like a family the build has (`"ml-dsa-66"`, `"aes-128"`) stops
+startup as a likely typo; any other unknown name is ignored with a
+warning, so a release that drops an algorithm doesn't stop nodes whose
+config still refuses it. The daemon logs the effective policy at startup. The config is refused if it leaves no root,
+everyday, machine or post-quantum direct signature algorithm, or no
+default for new identities. Refusing P-521 makes throwaway identities
+unavailable (they are P-521 only). Refusing the default machine algorithm
+cuts the node off from nodes still signing only with it.
 
 **Policy at wire v13:**
 
@@ -212,7 +237,10 @@ answers.
   rekey and tunnel transcripts, the client-auth binding), it is taken with
   `H`, not the negotiated hash. Only key derivation uses the negotiated
   hash's `kdf`. A break of the negotiated hash then reaches keys, which the
-  KEM already protects, and never what a signature vouches for.
+  KEM already protects, and never what a signature vouches for. The link
+  handshake's running transcript (`th1`–`th3`) and its rekey binding are
+  the exception: they use the negotiated hash, because they are only KDF
+  input and AAD; the link signatures cover the raw messages.
 
 | Exchange | Offer in | Choice in | Signed raw by | Spec |
 |---|---|---|---|---|
@@ -223,20 +251,34 @@ answers.
 | Hidden service | the service's intro record | INTRODUCE (in clear, bound as AAD) | the intro record; the client's choice is bound by AEAD | identity, "Hidden services" |
 
 * **Circuit hops.** The initiator chooses for each waypoint from the
-  waypoint's signed hello. Without a hello, it offers its own preferred
-  pair; a waypoint that refuses it answers DESTROY and the initiator tries
-  its next pair. A forged DESTROY can only move the choice to another entry
-  the initiator itself accepts.
+  waypoint's signed hello, or its own preferred pair and KEM without one.
+  A hello can be hours old, so the waypoint may refuse what it advertised.
+  A failed EXTEND is retried with the next candidate: combinations from
+  the initiator's own lists that differ from the first in every primitive
+  it has a second of, so one refused primitive is skipped. A failure also
+  makes the next build through that waypoint start at the next candidate
+  (remembered for 30 minutes; a later success records the candidate that
+  worked). Anyone on the path can fake a failure, which is why the memory
+  is short. A forged failure can only move
+  the choice to another entry the initiator itself accepts.
+* **Cell-crypto versions.** CREATE names one cell-crypto version (2 at
+  wire v13). A later version (a different tag length, or a wide-block
+  construction) is advertised in the hello record's extension block, which
+  old nodes ignore; an initiator uses it only toward waypoints that
+  advertise it, and the retry above falls back to version 2.
 * **Hidden services.** There is no round trip to negotiate in, so the client
   picks from the service's signed intro record and names its pick in
   INTRODUCE. An intro point that rewrites the pick breaks the AEAD, and the
-  service drops the message. The service's static key is under one KEM,
-  which the client must accept; the client's ephemeral key uses its first
-  choice from the service's offer.
+  service drops the message. A service publishes one intro record per KEM
+  it accepts, each with its static key under that KEM; the client takes
+  the records under the KEM it ranks highest. The client's ephemeral key
+  uses its first choice from the service's offer.
 
 **KEM in the link handshake.** The initiator's Hello carries one key share,
-under its preferred KEM, and names that KEM. A responder that accepts it
-uses it. Otherwise it answers `HandshakeRetry(kem || ext)`, naming its first
+under its preferred KEM, and names that KEM. The responder uses it only if
+it is its own first choice from the Hello's offer, so an unauthenticated
+peer can't make it run a costlier KEM it merely accepts (HQC: a 7.3 KB
+share in, a 14.5 KB ciphertext out). Otherwise it answers `HandshakeRetry(kem || ext)`, naming its first
 choice from the Hello's offer, and the initiator sends a new Hello with a
 share under that KEM and an extension (`0x0001`, one byte) naming the KEM
 it replaces. One retry at most. The retry itself is unauthenticated, so the
@@ -248,9 +290,13 @@ handshake; it can't steer it.
 
 **KEM elsewhere.** CREATE and the tunnel exchange use the initiator's first
 choice from the peer's signed hello record, or its preferred KEM without
-one; a peer that refuses it answers DESTROY or drops the exchange. Layer
-rekeys use the initiator's preferred KEM and name it; the answer must name
-the same one. Link rekeys keep the handshake's KEM.
+one; a peer that refuses it answers DESTROY or drops the exchange, and
+circuit setup retries with another candidate (above). A tunnel exchange
+that gets no answer for its whole retry window makes the next one to that
+destination use the initiator's next KEM (remembered for 10 minutes, for
+the same reason). Layer rekeys use the
+KEM the layer's peer took at setup and name it; the answer must name the
+same one. Link rekeys keep the handshake's KEM.
 
 ## Stored objects
 
@@ -283,7 +329,7 @@ as signed.
 
 ```
 blob    = hash(u16) || cipher(u16) || aead(enc_key, 0, hash || cipher, plaintext)
-enc_key = hash("tarnet content v3 key", plaintext, 32)       the blob's hash
+enc_key = hash("tarnet content v4 key", hash || cipher || plaintext, 32)       the blob's hash
 chk     = H("tarnet content chk v3", blob, 32)
 handle  = enc_key(32) || chk(32)
 DHT key = H("tarnet content key v3", chk, 64)
@@ -316,7 +362,7 @@ context.
 | Route digest | BLAKE3 | `H` (both ends compute it alike) | `src/wire.rs:561,575` |
 | CREATE transcript, hop keys | BLAKE3 | transcript digest `H`, keys hop; CREATED signs raw | `src/circuit.rs:1363` |
 | Cell keystream, tag, trailer | XChaCha20, keyed BLAKE3, AES-256 | hop `stream`, end-layer `aead`, hop `prp` | `src/onion.rs`, `src/circuit.rs` |
-| Relay message id, SENDME digest | BLAKE3 | `H` (`"tarnet relay message id v2"`, `"tarnet sendme digest v2"`) | `src/circuit.rs:557` |
+| Relay message id | BLAKE3 | `H` (`"tarnet relay message id v2"`) | `src/circuit.rs:557` |
 | Layer rekey transcript | BLAKE3 | transcript `H`, keys hop | `src/circuit.rs:1804` |
 | Rendezvous transcript, secret, confirm | BLAKE3 | transcript `H`; secret and confirm chosen | `src/circuit.rs:1747-1758` |
 | INTRODUCE seal | XChaCha20-Poly1305 | chosen | `src/circuit.rs:1640-1696` |
@@ -387,7 +433,14 @@ planned here so that it never has to be improvised:
   practical collisions and no practical second preimages). Shared old
   addresses keep working through the redirect until then.
 * PeerIds, names and DHT locations are recomputed by every node; that part
-  is a network flag day, but no person re-shares anything.
+  is a network flag day, but no one re-shares an address. Two things are
+  derived from secrets only their holders have, so nodes can't recompute
+  them: content handles (`chk` is under `H`) must be published again and
+  re-shared, and pools (their root is `H` of the shared key) move to the
+  new root when their members next publish.
+* It is more than swapping the hash: the 32- and 64-byte id sizes, the
+  algorithm ids and the bundle layout belong to the same address format,
+  so a new `H` comes with a new bundle version.
 
 ## Rollout
 
@@ -411,33 +464,86 @@ breaks.
 ## Application API
 
 * `tarnet-api` exports `HashId`, `CipherId` and `KemAlgo` (with names).
-* `identity_kem_decap(sid, ct, context, hash)` takes the hash to combine
-  under; refused hashes are an error.
+* `identity_kem_decap(sid, kem, hash, context, ct)` and
+  `identity_kem_pubkey(sid, kem)` name the KEM (each identity has a static
+  key per KEM) and the hash to combine under; refused ones are an error.
 * Applications that encrypt or hash their own data follow the same rules:
   live exchanges negotiate, stored objects carry `hash || cipher`. The
   messenger is the first such application.
 
 ## Testing
 
-* The test suite runs three times in CI: with the v13 policy, with SHAKE256
-  and AES preferred, and with SHAKE256 and Serpent preferred.
-* A mixed `tarnet-topsim` network where half the nodes prefer each entry
-  checks that every exchange and object interoperates.
-* Refusal tests: with BLAKE3 refused on every node, with AES refused, with
-  ChaCha and AES refused together (Serpent alone), and with BLAKE3 and AES
-  refused together, the network still forms circuits, resolves TNS and
-  stores content.
-* A downgrade test: a man in the middle that strips entries from an offer
-  gets the handshake refused.
-* Known-answer vectors for every registry entry, including the ChaCha
-  Feistel `prp`.
+What exists (wire v13):
+
+* Known-answer and cross-implementation tests for every registry entry
+  (`src/suite.rs`): AEADs, streams and block permutations against
+  independent implementations (Serpent against Botan), the ChaCha Feistel
+  `prp` against a frozen vector, both hashes against their definitions,
+  policy ranking and refusal.
+* `tests/kem_fallback.rs`: with ML-KEM refused on every node, links,
+  circuits through three relays and layer rekeys run on HQC; with HQC
+  preferred, a hidden-service connection works end to end.
+* Unit tests for the fallback logic (circuit candidates, machine backup
+  keys, replaced and revoked certificates, intro records per KEM).
+
+Not yet (the policy is process-wide, so these need separate processes or a
+per-node policy):
+
+* The whole suite under other policies (SHAKE256 + AES, SHAKE256 +
+  Serpent preferred).
+* A mixed `tarnet-topsim` network where nodes prefer different entries.
+* Refusal runs for BLAKE3, AES, ChaCha + AES, and BLAKE3 + AES.
+* A man-in-the-middle test that strips offer entries.
 
 ## Open
 
-* **HQC identity keys.** Static identity KEM keys are ML-KEM only, so
-  after a lattice break hidden services would also need identities with an
-  HQC key (7.3 KB more per bundle and intro record). The bundle already
-  names its KEM, so this is a new identity generation, not a wire break.
+* **Outside the registries.** These don't follow `[crypto] refuse`:
+  * `wss://` links (rustls) and the WebRTC transport (DTLS). Both only
+    wrap the link, which seals its own frames under the negotiated cipher.
+  * The P-521 signer's hedged nonce: ChaCha20 seeded with SHA-512 over the
+    key, the message and fresh randomness. Local, and P-521 is the hedge.
+  * The mainline-DHT bootstrap infohash: SHA-1 of `"tarnet-v1" || PeerId`.
+    Only a rendezvous hint; the link handshake authenticates the peer.
+* **Content handles with BLAKE3 refused.** `chk` is SHAKE256, and a blob
+  written under the SHAKE256 entry derives its key with SHAKE256 too, so
+  its handle rests on one family. Handles written under BLAKE3 keep two.
+* **Writers pick one pair or key for some stored objects.** Content blobs
+  and pool records are sealed under the writer's preferred pair, pool
+  records signed by one disposable key, and a default identity has one
+  everyday key (ML-DSA-65). A reader that refuses the pair or algorithm
+  can't use them until the writer republishes under another, or the
+  identity recertifies. TNS lanes are spread across pairs (see
+  [tns](tns.md)).
+* **TNS blinding is a versioned scheme, not a registry entry.** Storage
+  admission of TNS labels uses P-521 blinded keys, and refusing `p-521`
+  in config does not stop it (there is no second scheme to fall back to;
+  P-521 there only gates admission, readers authenticate with the
+  identity signature inside). Replacing it is the envelope-version path in
+  [tns](tns.md), "Changing the blinding scheme": certificates may carry
+  one blind key per scheme. Throwaway identities are P-521 only; refusing
+  P-521 turns them off.
+* **Certificate chunks use the writer's preferred pair.** A certificate
+  too large for one record (three roots) travels as `Content` chunks sealed
+  under the publisher's first hash and cipher; a reader that refuses that
+  pair can't fetch it until the publisher's policy changes. The pointer's
+  extension block leaves room for a second set of handles under another
+  pair without a break.
+* **IPC carries algorithm ids raw.** `list_identities` reports scheme,
+  signer kind and KEM as integers; a client skips an entry naming an id it
+  doesn't know instead of failing the whole list, and reports every KEM an
+  identity can be reached under (each derives from its seed).
+* **Static KEM key rotation.** `kem_generation` is stored and feeds the
+  derivation, but nothing bumps it yet; a compromised static key has no
+  rotation path. Adding one is a release (intro records carry the key).
+* **Message size.** Message and field lengths are u32 (wire v13), with
+  receivers capping a message at 256 KiB. Today's largest handshake (HQC
+  plus an SLH-DSA signature) is under 50 KB, so algorithms several times
+  larger fit; raising the cap is a release, not a format change, once
+  enough nodes accept the larger size.
+  Below that, the receive-side caps sit above what this release writes so
+  later releases have room: DHT storage admits values up to 64,000 bytes
+  (this release writes at most 60 KiB) and certificates up to 1 MiB (today's
+  are about 40 KB; larger ones travel as chunks behind a pointer).
 
 * **A third hash family** for the day both shipped ones are in doubt. A
   standardized design unrelated to both, if one appears; SHA-512 is

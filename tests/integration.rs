@@ -659,6 +659,7 @@ fn signature_validation_on_get_response() {
     let kp = Keypair::generate();
     let pubkey = kp.identity.signing.signing_pubkey_bytes();
     let put = DhtPutMsg {
+        ext: Default::default(),
         key: [0xAA; 64],
         record_type: RecordType::Hello,
         sequence: 1,
@@ -683,6 +684,7 @@ fn signature_validation_on_get_response() {
 
     // Create one with a valid signature
     let mut put_valid = DhtPutMsg {
+        ext: Default::default(),
         key: [0xBB; 64],
         record_type: RecordType::Hello,
         sequence: 1,
@@ -737,6 +739,7 @@ fn dht_get_msg_new_fields_roundtrip() {
 #[test]
 fn dht_get_response_with_query_token_roundtrip() {
     let resp = DhtGetResponseMsg {
+        ext: Default::default(),
         query_token: [0xAA; 32],
         key: [0xDD; 64],
         records: vec![],
@@ -766,8 +769,9 @@ fn rekey_msg_roundtrip() {
     let pubkey = kp.identity.signing.signing_pubkey_bytes();
     let transcript = [7u8; 64];
     let mut rekey = RekeyMsg {
+        ext: Default::default(),
         epoch: 3,
-        kem_algo: kp.identity.kem_algo() as u8,
+        kem_algo: kp.identity.kem.algo().as_u8(),
         kem_pubkey: vec![0xDD; 8],
         kem_ciphertext: vec![0xEE; 16],
         signature: vec![0u8; 64],
@@ -776,7 +780,7 @@ fn rekey_msg_roundtrip() {
 
     let bytes = rekey.to_bytes();
     let decoded = RekeyMsg::from_bytes(&bytes).unwrap();
-    assert_eq!(decoded.kem_algo, kp.identity.kem_algo() as u8);
+    assert_eq!(decoded.kem_algo, kp.identity.kem.algo().as_u8());
     assert_eq!(decoded.epoch, 3);
 
     let check = |t: &[u8; 64], m: &RekeyMsg| {
@@ -946,9 +950,11 @@ async fn node_db_restores_sequences_and_records() {
     assert_eq!(restored_signed.len(), 1);
     assert_eq!(restored_signed[0].1, b"payload");
 
-    // Verify metadata persisted
-    assert_eq!(db.get_metadata("hello_sequence").unwrap(), Some(1));
-    assert!(db.get_metadata("signed_content_sequence").unwrap().unwrap() >= 1);
+    // Verify metadata persisted. Counters start at wall-clock seconds, so
+    // a node that lost state.db still outranks its old records.
+    let secs = (nanos / 1_000_000_000) as u64;
+    assert!(db.get_metadata("hello_sequence").unwrap().unwrap() > secs);
+    assert!(db.get_metadata("signed_content_sequence").unwrap().unwrap() > secs);
 
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
@@ -1343,13 +1349,22 @@ async fn hidden_service_rendezvous() {
     let resolution = tarnet::tns::resolve(&*node_a, service_id_c, "intro").await;
     match resolution {
         tarnet::tns::TnsResolution::Records(records) => {
-            assert_eq!(records.len(), 1);
-            match &records[0] {
-                tarnet::tns::TnsRecord::IntroductionPoint { relay_peer_id, .. } => {
-                    assert_eq!(*relay_peer_id, node_b.peer_id());
+            // One record per KEM the service accepts, all through B.
+            let kems = tarnet::suite::policy().kems().len();
+            assert_eq!(records.len(), kems);
+            let mut seen = Vec::new();
+            for record in &records {
+                match record {
+                    tarnet::tns::TnsRecord::IntroductionPoint { relay_peer_id, kem_algo, .. } => {
+                        assert_eq!(*relay_peer_id, node_b.peer_id());
+                        seen.push(*kem_algo);
+                    }
+                    other => panic!("expected IntroductionPoint, got {:?}", other),
                 }
-                other => panic!("expected IntroductionPoint, got {:?}", other),
             }
+            seen.sort();
+            seen.dedup();
+            assert_eq!(seen.len(), kems);
         }
         other => panic!("expected Records, got {:?}", other),
     }
@@ -1368,7 +1383,7 @@ async fn hidden_service_rendezvous() {
 
     // A connects to C directly via the rendezvous protocol,
     // bypassing circuit_connect's direct-route attempts.
-    let kem_algo = default_kp_c.identity.kem_algo() as u8;
+    let kem_algo = default_kp_c.identity.kem.algo().as_u8();
     let kem_pubkey = default_kp_c.identity.kem.kem_pubkey_bytes();
     // The intro points C actually registered at.
     let intro_points: Vec<_> = node_c
@@ -1550,7 +1565,7 @@ async fn hidden_service_multi_non_default_reachable() {
         .map(|p| {
             (
                 p,
-                kp2.identity.kem_algo() as u8,
+                kp2.identity.kem.algo().as_u8(),
                 kp2.identity.kem.kem_pubkey_bytes(),
                 tarnet::suite::policy().offer(),
             )
@@ -1582,7 +1597,7 @@ async fn hidden_service_multi_non_default_reachable() {
 }
 
 /// Test: flow control allows bulk data transfer.
-/// Sends far more cells than CWND_INIT (4) — if SENDME is broken, the
+/// Sends far more cells than the stream's initial window — if flow control is broken, the
 /// sender would stall after 4 cells and the recv side would time out.
 #[tokio::test]
 async fn flow_control_bulk_transfer() {
@@ -1633,9 +1648,8 @@ async fn flow_control_bulk_transfer() {
         .expect("accept timed out")
         .expect("accept task failed");
 
-    // Send 200 cells worth of data — far exceeds CWND_INIT (4).
-    // This exercises the full SENDME loop: sender blocks at window,
-    // receiver sends SENDME every 32 cells, sender unblocks.
+    // Send 200 cells worth of data, far past the stream's initial window:
+    // the sender must block at the window and resume on acks.
     let num_messages = 200;
     let payload = vec![0xABu8; 1000]; // ~1 cell each
 
@@ -1748,87 +1762,6 @@ async fn link_backpressure_drops_cells() {
         "all {} cells arrived — backpressure did not drop any",
         total
     );
-}
-
-/// Unit test: CongestionWindow stall recovery.
-#[test]
-fn congestion_window_stall_recovery() {
-    use tarnet::circuit::{CongestionWindow, CWND_INIT, CWND_MIN};
-
-    let mut cw = CongestionWindow::new();
-
-    // Fill the window completely.
-    for _ in 0..CWND_INIT {
-        assert!(cw.can_send());
-        cw.on_send();
-    }
-    assert!(!cw.can_send(), "window should be full");
-
-    // Simulate a SENDME arriving.
-    cw.on_sendme();
-    assert!(cw.can_send(), "window should open after SENDME");
-    let cwnd_after_sendme = cw.cwnd;
-
-    // Fill again past the new window.
-    while cw.can_send() {
-        cw.on_send();
-    }
-    assert!(!cw.can_send());
-
-    // check_stall should not fire immediately (last_sendme_at is recent).
-    assert!(!cw.check_stall(), "should not stall when SENDME was recent");
-    assert!(!cw.can_send(), "window still full");
-
-    // Backdate last_sendme_at to simulate timeout.
-    cw.last_sendme_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(15));
-    assert!(cw.check_stall(), "should detect stall after timeout");
-    assert!(
-        cw.can_send(),
-        "probe window should be open after stall recovery"
-    );
-
-    // Verify the window was halved (loss event).
-    let expected_cwnd = (cwnd_after_sendme / 2).max(CWND_MIN);
-    assert_eq!(cw.cwnd, expected_cwnd);
-}
-
-/// Unit test: receiver-side window drops cells when exhausted.
-#[test]
-fn receiver_window_enforced() {
-    use tarnet::circuit::{CongestionWindow, RECV_WINDOW_INIT, SENDME_INC};
-
-    let mut cw = CongestionWindow::new();
-
-    // Deliver RECV_WINDOW_INIT cells — should all succeed.
-    let mut sendme_count = 0u32;
-    for i in 0..RECV_WINDOW_INIT {
-        assert!(cw.can_receive(), "should accept cell {}", i);
-        let digest = [i as u8; 16];
-        if cw.on_deliver(digest) {
-            sendme_count += 1;
-            // on_deliver replenishes recv_allowed by SENDME_INC when it returns true.
-        }
-    }
-
-    // We should have sent RECV_WINDOW_INIT / SENDME_INC SENDMEs.
-    assert_eq!(sendme_count, RECV_WINDOW_INIT / SENDME_INC);
-
-    // The window should still be open because each SENDME replenished it.
-    // But if the sender kept sending without us sending SENDMEs (misbehaving),
-    // the window should eventually close. Let's simulate that by NOT crediting.
-    // Reset to test pure exhaustion.
-    let mut cw2 = CongestionWindow::new();
-    // Exhaust without replenishment: deliver cells but ignore the SENDME signal.
-    for _ in 0..RECV_WINDOW_INIT {
-        assert!(cw2.can_receive());
-        cw2.recv_allowed = cw2.recv_allowed.saturating_sub(1);
-        cw2.deliver_count += 1;
-        if cw2.deliver_count >= SENDME_INC {
-            cw2.deliver_count = 0;
-            // Don't replenish — simulating the sender ignoring SENDME.
-        }
-    }
-    assert!(!cw2.can_receive(), "window should be exhausted");
 }
 
 // ── Resource pool (virtual cluster) round-trip ──

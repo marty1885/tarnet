@@ -99,11 +99,14 @@ impl Node {
         let knows = msg.target == me
             || links.contains(&msg.target)
             || self.routing_table.lock().await.lookup(&msg.target).is_some();
-        if knows {
+        // A node that answers consumes the extensions; one that floods the
+        // search on only passes them along.
+        if knows && msg.ext.unknown_critical(&[]).is_none() {
             if let Some(s) = self.search.seen.lock().await.get_mut(&msg.nonce) {
                 s.answered = true;
             }
             let found = RouteSearchFoundMsg {
+                ext: Default::default(),
                 nonce: msg.nonce,
                 target: msg.target,
                 hops: vec![me],
@@ -137,7 +140,7 @@ impl Node {
             .waiters
             .inspect(&msg.nonce, |(_, target)| *target)
         {
-            if expected != msg.target {
+            if expected != msg.target || msg.ext.unknown_critical(&[]).is_some() {
                 return Ok(());
             }
             // Stateful input validation lives at the dispatch boundary: turn
@@ -217,6 +220,7 @@ impl Node {
             let (tx, rx) = oneshot::channel();
             let _request = self.search.waiters.register(nonce, (tx, *target))?;
             let msg = RouteSearchMsg {
+                ext: Default::default(),
                 nonce,
                 target: *target,
                 ttl,
@@ -284,6 +288,7 @@ mod response_regressions {
         node.remember_search(nonce, PeerId([4; 32]), target, false)
             .await;
         let mut msg = RouteSearchFoundMsg {
+            ext: Default::default(),
             nonce,
             target,
             hops: vec![node.peer_id(), from],
@@ -325,6 +330,7 @@ mod response_regressions {
         let (tx, _rx) = oneshot::channel();
         let _request = node.search.waiters.register(nonce, (tx, target)).unwrap();
         let msg = RouteSearchFoundMsg {
+            ext: Default::default(),
             nonce,
             target,
             hops: vec![from],

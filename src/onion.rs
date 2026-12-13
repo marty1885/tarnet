@@ -68,8 +68,11 @@ pub struct LayerKeys {
     /// keystream calls to key).
     #[zeroize(skip)]
     prp: Arc<Prp>,
-    /// Base of the end-layer keystream and MAC keys.
+    /// Base of the end-layer AEAD keys.
     end: Ratchet,
+    /// The secret the layer's first end-to-end rekey chains from (the same
+    /// in both directions); later rekeys chain from their own secrets.
+    rekey_seed: [u8; 32],
 }
 
 /// One epoch's end-layer key: the cipher's AEAD seals the body and writes
@@ -111,7 +114,13 @@ impl LayerKeys {
             stream: *key("stream"),
             prp: Arc::new(suite.cipher.prp(&key("prp"))),
             end: Ratchet::new(suite.hash, *key("end")),
+            rekey_seed: *suite.hash.kdf("tarnet layer rekey seed v4", &[secret, transcript]),
         }
+    }
+
+    /// See [`LayerKeys::rekey_seed`](Self): what a first rekey chains from.
+    pub fn rekey_seed(&self) -> [u8; 32] {
+        self.rekey_seed
     }
 
     /// The layer's hash and cipher.
@@ -516,6 +525,11 @@ impl OnionLayers {
     /// The innermost layer's hash and cipher.
     pub fn last_suite(&self) -> Option<Choice> {
         self.hops.last().map(HopKey::suite)
+    }
+
+    /// The innermost layer's rekey seed ([`LayerKeys::rekey_seed`]).
+    pub fn last_rekey_seed(&self) -> Option<[u8; 32]> {
+        self.hops.last().map(|h| h.forward.rekey_seed())
     }
 
     pub fn len(&self) -> usize {

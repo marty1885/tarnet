@@ -64,9 +64,36 @@ wire format or local policy and can change by release.
 | Root and machine key derivation from the seed | "Key derivation" |
 | The certificate format and its signed message | "Certificates" |
 | The signature container and the rule for checking it | "Signatures and trust policy" |
+| The machine key's committed slots (one everyday key plus ML-DSA-87 and SLH-DSA-SHAKE-128f backups): if all three are refused the node needs a new PeerId, which is cheap since nobody shares PeerIds | "Identifiers" |
+
+The stored identity blob (`version(u8) || kind(u8) || seed || generations
+|| kind-specific body`, version 3) is not frozen: a later release reads
+older versions and writes a new one.
 
 The trust policy itself (which algorithms are currently trusted) is not
 frozen: it is a table in code, changed by release.
+
+Beyond identities, these are fixed for the network (changing them is a wire
+break, or for names under `H` the migration in [agility](agility.md),
+"Changing `H`"):
+
+* Names every node computes alike under `H`: DHT ids, directory placement,
+  the bloom index, TNS locations and lanes, pool roots, port ids (including
+  vhost ports), route digests, content `chk` and keys, certificate ids
+  (stored in every node's certificate floors and revocations), and the 32-
+  and 64-byte id sizes.
+* The wire header (`version(u8) || type(u16) || length(u32)`; receivers
+  accept at most 256 KiB, a cap a later release can raise without a format
+  change) and message type ids; the 512-byte cell (only a new
+  cell-crypto version moves it); link frame sizes.
+* The extension block and offer/choice encodings, including their `u8`
+  counts.
+* The cipher interface (256-bit key, 128-bit block, 96-bit AEAD nonce,
+  16-byte tag) and the 32-byte MAC key: a cipher or hash outside that shape
+  needs a new cell-crypto version and code, not just a registry entry.
+* The KEM and blind seed labels are not frozen in the sense that keys move
+  by their generation counter `g`; changing a label itself changes the
+  identity's published KEM or blind keys.
 
 ## Encoding
 
@@ -113,24 +140,49 @@ frozen: it is a table in code, changed by release.
 
 ### KEM combiner
 
+Two KEMs are registered, each ECDH P-521 hybridized with a post-quantum KEM.
+The `u8` ids that name them in messages are in [agility](agility.md),
+"KEMs": `0x04` ML-KEM-1024 + P-521 and `0x05` HQC-256 + P-521. (The `u32`
+id `0x0000_0100` above names the ML-KEM key type inside bundles; the `u8` id
+names the whole exchange.)
+
 ```
-pk = pk_P(67, compressed) || ek_M(1568)
-(ct_M, ss_M) = ML-KEM-1024.Encaps(ek_M)
-(ct_P, ss_P) = ephemeral ECDH P-521 with pk_P     ct_P = the ephemeral key, compressed
-                                                  ss_P = the shared x-coordinate (66)
-ct = ct_P(67) || ct_M(1568)
-ss = hash("tarnet kem v4", ss_M || ss_P || ct_P || pk_P, 32)      wire v13
+P-521 half (both KEMs):
+  pk_P = SEC1 compressed point, 67 B (0x02 or 0x03, then x)
+  (ct_P, ss_P): a fresh ephemeral P-521 key; ct_P = its compressed public
+                key (67 B); ss_P = ECDH shared x-coordinate (66 B, big-endian,
+                no hashing). Points are checked to be on the curve and not
+                the identity; a failure is a hard error.
+
+0x04  ML-KEM-1024 + P-521
+  pk = pk_P(67) || ek_M(1568)                       1635 B
+  (ct_M, ss_M) = ML-KEM-1024.Encaps(ek_M)           FIPS 203, ss_M 32 B
+  ct = ct_P(67) || ct_M(1568)                       1635 B
+  ss = hash("tarnet kem v4", ss_M || ss_P || ct_P || pk_P, 32)
+
+0x05  HQC-256 + P-521
+  pk = pk_P(67) || ek_H(7237)                       7304 B
+  (ct_H, ss_H) = HQC-256.Encaps(ek_H)               ss_H 32 B
+  ct = ct_P(67) || ct_H(14421)                      14488 B
+  ss = hash("tarnet kem hqc256 p521 v1",
+            ss_H || ct_H || ss_P || ct_P || pk_P, 32)
 ```
 
-The X-Wing structure as in v2, with P-521 in place of X25519. ML-KEM's own
-secret binds `ct_M`. Points are checked to be on the curve and not the
-identity; a failure is a hard error.
-
+* Both are laid out `P-521 part || post-quantum part`, in key and in
+  ciphertext; a reader splits at byte 67 and refuses any other total length.
+* The input order is exactly as written, no length prefixes (every field has
+  a fixed size under its KEM). The ML-KEM combiner is X-Wing's: ML-KEM's own
+  secret already binds `ct_M`. HQC's secret isn't relied on to bind `ct_H`,
+  so `ct_H` is in its combiner input as well.
+* HQC-256 is the draft FIPS 207 parameter set (RustCrypto `hqc-kem`
+  0.1.0-rc.2: public key 7237 B, ciphertext 14421 B, shared secret 32 B).
+  Its encapsulation takes a 32-byte message and a 16-byte salt, both fresh
+  random bytes.
 * **The id names the keys, not the combiner.** `hash` is the hash of the
   context the KEM runs in: the link's, the hop's, the tunnel's, the one a
   hidden-service client chose, or the one an application names (see
-  [agility](agility.md)). Bundles commit to the KEM key under this id, so
-  the id itself must never change.
+  [agility](agility.md)). Bundles commit to the KEM key under the `u32` id,
+  so that id must never change.
 * Wire v12 fixed `BLAKE3-derive_key("tarnet kem v3", …)` here.
 
 ## Identifiers
@@ -166,9 +218,12 @@ derivation"):
 | ML-DSA-87 | Backup, if ML-DSA-44's margin is lost |
 | SLH-DSA-SHAKE-128f | Emergency backup if lattices fail; signs in milliseconds, 17 KB signatures |
 
-A release switches machines to a backup by trusting it and distrusting
-ML-DSA-44. Machines then reveal the backup; PeerIds stay the same. A machine
-bundle revealing ML-DSA-44 is about 1.4 KB.
+A machine signs with the first of the three, in that order, that its own
+policy doesn't refuse, and reveals only that one; the other two stay
+leaves. So an operator moves a machine to a backup by refusing ML-DSA-44
+in `[crypto] refuse`, and its PeerId stays the same. Verifiers already
+trust all three, so nodes that haven't changed their policy accept it. A
+machine bundle revealing ML-DSA-44 is about 1.4 KB, ML-DSA-87 about 2.7 KB.
 
 ### Direct identities
 
@@ -206,7 +261,8 @@ cert_id = H("tarnet keyset id v2", body)
 
 * **The roots must hash to `sid`** as a kind 0x03 bundle with every slot in
   form 0.
-* **Flags:** bit 0 = critical; the other bits must be zero. A verifier that
+* **Flags:** bit 0 = critical; bits 1–3 are reserved and must be zero;
+  bits 4–7 are ignored when unknown (advisory flags). A verifier that
   doesn't know a field's type ignores it, unless it is critical, in which
   case it refuses the certificate. New key roles and attributes can therefore
   be added without a reset; only verifiers that predate a critical field
@@ -216,10 +272,51 @@ cert_id = H("tarnet keyset id v2", body)
   | Type | Name | Value | Rule |
   |---|---|---|---|
   | `0x0001` | `sign-key` | `algo(u32) \|\| pk` | At least one; at most one per algorithm |
-  | `0x0002` | `blind-key` | `algo(u32) \|\| pk` | At most one; the TNS envelope key (P-521 today) |
+  | `0x0002` | `blind-key` | `algo(u32) \|\| pk` | At most one per algorithm; the TNS envelope key (P-521 today) |
   | `0x0003` | `retired` | empty, critical | Refuse signatures by the identity except on the ZoneKey descriptor carrying this certificate |
   | `0x0004` | `successor` | `sid(32)` | At most one. A hint that the identity continues as another SID |
+  | `0x0005` | `revokes-below` | `seq(u64)` | At most one, at most the certificate's own sequence. Certificates of this identity below `seq` are compromised (see "Replaced certificates") |
 
+* **Replaced certificates (wire v13).** A network message is checked only
+  against the identity's current certificate. A signature an application
+  stored and checks later (`identity_verify`) may name a certificate a
+  newer one replaced, and still verifies under it: a routine rotation or
+  algorithm migration doesn't invalidate what was signed before.
+  * The exception is `revokes-below`. An owner whose key leaked
+    recertifies with it (`recertify_revoking`), and every node that sees
+    that certificate, or any later one (re-issue copies the field),
+    refuses signatures under the older certificates.
+  * Without trusted time a thief holding an unrevoked old key can still
+    sign as the old certificate; applications that care judge a signature
+    when they first accept it and keep their verdict.
+  * Nodes keep replaced certificates they verified (8 MB, least recently
+    used first) and serve them by id like current ones; anyone can check a
+    copy against its id and roots.
+  * An identity keeps its last 8 replaced certificates fetchable: each is
+    published with the zone descriptor as a `CertArchive` record at
+    `H64("tarnet replaced cert v1", sid || cert_id)`, signed by the
+    identity under its current certificate, so only the identity can write
+    there ([dht](dht.md)).
+  * A node fetches replaced certificates only for an application's request
+    (`identity_verify`, `identity_certificate`): the current certificate
+    first, then the `CertArchive` record. Network messages never cause it,
+    so a peer can't make a node verify old certificates.
+    `import_certificate(bytes)` hands one in directly, for history older
+    than what the identity keeps.
+* **Certificates without a P-521 blind key load.** A later TNS scheme may
+  drop P-521; an identity whose certificate has no P-521 blind key loads
+  and works, without P-521 blinding.
+
+* **Re-issuing keeps what it doesn't understand.** A new certificate for
+  the same identity (key rotation, retirement) copies every field the
+  issuing release doesn't interpret: unknown non-critical fields and blind
+  keys under other schemes. An older release rotating keys therefore can't
+  drop what a newer one added.
+* **Loading doesn't apply today's trust lists.** A stored identity loads if
+  its keys derive from the seed, whatever the current policy trusts. A
+  release that distrusts an algorithm only stops it being used to sign and
+  verify; the owner can still load the identity and recertify it onto
+  trusted algorithms.
 * **Sequence:** a verifier keeps the highest sequence it has accepted for each
   SID (its floor). It refuses a certificate below the floor, and a different
   certificate with the same sequence. There is no expiry: nothing compares
@@ -229,7 +326,12 @@ cert_id = H("tarnet keyset id v2", body)
   most recently. A store accepts identities it has no floor for at 20 per
   second after a burst of 2000, so pushing a followed identity's floor out
   takes most of an hour of sustained effort, and any use of the identity
-  meanwhile keeps it.
+  meanwhile keeps it. Floors and the highest `revokes-below` seen are
+  persisted (`state.db`, table `cert_floors`, written once a minute and
+  seeded at startup), so a restart doesn't reopen rollback to a replaced
+  or revoked certificate; a floor only rises. The node's own identities
+  aren't written there (their rows carry their certificates, and a
+  throwaway's SID never reaches the disk).
 * **Size** with the default roots and one ML-DSA-65 key: about 40 KB, almost
   all of it the SLH-DSA signature. A node fetches it once per identity it
   learns and caches it.
@@ -270,14 +372,28 @@ the trusted set `T` for the signer's role:
   Because entries can be ignored, never identify a message by hashing its
   signature.
 
-**Trust policy, wire v12** (`src/identity/policy.rs`; not frozen):
+**Trust policy, wire v13** (`src/identity/policy.rs`; not frozen):
 
 | Role | Trusted | Used when creating |
 |---|---|---|
 | Roots | ML-DSA-87, SLH-DSA-SHAKE-256s, SLH-DSA-SHA2-256s | SLH-DSA-SHAKE-256s + ML-DSA-87 |
-| Identity signing | ML-DSA-65, ML-DSA-87, Falcon-512 | ML-DSA-65 (each identity picks) |
-| Machine | ML-DSA-44, ML-DSA-87, SLH-DSA-SHAKE-128f | ML-DSA-44 revealed |
-| Direct | P-521, ML-DSA-44 | P-521 (throwaways), ML-DSA-44 (disposable) |
+| Identity signing | ML-DSA-65, ML-DSA-87, Falcon-512, SLH-DSA-SHAKE-128f | ML-DSA-65 (each identity picks) |
+| Machine | ML-DSA-44, ML-DSA-87, SLH-DSA-SHAKE-128f | the first not refused, revealed |
+| Direct | P-521, ML-DSA-44, SLH-DSA-SHAKE-128f | P-521 (throwaways), the first post-quantum one not refused (disposable) |
+
+* **SLH-DSA is trusted for everyday and direct signing though nothing uses
+  it by default.** After a lattice break, identities recertify onto it, and
+  nodes already deployed must accept that without a release. A node
+  recertifies its stored identities itself at startup when `[crypto]
+  refuse` leaves none of their everyday keys trusted, onto
+  `identity.default_signing`, or, if that's unset and the default is
+  refused, the first everyday algorithm still trusted. Its
+  signatures are about 17 KB.
+* **Operators refuse signature algorithms in config.** `[crypto] refuse`
+  takes signature algorithm names (`"ml-dsa-44"`, `"falcon-512"`, …)
+  besides hashes, ciphers and KEMs. They are removed from every list above
+  at startup; refusing every root, everyday or machine algorithm is an
+  error.
 | TNS blinding | P-521 | P-521 |
 | KEM | ML-KEM-1024 + P-521 | the same |
 
@@ -295,6 +411,8 @@ signing key, a, generation g = H("tarnet sign v3", seed || a(u32) || g(u32), len
 blind key, a, generation g   = H("tarnet blind v3", seed || a(u32) || g(u32), len(a))
 static KEM, generation g     = H("tarnet kem v3", seed || g(u32), 64 + 66)
                                ML-KEM-1024 (d, z) = first 64; P-521 scalar = the rest
+static HQC KEM, generation g = H("tarnet kem hqc v3", seed || g(u32), 32 + 66)
+                               HQC-256 key seed = first 32; P-521 scalar = the rest
 ```
 
 | Algorithm | `len(a)` | Used as |
@@ -326,23 +444,27 @@ responder's static and ephemeral KEM keys, and signatures. Whether a link
 got PQ depended on the responder's advertised scheme, and session keys came
 from the shared secret alone.
 
-v2 has SIGMA-I shape with a single ephemeral KEM. Message types: 1 is
-`HandshakeHello`, 2 and 3 are `HandshakeAuth` (one layout per direction),
-4 is `HandshakeConfirm`, 6 is `HandshakeRetry`. Wire v13 (link handshake
+v2 has SIGMA-I shape with a single ephemeral KEM. Message types (the full
+registry is in [routing](routing.md), "Message type registry"): `0x0001`
+`HandshakeHello`, `0x0002` `HandshakeAuth` (the same type in both
+directions, one layout each: the responder's is the first Auth, the
+initiator's the second), `0x0003` `HandshakeConfirm`, `0x0004` `Rekey`,
+`0x0005` `Keepalive`, `0x0006` `HandshakeRetry`. Wire v13 (link handshake
 v3) adds the hash, cipher and KEM negotiation of [agility](agility.md) and
 signs raw bytes:
 
 ```
-1. I → R   Hello:    min(u8) || max(u8) || offer || nonce_i(32) || kem(u8) || len(u16)
+1. I → R   Hello:    min(u8) || max(u8) || offer || nonce_i(32) || kem(u8) || len(u32)
                      || eph_pk_i || ext_h
    R → I   Retry:    kem(u8) || ext   only if R refuses the share's KEM; I then sends
                                   a new Hello under that KEM, ext_h entry 0x0001 =
                                   the KEM it replaces (agility.md, "KEM in the
                                   link handshake")
 2. R → I   Auth:     version || min || max || hash(u16) || cipher(u16) || nonce_r(32)
-                     || len(u16) || ct || len(u16) || seal(hs_r, th1; bundle_r, sig_r, ext_r)
-3. I → R   Auth:     len(u16) || seal(hs_i, th2; bundle_i, sig_i, ext_i)
-4. R → I   Confirm:  hash("tarnet link v3 confirm", session)
+                     || len(u32) || ct || len(u32) || seal(hs_r, th1; bundle_r, sig_r, ext_r)
+3. I → R   Auth:     len(u32) || seal(hs_i, th2; bundle_i, sig_i, ext_i)
+4. R → I   Confirm:  mac(hash("tarnet link v4 confirm key", session),
+                         "tarnet link v4 confirm responder", th3)   (32 bytes)
 
 ext_h, ext_r, ext_i = extension blocks (routing.md, "Encoding rules"); ext_h
           travels in the clear for what must be known before keys exist,
@@ -356,7 +478,7 @@ th1     = hash("tarnet link v3 th1", len||m1 || len||m2)
 hs_r    = hash("tarnet link v3 handshake responder", ss || th1)
 hs_i    = hash("tarnet link v3 handshake initiator", ss || th1)
 seal    = cipher's aead, zero nonce (each key used once), AAD = the th
-          over len(u16)||bundle||len(u16)||sig||ext
+          over len(u32)||bundle||len(u32)||sig||ext
 sig_r   over "tarnet link responder v3" || len||m1 || len||m2 || len||bundle_r
           || len||ext_r
 th2     = hash("tarnet link v3 th2", th1 || len||bundle_r || len||sig_r)
@@ -405,10 +527,10 @@ secret wasn't mixed in, the algorithm was the weaker of the two identities'
 schemes, and the signature covered only `algo || pk || ct`.
 
 ```
-Rekey = epoch(u64) || kem_algo(u8) || len||kem_pubkey || len||kem_ct || len||sig
+Rekey = epoch(u64) || kem_algo(u8) || len||kem_pubkey || len||kem_ct || ext || len||sig
         request: the key, empty ct; reply: empty key, the ct
-sig over "tarnet link rekey v3" || nonce_i || nonce_r || epoch || kem_algo
-         || len32||pk || len32||ct                                  wire v13
+sig over "tarnet link rekey v3" || nonce_i(32) || nonce_r(32) || epoch(u64)
+         || kem_algo(u8) || len32||pk || len32||ct || ext          wire v13
 binding = hash("tarnet link v3 rekey binding",
                th3 || epoch || len32||pk || len32||ct)
 new     = hash("tarnet link v3 rekey", chain || kem_ss || binding)
@@ -432,13 +554,16 @@ hash    = the link's
 
 The structure is unchanged ([routing](routing.md), "Onion circuits").
 
-* CREATE's `kem_algo` must be the combined KEM (`0x03`); anything else gets
-  DESTROY. In v1 the client used its own identity's KEM for every hop, so a
-  classic client built classical circuits.
+* CREATE's `kem_algo` must be a KEM id the hop's policy accepts (`0x04` or
+  `0x05`, see [agility](agility.md), "KEMs"); anything else gets DESTROY.
+  In v1 the client used its own identity's KEM for every hop, so a classic
+  client built classical circuits.
 * CREATED carries the hop's bundle instead of its signing key, and a
   policy-1 signature over the same transcript. The client refuses a CREATED
   from a non-hybrid node.
-* Hop keys are unchanged: `KDF(kem_secret, H(transcript))`.
+* Hop keys: `HopKey::derive(pair, kem_secret, transcript)`, with
+  `transcript = H("tarnet circuit create transcript v2", raw)`; the
+  derivation is in [routing](routing.md), "Cell crypto", "Layer keys".
 * **Wire v13:** CREATE names the hop's hash and cipher, chosen from the
   hop's hello record; CREATED signs the raw transcript bytes, and every key,
   tag, keystream and trailer of that layer uses the pair. See
@@ -452,8 +577,8 @@ The structure is unchanged ([routing](routing.md), "Onion circuits").
     used BLAKE3), so retransmissions share it.
   * The receiver keeps pieces by index until the message completes, then
     checks the id against the assembled bytes.
-  * Pieces: first is `total_len(u16) || msg_id(4) || bytes`, continuation is
-    `index(u8) || msg_id(4) || bytes`.
+  * Pieces: first is `total_len(u32) || msg_id(4) || bytes`, continuation is
+    `index(u16) || msg_id(4) || bytes`.
   * Bounds: 4 partial messages per circuit direction. The last 8
     completed ids are remembered: a whole retransmission of one is delivered
     again (its sender retries because the answer was lost, and every
@@ -465,25 +590,57 @@ The structure is unchanged ([routing](routing.md), "Onion circuits").
 
 ### Tunnels
 
-* The KEM is always the combined one.
+* The KEM is always one the policy accepts, ML-KEM-1024 + P-521 by default.
 * Keys come from `KDF(ss, H(offer || response))`. Today they come from `ss`
   alone, and the transcript is bound only through the signatures.
 * Tunnels rekey like links (see "Key lifetime"). Today they never rekey.
 * **Wire v13:**
-  * `TunnelKeyExchange` = `kem_algo || offer || ephemeral_pk || initiator ||
-    nonce || ext || signer`. Signed: `"tarnet tunnel kex v2" || destination
-    || len32 || body` (everything before the signer fields).
-  * `TunnelKeyResponse` = `kem_algo || hash || cipher || kem_ct || responder
-    || nonce || initiator_nonce || ext || signer`. Signed: `"tarnet tunnel
+  * Message types: `TunnelKeyExchange` `0x0300`, `TunnelKeyResponse`
+    `0x0301`.
+  * `TunnelKeyExchange` =
+    `kem_algo(u8) || offer || pk_len(u32) || ephemeral_pk || initiator(32) ||
+    nonce(32) || ext || signer_algo(u8) || len(u32) || signer_pk || len(u32)
+    || sig`. `offer` is the encoding of [agility](agility.md). The signed
+    bytes are `"tarnet tunnel kex v2" || destination(32) || body_len(u32) ||
+    body`, `body` being everything before `signer_algo`.
+  * `TunnelKeyResponse` =
+    `kem_algo(u8) || hash(u16) || cipher(u16) || ct_len(u32) || kem_ct ||
+    responder(32) || nonce(32) || initiator_nonce(32) || ext || signer_algo(u8)
+    || len(u32) || signer_pk || len(u32) || sig`. Signed: `"tarnet tunnel
     kex-resp v2" || len32 || exchange_signed || len32 || body`, where
     `exchange_signed` is the exchange's signed bytes as the responder
-    received them. The initiator checks it against what it sent, so a
-    swapped key or narrowed offer fails, and refuses a choice outside its
-    own offer.
-  * `transcript = H("tarnet tunnel v3 transcript", response_signed)`;
-    `session = hash.kdf("tarnet tunnel v3 session", ss || transcript)`. The
-    KEM combiner, session keys and frames use the chosen pair; frames are
-    `seq(8) || aead(nonce = 0⁴ || seq)`, with no random nonce.
+    received them and `body` everything before `signer_algo`. The initiator
+    checks it against what it sent, so a swapped key or narrowed offer
+    fails, and refuses a choice outside its own offer.
+  * `transcript = H("tarnet tunnel v3 transcript", response_signed)`
+    (`response_signed` being the bytes just above, signature excluded);
+
+    ```
+    session = hash("tarnet tunnel v3 session", ss || transcript)    the chosen hash
+    i2r     = hash("tarnet tunnel i2r_enc", session)
+    r2i     = hash("tarnet tunnel r2i_enc", session)
+    ```
+
+    `i2r` is the initiator's sending base key and the responder's receiving
+    one, `r2i` the other way; each is the `chain_0` of the epoch ratchet
+    (see "Key lifetime"). The KEM combiner, session keys and frames use the
+    chosen pair.
+  * **Frame** = `seq(u64) || aead`, `aead = cipher.aead(key_e, nonce = 0⁴ ||
+    seq, AAD = "tarnet tunnel data v4" || seq(u64), plaintext)`, `key_e` the
+    ratchet's message key for epoch `seq >> 16`. No random nonce. A receiver
+    refuses a `seq` already seen or more than 1024 behind the highest seen.
+  * **Payload kinds.** A frame's plaintext is `kind(u8) || body`:
+
+    | Kind | Name | Body |
+    |---|---|---|
+    | 0 | channel | a wire-framed channel message (`ChannelOpen`, `ChannelData`, `ChannelAck`, `ChannelClose`, see [routing](routing.md), "Message type registry") |
+    | 1 | app | raw application data |
+    | 2 | confirm | empty: the initiator's first frame after a key exchange, proving it holds the new keys |
+
+    A kind a node doesn't know is dropped, so app data can't be read as a
+    channel message, nor a later channel message as app data. The frame
+    travels as the `data` of an `EncryptedData` message ([routing](routing.md),
+    "Wire format").
 
 ### Key lifetime
 
@@ -503,8 +660,12 @@ v2 has two rules:
 
    ```
    epoch       = counter >> 16
-   key_{e + 1} = hash("tarnet epoch v3", key_e)       the context's hash (v12: BLAKE3, "v2")
+   chain_{e + 1} = hash("tarnet epoch v4 chain", chain_e)   the context's hash
+   key_e         = hash("tarnet epoch v4 message", chain_e)  the epoch's AEAD key
    ```
+
+   chain_0 is the context's base key. A message key is never a KDF input,
+   so recovering one (a cipher break) yields no later epoch.
 
    * The epoch comes from the counter each message already carries, so loss
      and reordering work unchanged.
@@ -514,9 +675,9 @@ v2 has two rules:
      authenticated only after decryption, so a forged huge counter costs no
      hashing.
    * Applies to links, tunnels and every circuit layer where a cell is
-     sealed or opened (cell crypto version 2): the end keystream and the tag
-     key come from `derive_key("tarnet onion v2 end stream" / "... end
-     mac", key_e)`. Only the two ends of a direction see its plain counter.
+     sealed or opened (cell crypto version 2): the end layer's AEAD key is
+     `hash("tarnet onion v4 end aead", key_e)` (wire v13; v12 derived a
+     keystream key and a MAC key). Only the two ends of a direction see its plain counter.
      The initiator counts per hop, so heavy traffic to one hop never pushes
      a rarely addressed one past the 4-epoch jump.
    * A layer's pass-through keystream and its trailer permutation don't
@@ -531,20 +692,36 @@ v2 has two rules:
    * **Tunnels:** the side that ran the key exchange runs a fresh one after
      65536 messages or an hour (a 60 s sweep). The new tunnel keeps the old
      one's receive keys, so messages already in flight still decrypt.
+     A responder that already has a tunnel with the initiator stages the
+     new keys (at most 4 at once) and keeps using the old tunnel until a
+     frame decrypts under the new keys, which proves the initiator holds
+     them; then it switches. So a replayed exchange (after a restart, say)
+     can't swap out keys in use. The initiator sends an empty frame of
+     kind 2 (see "Tunnels", payload kinds) right after the exchange so the
+     switch doesn't wait for data.
    * **Circuits:** the initiator rekeys the innermost layer (the
      destination's hop layer, or the end-to-end layer of a rendezvous) once
      an hour with one KEM exchange inside the current layer, about 1.2 KB
      each way, instead of a KEM per hop:
 
      ```
-     LAYER_REKEY   (relay cell 0x16)  generation(u32) || kem(u8) || len(u16) || ephemeral KEM key || ext
-     LAYER_REKEYED (relay cell 0x17)  generation(u32) || kem(u8) || len(u16) || KEM ciphertext || ext
-     transcript_g = derive_key("tarnet layer rekey transcript v2",
-                      transcript_{g-1} || g || len || pk || len || ct)
+     LAYER_REKEY   (relay cell 0x16)  generation(u32) || kem(u8) || len(u32) || ephemeral KEM key || ext
+     LAYER_REKEYED (relay cell 0x17)  generation(u32) || kem(u8) || len(u32) || KEM ciphertext || ext
+     transcript_g = H("tarnet layer rekey transcript v4",
+                      chain_{g-1} || g || kem(u8) || len || pk || len || ct ||
+                      len || LAYER_REKEY's ext || len || LAYER_REKEYED's ext)
      keys_g       = HopKey(kem_secret, transcript_g)
+     chain_g      = hash("tarnet layer rekey chain v4", kem_secret || transcript_g)
      ```
 
-     `transcript_0` is the layer's CREATE or rendezvous transcript. The old
+     `chain_0 = hash("tarnet layer rekey seed v4", kem_secret ||
+     transcript)` from the layer's CREATE or rendezvous exchange, and every
+     later chain value is likewise secret, so stealing one generation's keys
+     doesn't let an attacker run the next rekey. Both
+     extension blocks are in the transcript, so anything negotiated in them
+     is bound into the new keys. The initiator rekeys under the KEM the
+     layer's peer took at setup (the CREATE's, or the rendezvous client
+     KEM), not its own current preference, which the peer may refuse. The old
      layer authenticates both messages. The initiator retries one
      generation with the same KEM key until it gets an answer (across
      sweeps if need be), and the responder answers a repeat with the same
@@ -570,20 +747,91 @@ not the transport.
 
 ### Hidden services
 
-* **INTRODUCE:** its AEAD AAD is `"tarnet introduce v2" || service_id ||
-  kem_ct` (empty in v1). `ext` is consumed by the intro point and never
-  reaches the service, so it can't be bound for the service. INTRODUCE is
-  sealed to the identity's current static KEM key (generation `n`).
+* **INTRODUCE:** the cell's `ext` is consumed by the intro point; the
+  intro point forwards `ext || hash || cipher || sealed` to the service,
+  with its own (empty) block for things it tells the service. INTRODUCE is
+  sealed to the identity's current static KEM key (generation `n`) under
+  the KEM it names: `sealed = kem(u8) || ct_len(u32) || kem_ct || aead`.
+* **Static keys per KEM (wire v13):** the ML-KEM-1024 + P-521 key derives
+  from the seed under `"tarnet kem v3"`; the HQC-256 + P-521 key under
+  `"tarnet kem hqc v3"`, from the same seed and generation. A service can
+  publish intro records under either or both; it publishes one per KEM its
+  policy accepts (both by default, about 7.3 KB more per intro point for
+  HQC). Clients skip intro records whose KEM or suite they refuse, then
+  pick among those under the KEM they rank highest, so HQC is used only
+  when it's all a client can take.
 * **Wire v13:** the intro record lists the hashes and ciphers the service
   accepts. The client picks a pair and sends it in clear in INTRODUCE,
   before `sealed`; the AAD becomes `"tarnet introduce v3" || service_id ||
-  hash || cipher || kem_ct`, so an intro point that rewrites the pick
-  breaks the seal. The rendezvous transcript, secret and end-to-end keys use
+  hash || cipher || kem || kem_ct`, so an intro point that rewrites the
+  pick or the KEM breaks the seal. The rendezvous transcript, secret and end-to-end keys use
   the pair ([agility](agility.md), "Live exchanges").
-* **Rendezvous:** the client's ephemeral key is always the combined KEM. In
-  v1 a classic client got no PQ forward secrecy.
+* **Rendezvous:** the client's ephemeral key is always a hybrid KEM key
+  (`0x04` or `0x05`). In v1 a classic client got no PQ forward secrecy.
 * IntroRegister, Peer records and intro records carry bundles and policy-1
   signatures.
+
+#### INTRODUCE and rendezvous key derivations (wire v13)
+
+Let `(hash, cipher)` be the pair the client picked from the service's intro
+record, `K_s` the service's static KEM key of the intro record's KEM id
+`kem`, and `suite = hash(u16) || cipher(u16)` (4 bytes).
+
+```
+client: (static_secret, kem_ct) = Encaps_kem(K_s, hash)           the combiner above
+        enc_key = hash("tarnet introduce v3 enc", static_secret, 32)
+        intro   = rendezvous(32) || cookie(32) || mode(u8) || port_len(u16) || port
+                  || hint_count(u8) || hint_count × peer(32)
+                  || client_kem(u8) || pk_len(u32) || client_eph_pk || ext
+        aad     = "tarnet introduce v3" || service_id(32) || suite(4) || kem(u8) || kem_ct
+        sealed  = kem(u8) || ct_len(u32) || kem_ct
+                  || cipher.aead(enc_key, nonce = 0¹², aad, intro)
+```
+
+The key is used once, so the nonce is zero. `mode` is 0 reliable ordered, 1
+reliable unordered, 2 unreliable unordered. The cell that carries `sealed`
+is `service_id(32) || ext || suite(4) || sealed`; the intro point forwards
+`ext(empty, 1 byte) || suite(4) || sealed` to the service on the service's
+registered circuit.
+
+The service opens `sealed` with the key `kem` names (refusing a KEM or pair
+its policy refuses), then answers the client's ephemeral key and builds the
+end-to-end layer:
+
+```
+(eph_secret, join_ct) = Encaps_client_kem(client_eph_pk, hash)    service side
+raw        = suite(4) || len32||sealed || len32||join_ct || len32||join_ext
+             join_ext = the JOIN's ext block, as encoded (one 0 byte if empty)
+transcript = H("tarnet rendezvous transcript v2", raw)             H, not the pair's hash
+secret     = hash("tarnet rendezvous secret v2",
+                  static_secret || eph_secret || transcript)       the chosen hash
+confirm_key = hash("tarnet rendezvous confirm key v2", secret)
+confirm    = mac(confirm_key, "tarnet rendezvous confirm v2", transcript, 16)
+layer keys = HopKey::derive(pair, secret, transcript)              routing.md, "Layer keys"
+join       = ct_len(u32) || join_ct || join_ext || confirm(16)
+```
+
+* `static_secret` authenticates the service (only its static key opens
+  `sealed`); `eph_secret` gives forward secrecy; `transcript` binds
+  `sealed`, the answer and the pair.
+* The service sends `RendezvousJoin` (cookie and `join`) toward the
+  rendezvous point; the point hands `join` to the client unchanged in
+  `RendezvousJoined`. The client decapsulates `join_ct` with its ephemeral
+  key, recomputes everything above, and refuses the circuit if `confirm`
+  differs. `join_ext` is the service's word to the client, covered by
+  `confirm`.
+* The derived `HopKey` is in the client's orientation (`forward` = client to
+  service); the service uses its `responder()` view. It is added as the
+  innermost layer on both circuits, inside every hop's layer. Its first rekey
+  chain value is `hash("tarnet layer rekey seed v4", secret || transcript)`
+  ("Key lifetime"), which the layer derivation produces. Later rekeys use the
+  client's KEM from `client_kem`.
+* `transcript` is also the binding of the client's proof ("Client
+  authentication").
+* **IntroRegister** is signed over `"tarnet intro register v2" ||
+  intro_point_peer(32) || transcript(32) || ext`, `transcript` being the
+  `H("tarnet circuit create transcript v2", …)` digest of the service's
+  CREATE with the intro point (the circuit's last hop).
 
 ### Client authentication
 
@@ -594,13 +842,13 @@ The first message to reach the host carries the client's proof:
 
 ```
 StreamBegin (relay cell 0x03)
-  service_id(32) || mode(u8) || port_len(u16) || port || client_auth
+  service_id(32) || mode(u8) || port_len(u16) || port || auth_len(u32) || client_auth || ext
 RendezvousReady (relay cell 0x12)
   client_auth                                     (empty in v1)
 
-client_auth = len(u16) || bundle || len(u16) || signature
-signed: "tarnet client auth v2" || binding(32) || target_sid(32) || mode(u8)
-        || hash_port_name(port)(32)
+client_auth = len(u32) || bundle || ext || len(u32) || signature
+signed: "tarnet client auth v4" || binding(32) || target_sid(32) || mode(u8)
+        || hash_port_name(port)(32) || ext
 ```
 
 Both messages span several cells, which the loss-tolerant multi-cell
@@ -609,8 +857,9 @@ assembly makes affordable (see "Circuits").
 * **`binding`:** the destination waypoint's CREATED transcript on direct
   circuits, or the hash the rendezvous end-to-end key is derived from. A
   proof can't be replayed onto another circuit or presented to another host.
-* **Wire v13** signs `"tarnet client auth v3" || binding(32) || target_sid
-  || mode || H("tarnet port v1", port)`. `binding` is the CREATED
+* **Wire v13** signs `"tarnet client auth v4" || binding(32) || target_sid
+  || mode || H("tarnet port v1", port) || ext`; `ext` is the proof's own
+  block, for signed fields authorization may need later. `binding` is the CREATED
   transcript digest or the rendezvous transcript digest, both taken with
   `H` from v13, so the proof doesn't rest on the negotiated hash
   ([agility](agility.md), "Live exchanges"). Nothing extra is sent: both
@@ -771,7 +1020,9 @@ No wire change.
 * **Throwaways belong to the client that created them.** Other clients
   don't see them in `list_identities`, and can't connect, listen, sign or
   put as them. They are dropped when their client disconnects.
-* **IPC protocol version 6**, which adds methods `0x0030`–`0x0038`.
+* **IPC protocol version 6**, which adds methods `0x0030`–`0x0038`; wire
+  v13 adds `0x003B` (`identity_certificate`) and `0x003C`
+  (`import_certificate`).
 * **Signing as an identity.**
   * `identity_sign(sid, context, msg)` signs `"tarnet app sig v2" ||
     len(context)(u16) || context || msg` under policy 1.
@@ -779,10 +1030,16 @@ No wire change.
     daemon messages. **A raw signing call is not allowed.**
   * Verification needs no secret: it's `identity_verify` over IPC, or
     `tarnet::node::verify_app_signature` in-process. It isn't in
-    `tarnet-api`, which carries no signature crates.
-  * `identity_kem_decap(sid, ct, context)` returns a secret already passed
-    through a KDF bound to the context. Wire v13 adds a `hash` argument,
-    the hash both the combiner and that KDF use; a refused hash is an error.
+    `tarnet-api`, which carries no signature crates. It accepts
+    signatures under replaced certificates unless they were revoked (see
+    "Replaced certificates").
+  * `identity_kem_decap(sid, kem, hash, context, ct)` returns a secret
+    already passed through a KDF bound to the KEM and the context:
+    `hash("tarnet app kem v4", kem(u8) || len(context)(u16) || context || ss)`.
+    `kem` picks which of the identity's static keys (one per KEM, all from
+    the seed); `hash` is what both the combiner and that KDF use. A refused
+    KEM or hash is an error. `identity_kem_pubkey(sid, kem)` returns that
+    key's public half.
 * **`dht_put_signed`** signs as the default identity, and
   `dht_put_signed_as` as a chosen one. In v1 it signed with the node's
   PeerId key, which tied every signed put to the host.

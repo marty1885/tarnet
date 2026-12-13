@@ -105,6 +105,11 @@ pub struct Tunnel {
     /// and replaced its predecessors, newest last, so a replay of any of them
     /// can't swap the keys while the tunnel lives.
     pub kex_nonces: Vec<[u8; 32]>,
+    /// Responder side: tunnels from key exchanges that would replace this
+    /// one, waiting for the initiator to prove it holds their keys (its
+    /// first frame under them). A replayed exchange never gets there, so it
+    /// can't swap out keys the initiator is using. Newest last.
+    pending: Vec<Tunnel>,
     /// Whether we ran the key exchange (and so drive its rekeys).
     is_initiator: bool,
     /// When the keys were made (local monotonic clock).
@@ -115,6 +120,8 @@ pub struct Tunnel {
 
 /// Key exchanges a tunnel remembers (see [`Tunnel::kex_nonces`]).
 const KEX_NONCES_MAX: usize = 64;
+/// Replacements a tunnel holds unconfirmed at once (see [`Tunnel::stage`]).
+const PENDING_MAX: usize = 4;
 
 impl Tunnel {
     /// Remember the key exchange that (re)created this tunnel.
@@ -154,6 +161,7 @@ impl Tunnel {
             recv: RecvKeys::new(suite, *dec),
             prev_recv: None,
             kex_nonces: Vec::new(),
+            pending: Vec::new(),
             is_initiator,
             created_at: now,
             last_used: now,
@@ -166,6 +174,18 @@ impl Tunnel {
         let mut old = old;
         self.prev_recv = Some(std::mem::replace(&mut old.recv, RecvKeys::new(old.suite, [0; 32])));
         self.kex_nonces = std::mem::take(&mut old.kex_nonces);
+    }
+
+    /// Responder: hold `new`, from the key exchange `nonce`, until the
+    /// initiator's first frame under its keys arrives; this tunnel keeps
+    /// carrying traffic both ways meanwhile.
+    pub fn stage(&mut self, mut new: Tunnel, nonce: [u8; 32]) {
+        self.remember_kex(nonce);
+        new.hints = self.hints.clone();
+        if self.pending.len() >= PENDING_MAX {
+            self.pending.remove(0);
+        }
+        self.pending.push(new);
     }
 
     /// Whether this tunnel is due for a fresh key exchange, which only the
@@ -207,14 +227,50 @@ impl Tunnel {
         }
         let plaintext = match self.recv.open(data) {
             Ok(p) => p,
-            Err(e) => match self.prev_recv.as_mut() {
-                Some(prev) => prev.open(data).map_err(|_| e)?,
-                None => return Err(e),
+            Err(e) => match self.prev_recv.as_mut().map(|prev| prev.open(data)) {
+                Some(Ok(p)) => p,
+                _ => {
+                    // A frame under a staged replacement's keys proves the
+                    // initiator holds them: switch over.
+                    let Some((i, p)) = self
+                        .pending
+                        .iter_mut()
+                        .enumerate()
+                        .find_map(|(i, t)| t.recv.open(data).ok().map(|p| (i, p)))
+                    else {
+                        return Err(e);
+                    };
+                    let mut old = self.pending.remove(i);
+                    std::mem::swap(self, &mut old);
+                    self.hints = old.hints.clone();
+                    self.succeed(old);
+                    p
+                }
             },
         };
         self.last_used = std::time::Instant::now();
         Ok(plaintext)
     }
+}
+
+/// First byte of every tunnel plaintext: a channel message (wire-framed).
+pub const PAYLOAD_CHANNEL: u8 = 0;
+/// First byte of every tunnel plaintext: raw application data.
+pub const PAYLOAD_APP: u8 = 1;
+/// First byte of every tunnel plaintext: an empty frame the initiator sends
+/// right after a key exchange, so the responder switches to the new keys
+/// even when no data is waiting ([`Tunnel::stage`]).
+pub const PAYLOAD_CONFIRM: u8 = 2;
+
+/// A tunnel plaintext: `kind(u8) || body`. The kind is explicit, so app data
+/// can never be read as a channel message, and a channel message type added
+/// later is dropped by old nodes instead of reaching the app as data. Kinds
+/// a node doesn't know are dropped.
+pub fn frame_payload(kind: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + body.len());
+    out.push(kind);
+    out.extend_from_slice(body);
+    out
 }
 
 /// Tunnel table: maps remote PeerId → Tunnel.
@@ -286,9 +342,38 @@ mod tests {
     use super::*;
 
     const SUITE: Choice = Choice {
+
         hash: crate::suite::HashId::Shake256,
         cipher: crate::suite::CipherId::Serpent,
     };
+
+    #[test]
+    fn a_replacement_waits_for_the_initiator_and_a_replay_never_takes_over() {
+        let (ia, ib) = (PeerId([1; 32]), PeerId([2; 32]));
+        // A live tunnel, both ends.
+        let mut a = Tunnel::new(ib, SUITE, &[1; 32], &[3; 32], true);
+        let mut b = Tunnel::new(ia, SUITE, &[1; 32], &[3; 32], false);
+        // A replayed exchange: the responder builds keys nobody holds.
+        b.stage(Tunnel::new(ia, SUITE, &[7; 32], &[7; 32], false), [7; 32]);
+        // The live keys keep working both ways.
+        assert_eq!(b.decrypt(&a.encrypt(b"still").unwrap()).unwrap(), b"still");
+        assert_eq!(a.decrypt(&b.encrypt(b"here").unwrap()).unwrap(), b"here");
+        // A genuine rekey: staged, then confirmed by the initiator's first
+        // frame under the new keys.
+        let mut a2 = Tunnel::new(ib, SUITE, &[9; 32], &[8; 32], true);
+        b.stage(Tunnel::new(ia, SUITE, &[9; 32], &[8; 32], false), [9; 32]);
+        let reply_before = b.encrypt(b"old keys").unwrap();
+        assert_eq!(b.decrypt(&a2.encrypt(&frame_payload(PAYLOAD_CONFIRM, &[])).unwrap()).unwrap(), [PAYLOAD_CONFIRM]);
+        assert!(b.pending.is_empty(), "the other staged keys go");
+        // The responder now sends under the new keys...
+        assert_eq!(a2.decrypt(&b.encrypt(b"new").unwrap()).unwrap(), b"new");
+        // ...and still reads what the initiator sent under the old ones.
+        assert_eq!(b.decrypt(&a.encrypt(b"late").unwrap()).unwrap(), b"late");
+        // A frame sent under the old keys before the switch still opens.
+        assert_eq!(a.decrypt(&reply_before).unwrap(), b"old keys");
+        // The replayed exchange is remembered: it can't be staged again.
+        assert!(b.kex_nonces.contains(&[7; 32]));
+    }
 
     #[test]
     fn keys_bind_the_transcript() {

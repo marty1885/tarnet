@@ -13,8 +13,11 @@ pub const VERSION: u8 = 1;
 /// Domain of the message the roots sign.
 pub const SIGNED_LABEL: &[u8] = b"tarnet keyset v1";
 
-/// Largest certificate accepted. The default roots make about 40 KB.
-pub const MAX_CERT: usize = 256 * 1024;
+/// Largest certificate accepted. The default roots make about 40 KB; the
+/// headroom is for future algorithms with large keys or signatures, and
+/// matches what a reader fetches through a certificate pointer. Old nodes
+/// refuse anything larger, so this can't be raised without a break.
+pub const MAX_CERT: usize = 1024 * 1024;
 
 /// Field types.
 pub mod field {
@@ -27,11 +30,31 @@ pub mod field {
     pub const RETIRED: u32 = 0x0003;
     /// `sid(32)`: the identity continues as another SID.
     pub const SUCCESSOR: u32 = 0x0004;
+    /// `seq(u64)`, at most the certificate's own sequence: certificates of
+    /// this identity below `seq` are compromised, and signatures under them
+    /// are refused even where superseded certificates are otherwise
+    /// accepted (stored application signatures). Without it, a replaced
+    /// certificate's past signatures stand. Not critical: a verifier that
+    /// doesn't know it accepts only current certificates anyway.
+    pub const REVOKES_BELOW: u32 = 0x0005;
 }
 
 /// Field flag: a verifier that doesn't know the field must refuse the
 /// certificate.
 pub const FLAG_CRITICAL: u8 = 0x01;
+/// Flag bits 1–3 are reserved and must be zero; a later release may give
+/// them meanings old verifiers must not ignore. Bits 4–7 are ignored when
+/// unknown, so a later release can add advisory flags without a break.
+pub const FLAGS_RESERVED: u8 = 0x0e;
+
+/// A certificate's sequence, read without parsing the rest (storage nodes
+/// order descriptors by it). `None` for an unknown version or short input.
+pub fn sequence_of(bytes: &[u8]) -> Option<u64> {
+    if bytes.first() != Some(&VERSION) {
+        return None;
+    }
+    Some(u64::from_be_bytes(bytes.get(33..41)?.try_into().ok()?))
+}
 
 /// One field, for encoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,9 +87,21 @@ pub struct Cert {
     pub roots: Vec<(u32, Vec<u8>)>,
     /// Keys the identity signs with, strictly increasing by algorithm.
     pub sign_keys: Vec<(u32, Vec<u8>)>,
+    /// The blind key under the scheme this release uses (P-521). A
+    /// certificate may carry blind keys under other schemes, one per
+    /// algorithm, so a replacement scheme can be added beside it; this
+    /// release skips those.
     pub blind_key: Option<(u32, Vec<u8>)>,
     pub retired: bool,
     pub successor: Option<ServiceId>,
+    /// Certificates of this identity below this sequence are revoked
+    /// (`field::REVOKES_BELOW`); 0 when the field is absent.
+    pub revokes_below: u64,
+    /// Fields this release doesn't interpret: unknown non-critical fields
+    /// and blind keys under other schemes. Re-issuing a certificate copies
+    /// them, so an older release rotating keys doesn't drop what a newer one
+    /// added.
+    pub carried: Vec<Field>,
     /// Length of the signed body (the encoding up to the signatures).
     body_len: usize,
 }
@@ -151,15 +186,18 @@ impl Cert {
         let field_count = r.u16()?;
         let mut sign_keys: Vec<(u32, Vec<u8>)> = Vec::new();
         let mut blind_key = None;
+        let mut prev_blind: Option<u32> = None;
         let mut retired = false;
         let mut successor = None;
+        let mut revokes_below = None;
+        let mut carried = Vec::new();
         let mut prev: Option<(u32, &[u8])> = None;
         for _ in 0..field_count {
             let ty = r.u32()?;
             let flags = r.u8()?;
             let len = r.u32()? as usize;
             let value = r.take(len)?;
-            if flags & !FLAG_CRITICAL != 0 {
+            if flags & FLAGS_RESERVED != 0 {
                 return Err("reserved field flags set");
             }
             if prev.is_some_and(|p| p >= (ty, value)) {
@@ -177,10 +215,17 @@ impl Cert {
                     sign_keys.push((a, pk));
                 }
                 field::BLIND_KEY => {
-                    if blind_key.is_some() {
-                        return Err("two blind keys");
+                    // Ordered by value, so keys under one scheme are adjacent.
+                    let (a, pk) = key_field(value)?;
+                    if prev_blind == Some(a) {
+                        return Err("two blind keys for one algorithm");
                     }
-                    blind_key = Some(key_field(value)?);
+                    prev_blind = Some(a);
+                    if a == bundle::algo::P521 {
+                        blind_key = Some((a, pk));
+                    } else {
+                        carried.push(Field { ty, flags, value: value.to_vec() });
+                    }
                 }
                 field::RETIRED => {
                     if !value.is_empty() {
@@ -197,8 +242,18 @@ impl Cert {
                     }
                     successor = Some(ServiceId(value.try_into().map_err(|_| "successor is not a SID")?));
                 }
+                field::REVOKES_BELOW => {
+                    if revokes_below.is_some() {
+                        return Err("two revokes-below fields");
+                    }
+                    let below = u64::from_be_bytes(value.try_into().map_err(|_| "revokes-below is not a u64")?);
+                    if below > seq {
+                        return Err("revokes-below above the certificate's own sequence");
+                    }
+                    revokes_below = Some(below);
+                }
                 _ if flags & FLAG_CRITICAL != 0 => return Err("unknown critical field"),
-                _ => {}
+                _ => carried.push(Field { ty, flags, value: value.to_vec() }),
             }
         }
         if sign_keys.is_empty() {
@@ -216,6 +271,8 @@ impl Cert {
             blind_key,
             retired,
             successor,
+            revokes_below: revokes_below.unwrap_or(0),
+            carried,
             body_len,
         })
     }
@@ -350,6 +407,28 @@ mod tests {
     }
 
     #[test]
+    fn blind_keys_under_other_schemes_are_skipped() {
+        let bytes = sample(vec![
+            sign_key(),
+            Field::key(field::BLIND_KEY, algo::P521, &[4; 67]),
+            Field::key(field::BLIND_KEY, 0x7f00_0001, &[5; 40]),
+        ]);
+        let c = Cert::parse(&bytes).unwrap();
+        assert_eq!(c.blind_key, Some((algo::P521, vec![4; 67])));
+        assert_eq!(c.carried, vec![Field::key(field::BLIND_KEY, 0x7f00_0001, &[5; 40])]);
+        // Only a future scheme: no blind key this release can use.
+        let c = Cert::parse(&sample(vec![sign_key(), Field::key(field::BLIND_KEY, 0x7f00_0001, &[5; 40])])).unwrap();
+        assert_eq!(c.blind_key, None);
+        // Two under one scheme are refused.
+        let two = sample(vec![
+            sign_key(),
+            Field::key(field::BLIND_KEY, algo::P521, &[4; 67]),
+            Field::key(field::BLIND_KEY, algo::P521, &[6; 67]),
+        ]);
+        assert!(Cert::parse(&two).is_err());
+    }
+
+    #[test]
     fn roundtrip() {
         let bytes = sample(vec![sign_key(), Field::key(field::BLIND_KEY, algo::P521, &[4; 67])]);
         let c = Cert::parse(&bytes).unwrap();
@@ -377,16 +456,24 @@ mod tests {
             flags: 0,
             value: vec![1, 2],
         };
-        assert!(Cert::parse(&sample(vec![sign_key(), ignored])).is_ok());
+        let c = Cert::parse(&sample(vec![sign_key(), ignored.clone()])).unwrap();
+        assert_eq!(c.carried, vec![ignored]);
         let critical = Field {
             ty: 0x0999,
             flags: FLAG_CRITICAL,
             value: vec![],
         };
         assert_eq!(Cert::parse(&sample(vec![sign_key(), critical])), Err("unknown critical field"));
-        let reserved = Field {
+        // Bits 4–7 are ignored when unknown; bits 1–3 are reserved.
+        let advisory = Field {
             ty: 0x0999,
             flags: 0x80,
+            value: vec![],
+        };
+        assert!(Cert::parse(&sample(vec![sign_key(), advisory])).is_ok());
+        let reserved = Field {
+            ty: 0x0999,
+            flags: 0x02,
             value: vec![],
         };
         assert!(Cert::parse(&sample(vec![sign_key(), reserved])).is_err());

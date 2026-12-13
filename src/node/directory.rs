@@ -40,6 +40,8 @@ const TOKEN_LIFETIME: Duration = Duration::from_secs(30);
 const MAX_TOKENS: usize = 8192;
 /// Records a landmark stores.
 const DIR_STORE_MAX: usize = 65536;
+/// Most encoded bytes of address records a landmark holds.
+const DIR_STORE_MAX_BYTES: usize = 256 * 1024 * 1024;
 /// Resolved addresses kept at most this long (their TTL may be shorter).
 const CACHE_MAX_AGE: Duration = Duration::from_secs(3600);
 /// A landmark whose hello denies the role is checked again after this,
@@ -175,7 +177,7 @@ impl DirectoryState {
             config: std::sync::Mutex::new(LandmarkConfig::default()),
             client_only: std::sync::atomic::AtomicBool::new(false),
             role: Mutex::new(Role::default()),
-            store: Mutex::new(DirStore::new(DIR_STORE_MAX)),
+            store: Mutex::new(DirStore::with_byte_budget(DIR_STORE_MAX, DIR_STORE_MAX_BYTES)),
             own: Mutex::new(OwnAddress::default()),
             cache: Mutex::new(dir::AddressCache::new(MAX_TRACKED_PEERS, CACHE_MAX_AGE)),
             traces: crate::bounded::Requests::new(MAX_TOKENS, TRACE_TIMEOUT),
@@ -646,6 +648,7 @@ impl Node {
 
     async fn send_publish(&self, landmark: PeerId, replica: u8, record: &AddressRecord) {
         let msg = DirPublishMsg {
+            ext: Default::default(),
             landmark,
             replica,
             record: record.clone(),
@@ -707,7 +710,9 @@ impl Node {
         let (tx, rx) = oneshot::channel();
         let _request = self.directory.waiters.register(token, (tx, next, target))?;
         let msg = DirLookupMsg {
+            ext: Default::default(),
             walking: false,
+            other_flags: 0,
             token,
             target,
             replica,
@@ -727,6 +732,7 @@ impl Node {
         let (tx, rx) = oneshot::channel();
         let _request = self.directory.traces.register(token, (tx, next, target))?;
         let msg = PathTraceMsg {
+            ext: Default::default(),
             token,
             target,
             path: vec![me],
@@ -743,7 +749,12 @@ impl Node {
         }
         msg.path.push(me);
         if msg.target == me {
+            // The target consumes the extensions; hops only pass them on.
+            if msg.ext.unknown_critical(&[]).is_some() {
+                return Ok(());
+            }
             let back = PathTraceResultMsg {
+                ext: Default::default(),
                 token: msg.token,
                 path: msg.path,
             };
@@ -772,6 +783,10 @@ impl Node {
             return Ok(());
         }
         if i == 0 {
+            // Ours: refuse an unknown critical extension relays passed on.
+            if msg.ext.unknown_critical(&[]).is_some() {
+                return Ok(());
+            }
             if let Some((tx, _, _)) = self
                 .directory
                 .traces
@@ -797,7 +812,7 @@ impl Node {
         let msg = DirPublishMsg::from_bytes(payload)?;
         let me = self.peer_id();
         if msg.landmark == me {
-            if !self.routing_table.lock().await.is_landmark() {
+            if !self.routing_table.lock().await.is_landmark() || msg.ext.unknown_critical(&[]).is_some() {
                 return Ok(());
             }
             let Some(record) = dir::VerifiedAddress::verify(msg.record) else {
@@ -875,7 +890,7 @@ impl Node {
             let _ = tx.send(record);
             return Ok(());
         }
-        let msg = DirResultMsg { token, record };
+        let msg = DirResultMsg { token, record, ext: Default::default() };
         self.send_to_peer_deferred(&to, &msg.to_wire().encode())
             .await
     }
@@ -921,6 +936,10 @@ impl Node {
         }
 
         if msg.landmark == me {
+            // The landmark consumes the extensions; hops only pass them on.
+            if msg.ext.unknown_critical(&[]).is_some() {
+                return Ok(());
+            }
             let record = self
                 .directory
                 .store
@@ -963,6 +982,9 @@ impl Node {
             .get(&msg.token)
             .map(|path| (path.prev, path.next, path.target));
         if self.directory.waiters.contains(&msg.token) {
+            if msg.ext.unknown_critical(&[]).is_some() {
+                return Ok(());
+            }
             if let Some((tx, _, _)) =
                 self.directory
                     .waiters
@@ -1015,7 +1037,9 @@ impl Node {
             .waiters
             .register(token, (tx, first, target))?;
         let msg = DirLookupMsg {
+            ext: Default::default(),
             walking: true,
+            other_flags: 0,
             token,
             target,
             replica,

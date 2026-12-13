@@ -259,7 +259,7 @@ impl IdentityStore {
         u8,
         IdentityScheme,
         SigningAlgo,
-        KemAlgo,
+        Vec<KemAlgo>,
     )> {
         let mut identities: Vec<_> = self
             .identities
@@ -272,7 +272,7 @@ impl IdentityStore {
                     id.outbound_hops,
                     id.keypair.scheme(),
                     id.keypair.identity.signing_algo(),
-                    id.keypair.identity.kem_algo(),
+                    id.keypair.identity.kem_algos(),
                 )
             })
             .collect();

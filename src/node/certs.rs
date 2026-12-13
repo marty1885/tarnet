@@ -23,6 +23,8 @@ use tarnet_api::bundle::RootedRef;
 /// Concurrent certificate fetches. Each costs a DHT walk or a neighbour
 /// round trip; past this, references needing a fetch are refused.
 const MAX_FETCHES: usize = 16;
+/// DHT searches for replaced certificates running at once.
+const MAX_ARCHIVE_SEARCHES: usize = 2;
 /// Retained messages waiting for a certificate, including deduplicated followers.
 const MAX_PENDING_VERIFICATIONS: usize = 64;
 /// How long a failed fetch is remembered, so a stream of references to an
@@ -279,6 +281,10 @@ pub(crate) struct CertFetchState {
     published: tokio::sync::Mutex<HashMap<tarnet_api::types::ServiceId, ([u8; 32], Instant)>>,
     permits: Arc<Semaphore>,
     failed: StdMutex<crate::bounded::BoundedMap<RootedRef, ()>>,
+    /// Replaced certificates a DHT archive search recently failed to find.
+    archive_failed: StdMutex<crate::bounded::BoundedMap<RootedRef, ()>>,
+    /// Archive searches running at once (each walks the DHT).
+    archive_searches: Arc<Semaphore>,
     pending_verifications: Arc<Semaphore>,
     pending_per_peer: Arc<StdMutex<HashMap<PeerId, usize>>>,
     pending_per_circuit: Arc<StdMutex<HashMap<crate::circuit::CircuitKey, usize>>>,
@@ -300,6 +306,8 @@ impl Default for CertFetchState {
             permits: Arc::new(Semaphore::new(MAX_FETCHES)),
             pending_verifications: Arc::new(Semaphore::new(MAX_PENDING_VERIFICATIONS)),
             failed: StdMutex::new(crate::bounded::BoundedMap::new(4096, FAILED_TTL)),
+            archive_failed: StdMutex::new(crate::bounded::BoundedMap::new(4096, FAILED_TTL)),
+            archive_searches: Arc::new(Semaphore::new(MAX_ARCHIVE_SEARCHES)),
             waiters: StdMutex::new(HashMap::new()),
             circuit_waiters: StdMutex::new(HashMap::new()),
             in_flight: StdMutex::new(HashMap::new()),
@@ -371,7 +379,8 @@ impl Node {
             return;
         }
         let (_, sequence) = self.zone_signing_snapshot(&sid).await;
-        let descriptor = crate::dht::VerifiedRecord::new_zone_key(kp, sequence, ttl);
+        let replaced = self.replaced_certs(&sid).await;
+        let descriptor = crate::dht::VerifiedRecord::new_zone_descriptors(kp, sequence, ttl, &replaced);
         match self.dht_publish_tns_batch(&sid, descriptor).await {
             Ok(()) => self.note_cert_published(kp).await,
             Err(e) => log::debug!("publishing the certificate of {:?} failed: {}", sid, e),
@@ -409,6 +418,104 @@ impl Node {
                 .await
                 .insert(kp.identity.service_id(), (cert.id(), Instant::now()));
         }
+    }
+
+    /// Certificates identity `sid` replaced, to publish beside its
+    /// descriptor. None for a throwaway or without a database.
+    pub(crate) async fn replaced_certs(&self, sid: &tarnet_api::types::ServiceId) -> Vec<Vec<u8>> {
+        match self.db_for(sid).await {
+            Some(db) => db.replaced_certs(sid).unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Make sure certificate `r` is held, current or replaced, for checking
+    /// a stored signature: the current one as [`fetch_cert`](Self::fetch_cert)
+    /// does, else the copy its identity keeps at
+    /// [`cert_archive_key`](crate::dht::cert_archive_key). Replaced
+    /// certificates are fetched only here (application requests), never on
+    /// a peer's say-so.
+    pub async fn fetch_replaced_cert(&self, r: RootedRef) -> bool {
+        let held = |certs: &crate::identity::CertStore| matches!(certs.lookup_historic(&r), Lookup::Found(_));
+        if held(&self.certs) || self.fetch_cert(r, None).await || held(&self.certs) {
+            return true;
+        }
+        // Apps verify signatures handed to them by others, so the DHT
+        // search behind this is bounded: a few at once, and a miss is
+        // remembered for a while.
+        if self.cert_fetch.archive_failed.lock().unwrap().contains_key(&r) {
+            return false;
+        }
+        let Ok(_search) = self.cert_fetch.archive_searches.clone().try_acquire_owned() else {
+            return false;
+        };
+        let found = self.search_cert_archive(r).await;
+        if !found {
+            let _ = self.cert_fetch.archive_failed.lock().unwrap().upsert(r, ());
+        }
+        found
+    }
+
+    async fn search_cert_archive(&self, r: RootedRef) -> bool {
+        let held = |certs: &crate::identity::CertStore| matches!(certs.lookup_historic(&r), Lookup::Found(_));
+        let deadline = Instant::now() + DHT_TIMEOUT;
+        let mut search = self.dht_search(crate::dht::cert_archive_key(&r.sid, &r.cert_id), deadline).await;
+        while let Some(record) = search.next().await {
+            let rec = record.record().clone();
+            if rec.record_type != crate::types::RecordType::CertArchive
+                || tarnet_api::types::ServiceId::from_signing_pubkey(&rec.signer_pubkey) != r.sid
+                || crate::dht::cert_archive_id(&rec.value) != Some(r.cert_id)
+            {
+                continue;
+            }
+            // Signed under the identity's current certificate: get it first.
+            let certs = self.certs.clone();
+            let check = rec.clone();
+            match crate::cpu::offload(move || crate::dht::VerifiedRecord::check_incoming(check, &certs)).await {
+                Ok(_) => {}
+                Err(crate::dht::Rejected::NeedCert(current)) => {
+                    if !self.fetch_cert(current, None).await {
+                        continue;
+                    }
+                    let certs = self.certs.clone();
+                    let check = rec.clone();
+                    if crate::cpu::offload(move || crate::dht::VerifiedRecord::check_incoming(check, &certs)).await.is_err() {
+                        continue;
+                    }
+                }
+                Err(_) => continue,
+            }
+            let bytes = match crate::dht::CertPointer::parse(&rec.value) {
+                Some(Ok(pointer)) => {
+                    let mut bytes = Vec::with_capacity(pointer.len as usize);
+                    let mut complete = true;
+                    for handle in &pointer.chunks {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        match self.dht_get_content(handle, left).await {
+                            Some(chunk) => bytes.extend_from_slice(&chunk),
+                            None => {
+                                complete = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !complete || bytes.len() != pointer.len as usize {
+                        continue;
+                    }
+                    bytes
+                }
+                Some(Err(_)) => continue,
+                None => rec.value.clone(),
+            };
+            if tarnet_api::cert::cert_id(&bytes) != r.cert_id {
+                continue;
+            }
+            let certs = self.certs.clone();
+            if crate::cpu::offload(move || certs.insert_historic(&bytes)).await.is_ok() && held(&self.certs) {
+                return true;
+            }
+        }
+        held(&self.certs)
     }
 
     pub(super) async fn forget_cert_publication(&self, sid: &tarnet_api::types::ServiceId) {
@@ -486,6 +593,7 @@ impl Node {
             let key = (peer, *r, offset);
             let mut waiter = wait_chunk(&self.cert_fetch.waiters, key);
             let req = CertRequestMsg {
+                ext: Default::default(),
                 sid: r.sid.0,
                 cert_id: r.cert_id,
                 offset,
@@ -515,6 +623,8 @@ impl Node {
             return Ok(false);
         }
         let certs = self.certs.clone();
+        // Network fetches take current certificates only; replaced ones
+        // reach the store through `import_certificate`.
         match crate::cpu::offload(move || certs.insert(&bytes)).await {
             Ok(c) => Ok(c.sid == r.sid),
             Err(e) => {
@@ -547,7 +657,9 @@ impl Node {
             self.identity_store.lock().await.get_by_service_id(&r.sid).map(|id| &id.privacy),
             Some(tarnet_api::types::PrivacyLevel::Hidden { .. })
         );
-        let (total, data) = match self.certs.lookup(r) {
+        // Replaced certificates are served too: stored application
+        // signatures name them, and anyone can check a copy against its id.
+        let (total, data) = match self.certs.lookup_historic(r) {
             Lookup::Found(c) if !hidden => {
                 let start = (req.offset as usize).min(c.bytes.len());
                 let end = (start + SERVE_CHUNK).min(c.bytes.len());
@@ -556,6 +668,7 @@ impl Node {
             _ => (0, Vec::new()),
         };
         CertChunkMsg {
+            ext: Default::default(),
             sid: req.sid,
             cert_id: req.cert_id,
             total,
@@ -632,6 +745,7 @@ impl Node {
             let key = (end.neighbour(), end.circuit_id(), *r, offset);
             let mut waiter = wait_chunk(&self.cert_fetch.circuit_waiters, key);
             let req = CertRequestMsg {
+                ext: Default::default(),
                 sid: r.sid.0,
                 cert_id: r.cert_id,
                 offset,
@@ -724,6 +838,7 @@ mod tests {
 
     fn chunk(total: u32, offset: u32, len: usize) -> CertChunkMsg {
         CertChunkMsg {
+            ext: Default::default(),
             sid: [0; 32],
             cert_id: [0; 32],
             total,

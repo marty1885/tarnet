@@ -380,7 +380,9 @@ impl SuitePolicy {
             } else if let Some(k) = KemAlgo::from_name(name) {
                 policy.kems.retain(|x| *x != k);
             } else {
-                return Err(format!("crypto.refuse: unknown hash, cipher or KEM {name:?}"));
+                // Not ours to refuse: a release that dropped it, or a newer
+                // config. Refusing what isn't implemented changes nothing.
+                log::warn!("crypto.refuse: {name:?} is not a hash, cipher, KEM or signature algorithm this build has; ignored");
             }
         }
         Self::ranked(policy.hashes, policy.ciphers)
@@ -643,7 +645,8 @@ mod tests {
 
         assert!(SuitePolicy::refusing(&["blake3".into(), "shake256".into()]).is_err());
         assert!(SuitePolicy::refusing(&["chacha".into(), "aes".into(), "serpent".into()]).is_err());
-        assert!(SuitePolicy::refusing(&["md5".into()]).is_err());
+        // A name this build doesn't have is ignored, not an error (a release may drop one).
+        assert!(SuitePolicy::refusing(&["md5".into()]).is_ok());
     }
 
     #[test]

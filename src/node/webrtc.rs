@@ -124,8 +124,11 @@ impl Node {
                         }
                         let tag = msg[0];
                         let payload = &msg[1..];
+                        // Only the tags defined here carry text; a later tag
+                        // may carry anything and falls to the unknown arm.
                         let payload_str = match std::str::from_utf8(payload) {
                             Ok(s) => s,
+                            Err(_) if !matches!(tag, TAG_OFFER | TAG_ANSWER | TAG_ICE_CANDIDATE) => "",
                             Err(_) => {
                                 log::warn!(
                                     "WebRTC signaling: invalid UTF-8 from {:?}",
@@ -432,10 +435,14 @@ async fn send_on_channel(
             let tunnel = tt
                 .get_mut(&dest)
                 .ok_or_else(|| Error::Protocol(format!("no tunnel to {:?}", dest)))?;
-            (tunnel.encrypt(&inner)?, tunnel.hints.clone())
+            (
+                tunnel.encrypt(&crate::tunnel::frame_payload(crate::tunnel::PAYLOAD_CHANNEL, &inner))?,
+                tunnel.hints.clone(),
+            )
         };
 
         let enc_msg = EncryptedDataMsg {
+            ext: Default::default(),
             origin: our_peer_id,
             destination: dest,
             ttl: crate::wire::DATA_TTL,

@@ -125,6 +125,9 @@ async fn daemon() {
         eprintln!("Failed to create data dir {}: {}", data_dir.display(), e);
         std::process::exit(1);
     });
+    // The data directory holds every identity's seed (state.db, its WAL)
+    // and the machine key: only this user may enter it.
+    private_dir(&data_dir);
     std::fs::create_dir_all(&config_dir).unwrap_or_else(|e| {
         eprintln!(
             "Failed to create config dir {}: {}",
@@ -150,6 +153,12 @@ async fn daemon() {
         }
     };
 
+    // Signature algorithms first: identity defaults are checked against the
+    // trust lists that remain.
+    let suite_refuse = tarnet::identity::policy::set_refused(&cfg.crypto.refuse).unwrap_or_else(|error| {
+        eprintln!("Invalid [crypto] section: {error}");
+        std::process::exit(1);
+    });
     let identity_defaults = tarnet::identity::policy::RootedDefaults::from_names(
         cfg.identity.default_roots.as_deref(),
         cfg.identity.default_signing.as_deref(),
@@ -157,17 +166,28 @@ async fn daemon() {
         eprintln!("Invalid identity defaults: {error}");
         std::process::exit(1);
     });
-    let suite_policy = tarnet::suite::SuitePolicy::refusing(&cfg.crypto.refuse).unwrap_or_else(|error| {
+    tarnet::identity::policy::set_defaults(identity_defaults.clone());
+    let suite_policy = tarnet::suite::SuitePolicy::refusing(&suite_refuse).unwrap_or_else(|error| {
         eprintln!("Invalid [crypto] section: {error}");
         std::process::exit(1);
     });
-    if !cfg.crypto.refuse.is_empty() {
-        log::warn!(
-            "crypto policy: refusing {:?}; hashes {:?}, ciphers {:?}",
-            cfg.crypto.refuse,
-            suite_policy.hashes(),
-            suite_policy.ciphers()
-        );
+    // Always say what is in force, so an emergency refusal is visibly in
+    // effect (or visibly not).
+    let names = |l: Vec<u32>| l.into_iter().map(tarnet_api::bundle::name).collect::<Vec<_>>();
+    let msg = format!(
+        "crypto policy: hashes {:?}, ciphers {:?}, KEMs {:?}; signatures: roots {:?}, everyday {:?}, machine {:?}, direct {:?}",
+        suite_policy.hashes(),
+        suite_policy.ciphers(),
+        suite_policy.kems(),
+        names(tarnet::identity::policy::roots()),
+        names(tarnet::identity::policy::signing()),
+        names(tarnet::identity::policy::machine()),
+        names(tarnet::identity::policy::direct()),
+    );
+    if cfg.crypto.refuse.is_empty() {
+        log::info!("{msg}");
+    } else {
+        log::warn!("refusing {:?}; {msg}", cfg.crypto.refuse);
     }
     tarnet::suite::set_policy(suite_policy);
     let opts = config::resolve(&data_dir, &config_dir, cfg, cli);
@@ -955,8 +975,7 @@ fn load_or_generate_identity(path: &PathBuf) -> Keypair {
         kp
     } else {
         let kp = Keypair::generate();
-        std::fs::write(path, kp.to_full_bytes()).expect("Failed to write identity file");
-        tighten_permissions(path);
+        write_private(path, &kp.to_full_bytes()).expect("Failed to write identity file");
         log::info!("Generated new identity at {}", path.display());
         kp
     }
@@ -970,22 +989,37 @@ fn ensure_parent_dir(path: &PathBuf) {
     }
 }
 
-#[cfg(unix)]
-fn tighten_permissions(path: &PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
+/// Write a secret file: created 0600 under a temporary name, synced, then
+/// renamed into place, so it is never readable by others nor left
+/// half-written.
+fn write_private(path: &PathBuf, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)
+}
 
-    let perms = std::fs::Permissions::from_mode(0o600);
-    if let Err(e) = std::fs::set_permissions(path, perms) {
-        log::warn!(
-            "Failed to set secure permissions on {}: {}",
-            path.display(),
-            e
-        );
+#[cfg(unix)]
+fn private_dir(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)) {
+        log::warn!("Failed to restrict {} to this user: {}", path.display(), e);
     }
 }
 
 #[cfg(not(unix))]
-fn tighten_permissions(_path: &PathBuf) {}
+fn private_dir(_path: &std::path::Path) {}
 
 #[cfg(test)]
 mod tests {

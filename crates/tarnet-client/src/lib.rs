@@ -521,15 +521,36 @@ impl ServiceApi for IpcServiceApi {
         decode_payload(&resp)
     }
 
+    async fn identity_certificate(&self, identity: ServiceId, cert_id: [u8; 32]) -> ApiResult<Option<Vec<u8>>> {
+        let req = IdentityCertificateReq { identity, cert_id };
+        let (status, resp) = self.request(METHOD_IDENTITY_CERTIFICATE, &encode_payload(&req)).await?;
+        if status == STATUS_NOT_FOUND {
+            return Ok(None);
+        }
+        Self::check_status(status, &resp)?;
+        let bytes: serde_bytes::ByteBuf = decode_payload(&resp)?;
+        Ok(Some(bytes.into_vec()))
+    }
+
+    async fn import_certificate(&self, certificate: &[u8]) -> ApiResult<ServiceId> {
+        let (status, resp) = self
+            .request(METHOD_IMPORT_CERTIFICATE, &encode_payload(&serde_bytes::Bytes::new(certificate)))
+            .await?;
+        Self::check_status(status, &resp)?;
+        decode_payload(&resp)
+    }
+
     async fn identity_kem_decap(
         &self,
         identity: ServiceId,
+        kem: tarnet_api::types::KemAlgo,
         hash: tarnet_api::suite::HashId,
         context: &[u8],
         ciphertext: &[u8],
     ) -> ApiResult<[u8; 32]> {
         let req = IdentityKemDecapReq {
             identity,
+            kem: kem.as_u8(),
             hash: hash.as_u16(),
             context: context.to_vec(),
             ciphertext: ciphertext.to_vec(),
@@ -539,8 +560,9 @@ impl ServiceApi for IpcServiceApi {
         decode_payload(&resp)
     }
 
-    async fn identity_kem_pubkey(&self, identity: ServiceId) -> ApiResult<Vec<u8>> {
-        let (status, resp) = self.request(METHOD_IDENTITY_KEM_PUBKEY, &encode_payload(&identity)).await?;
+    async fn identity_kem_pubkey(&self, identity: ServiceId, kem: tarnet_api::types::KemAlgo) -> ApiResult<Vec<u8>> {
+        let req = IdentityKemPubkeyReq { identity, kem: kem.as_u8() };
+        let (status, resp) = self.request(METHOD_IDENTITY_KEM_PUBKEY, &encode_payload(&req)).await?;
         Self::check_status(status, &resp)?;
         let pk: serde_bytes::ByteBuf = decode_payload(&resp)?;
         Ok(pk.into_vec())
@@ -755,7 +777,7 @@ impl ServiceApi for IpcServiceApi {
         outbound_hops: u8,
         scheme: IdentityScheme,
     ) -> ApiResult<ServiceId> {
-        let payload = encode_payload(&(label.to_string(), privacy, outbound_hops, scheme));
+        let payload = encode_payload(&(label.to_string(), privacy, outbound_hops, scheme as u8));
         let (status, resp) = self.request(METHOD_CREATE_IDENTITY, &payload).await?;
         Self::check_status(status, &resp)?;
         decode_payload(&resp)
@@ -785,24 +807,25 @@ impl ServiceApi for IpcServiceApi {
             u8,
             IdentityScheme,
             SigningAlgo,
-            KemAlgo,
+            Vec<KemAlgo>,
         )>,
     > {
         let (status, resp) = self.request(METHOD_LIST_IDENTITIES, &[]).await?;
         Self::check_status(status, &resp)?;
         let entries: Vec<IdentityEntry> = decode_payload(&resp)?;
+        // An entry naming an id this client doesn't know is left out.
         Ok(entries
             .into_iter()
-            .map(|e| {
-                (
+            .filter_map(|e| {
+                Some((
                     e.label,
                     e.service_id,
                     e.privacy,
                     e.outbound_hops,
-                    e.scheme,
-                    e.signing_algo,
-                    e.kem_algo,
-                )
+                    IdentityScheme::from_u8(e.scheme).ok()?,
+                    SigningAlgo::from_u8(e.signing_algo).ok()?,
+                    e.kem_algos.iter().filter_map(|k| KemAlgo::from_u8(*k).ok()).collect(),
+                ))
             })
             .collect())
     }

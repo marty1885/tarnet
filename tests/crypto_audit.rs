@@ -21,7 +21,7 @@ fn audit_hybrid_kem_rejects_low_order_classical_component() {
 
 #[test]
 fn audit_kem_rejects_truncated_and_extended_inputs() {
-    for algo in [KemAlgo::MlKem1024P521] {
+    for algo in [KemAlgo::MlKem1024P521, KemAlgo::Hqc256P521] {
         let key = KemKeypair::generate_ephemeral(algo);
         let public = key.kem_pubkey_bytes();
         let (_, ciphertext) = KemKeypair::encapsulate_to(&public, algo, tarnet::suite::HashId::Shake256).unwrap();
