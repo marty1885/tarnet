@@ -20,7 +20,7 @@ original public key. The location is
 `zone_key(SID) = H64("tarnet tns zone-key v3", SID)`, where `H64` is the
 frozen 64-byte hash `SHAKE256(len(label)(u8) || label || data)` of
 [identity](identity.md). A direct identity's value is the fixed marker
-`"tarnet tns public key v3"` (ASCII, no terminator), compared byte for
+`"tarnet tns public key v0"` (ASCII, no terminator), compared byte for
 byte, so future fields go in the DHT record's signed `ext`, never in the
 value; a
 rooted identity's value is its certificate, which carries the P-521 blind key
@@ -31,17 +31,18 @@ against the requested SID and verifies its identity signature; verifying a
 rooted descriptor accepts its certificate.
 
 A certificate is 9 to 35 KB with the default roots, but one with every
-trusted root is about 70 KB, more than a DHT message holds. Such a
+trusted root exceeds the inline certificate budget. Such a
 descriptor carries a **certificate pointer** instead:
 `"tarnetCP" || cert_id(32) || cert_seq(u64) || len(u32) || n(u8) ||
-handle(64) × n || ext`, naming `n` (1–8 written, up to 32 read) `Content`
-chunks of 48 KiB that are published with it. Storage nodes check the
+key(64) × n`, naming up to 32 public `Content` chunks. Writers split the
+certificate into 48 KiB pieces and publish each prefixed by
+`"tarnet public cert chunk v0\0"`. Storage nodes check the
 descriptor's signature under the certificate they hold, or fetch it from
 the sender (`NeedCert`) as for any rooted signer, and refuse a pointer
 whose `cert_seq` isn't that certificate's sequence. `cert_seq` orders
 descriptors at storage nodes, as an inline certificate's own sequence does
 (read through the certificate's version, not a fixed offset). A reader
-lacking the certificate fetches the chunks; each is checked by its handle,
+lacking the certificate fetches the chunks; each is checked by its content key,
 the whole by `cert_id` and its roots by the certificate store. Validated public keys are cached
 independently of mutable label data, so a repeat lookup fetches no
 descriptor while its key and certificate are cached.
@@ -208,9 +209,9 @@ candidate. Only readers interpret authoritative versions, after checking the
 complete identity signature and namespace binding. A malformed higher version
 cannot invalidate a cached answer or advance its verified version floor.
 
-## Envelope layout (version 5)
+## Envelope layout (version 0)
 
-Everything below is byte-exact for wire v13. `H(label, data, n)` is the
+Everything below is byte-exact for wire v0. `H(label, data, n)` is the
 identity hash of [identity](identity.md), "Encoding"; `hash(...)` and
 `cipher` are the lane's negotiated entries ([agility](agility.md)). `sid` is
 the zone's 32-byte ServiceId, `label` its UTF-8 bytes (1 to 65535 of them),
@@ -241,7 +242,7 @@ record_type   = 5 (TnsLabel)
 sequence      = 0
 signer        = H("tarnet tns candidate identity v3", location || blob, 32)
 ext           = empty
-value         = version(u8) = 5 || work_nonce(u64) || blob
+value         = version(u8) = 0 || work_nonce(u64) || blob
 signature     = ECDSA over record_signable(location, 5, 0, ext, value) by `blinded`
 signer_algo   = 2 (direct)
 signer_pubkey = blinded (67 B, the bare key, not a bundle)
@@ -263,7 +264,7 @@ lane_key = hash("tarnet tns label encryption v3",
                 sid || len(label)(u16) || label || lane, 32)
 key      = hash("tarnet tns lane seal v1", lane_key || salt, 32)
 aead     = cipher.aead(key, nonce = 0¹², AAD, plaintext)         ciphertext || tag(16)
-AAD      = "tarnet tns envelope v5" || location(64) || hash(u16) || cipher(u16)
+AAD      = "tarnet tns envelope v0" || location(64) || hash(u16) || cipher(u16)
 ```
 
 The salt is fresh random per seal, so each key is used once and the nonce is
@@ -276,8 +277,8 @@ AES, Serpent, by default).
 **Plaintext** (what `aead` seals):
 
 ```
-version(u8) = 6 || signer_kind(u8) || pk_len(u32) || signer_bundle ||
-sequence(u64) || expires_at(u64) || set_len(u32) || record_set || ext ||
+version(u8) = 0 || signer_kind(u8) || pk_len(u32) || signer_bundle ||
+sequence(u64) || expires_at(u64) || set_len(u32) || record_set ||
 sig_len(u32) || signature
 ```
 
@@ -287,13 +288,12 @@ sig_len(u32) || signature
 (post-quantum for rooted zones) over
 
 ```
-"tarnet tns label records v6\0" || sid(32) || len(label)(u16) || label ||
-lane(u8) || sequence(u64) || expires_at(u64) || set_len(u32) || record_set || ext
+"tarnet tns label records v0\0" || sid(32) || len(label)(u16) || label ||
+lane(u8) || sequence(u64) || expires_at(u64) || set_len(u32) || record_set
 ```
 
-`record_set` is the serialization of "Record sets". `ext` is the block of
-[routing](routing.md), "Encoding rules"; none is defined, readers ignore
-unknown entries and refuse unknown critical ones. A reader refuses trailing
+`record_set` is the length-framed serialization of "Record sets".
+A reader refuses trailing
 bytes after `signature`, and a bundle whose `expires_at` plus 300 s has
 passed.
 
@@ -401,7 +401,7 @@ no fallback to the old SID-encrypted whole-zone root.
   SHAKE256 costs more per attempt than BLAKE3, which raises the price of
   work for honest publishers and attackers alike.
 * **The envelope names its hash and cipher.** The envelope version becomes
-  5, followed by `hash(u16) || cipher(u16)`, then a 32-byte random `salt`
+  0, followed by `hash(u16) || cipher(u16)`, then a 32-byte random `salt`
   in place of the 24-byte nonce. Lanes 0–3 use the publisher's (hash,
   cipher) ranks (0,0), (1,1), (0,2), (1,0); by default BLAKE3 + ChaCha,
   SHAKE256 + AES, BLAKE3 + Serpent, SHAKE256 + ChaCha. A reader takes any
@@ -411,7 +411,7 @@ no fallback to the old SID-encrypted whole-zone root.
   ```
   lane_key = hash("tarnet tns label encryption v3", sid || len(label)(u16) || label || lane, 32)
   key      = hash("tarnet tns lane seal v1", lane_key || salt, 32)
-  blob     = hash || cipher || salt || cipher.aead(key, 0, AAD = "tarnet tns envelope v5" || location || hash || cipher, bundle)
+  blob     = hash || cipher || salt || cipher.aead(key, 0, AAD = "tarnet tns envelope v0" || location || hash || cipher, bundle)
   ```
 
   Readers refuse an envelope naming a refused entry. Storage nodes don't
@@ -422,10 +422,8 @@ no fallback to the old SID-encrypted whole-zone root.
 * **Pools** follow the same rules: one location per label and lane,
   `H("tarnet pool location v2", zone || len(label)(u16) || label || lane, 64)`,
   and pool record sets are sealed like envelopes; see [pool](pool.md).
-* **Signed bundles.** Version 6 labels and version 3 pools carry the 32-bit
-  record framing and field lengths. The signatures cover the record-set
-  length, the records, and the following extension block. Label storage
-  nodes still admit the outer version 5 envelope.
+* **Signed bundles.** Version 0 labels and pools sign the length-framed
+  record set. Label storage nodes admit the outer version 0 envelope.
 * Publishers republish every label under the new locations on start; nothing
   is re-entered by hand.
 

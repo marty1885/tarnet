@@ -473,23 +473,25 @@ v3) adds the hash, cipher and KEM negotiation of [agility](agility.md) and
 signs raw bytes:
 
 ```
-1. I → R   Hello:    min(u8) || max(u8) || offer || nonce_i(32) || kem(u8) || len(u32)
+1. I → R   Hello:    min(u8) || max(u8) || offer || auth_offer || nonce_i(32)
+                     || kem(u8) || retried_from(u8) || len(u32)
                      || eph_pk_i || ext_h
    R → I   Retry:    kem(u8) || ext   only if R refuses the share's KEM; I then sends
-                                  a new Hello under that KEM, ext_h entry 0x0001 =
-                                  the KEM it replaces (agility.md, "KEM in the
-                                  link handshake")
-2. R → I   Auth:     version || min || max || hash(u16) || cipher(u16) || nonce_r(32)
-                     || len(u32) || ct || len(u32) || seal(hs_r, th1; bundle_r, sig_r, ext_r)
+                                  a new Hello under that KEM. retried_from names
+                                  the KEM it replaces, or is zero on the first Hello.
+2. R → I   Auth:     version || min || max || hash(u16) || cipher(u16) || auth(u32)
+                     || nonce_r(32) || len(u32) || ct
+                     || len(u32) || seal(hs_r, th1; bundle_r, sig_r, ext_r)
 3. I → R   Auth:     len(u32) || seal(hs_i, th2; bundle_i, sig_i, ext_i)
 4. R → I   Confirm:  mac(hash("tarnet link v4 confirm key", session),
-                         "tarnet link v4 confirm responder", th3)   (32 bytes)
+                         "tarnet link v4 confirm responder", th3) (32 bytes)
 
 ext_h, ext_r, ext_i = extension blocks (routing.md, "Encoding rules"); ext_h
           travels in the clear for what must be known before keys exist,
           ext_r and ext_i are sealed
-
 offer   = hash and cipher ids the initiator accepts (agility, "Live exchanges")
+auth_offer = count(u8) || count × algorithm(u32), machine signature algorithms
+auth = responder's chosen shared signature algorithm, used by both sides
 hash, cipher = the responder's choice; every line below uses them
 m1      = msg 1 payload;  m2 = msg 2 payload up to the sealed part
 ss      = combined KEM to eph_pk_i, combined under hash
@@ -631,7 +633,8 @@ The structure is unchanged ([routing](routing.md), "Onion circuits").
     received them and `body` everything before `signer_algo`. The initiator
     checks it against what it sent, so a swapped key or narrowed offer
     fails, and refuses a choice outside its own offer.
-  * `transcript = H("tarnet tunnel v3 transcript", response_signed)`
+  * `transcript = hash("tarnet tunnel v3 transcript", response_signed)`
+    uses the chosen hash
     (`response_signed` being the bytes just above, signature excluded);
 
     ```
@@ -695,7 +698,7 @@ v2 has two rules:
      authenticated only after decryption, so a forged huge counter costs no
      hashing.
    * Applies to links, tunnels and every circuit layer where a cell is
-     sealed or opened (cell crypto version 2): the end layer's AEAD key is
+     sealed or opened (cell crypto version 0): the end layer's AEAD key is
      `hash("tarnet onion v4 end aead", key_e)` (wire v13; v12 derived a
      keystream key and a MAC key). Only the two ends of a direction see its plain counter.
      The initiator counts per hop, so heavy traffic to one hop never pushes
@@ -827,7 +830,7 @@ end-to-end layer:
 (eph_secret, join_ct) = Encaps_client_kem(client_eph_pk, hash)    service side
 raw        = suite(4) || len32||sealed || len32||join_ct || len32||join_ext
              join_ext = the JOIN's ext block, as encoded (one 0 byte if empty)
-transcript = H("tarnet rendezvous transcript v2", raw)             H, not the pair's hash
+transcript = hash("tarnet rendezvous transcript v2", raw)          selected hash
 secret     = hash("tarnet rendezvous secret v2",
                   static_secret || eph_secret || transcript)       the chosen hash
 confirm_key = hash("tarnet rendezvous confirm key v2", secret)
@@ -885,10 +888,9 @@ assembly makes affordable (see "Circuits").
 * **Wire v13** signs `"tarnet client auth v4" || binding(32) || target_sid
   || mode || H("tarnet port v1", port) || ext`; `ext` is the proof's own
   block, for signed fields authorization may need later. `binding` is the CREATED
-  transcript digest or the rendezvous transcript digest, both taken with
-  `H` from v13, so the proof doesn't rest on the negotiated hash
-  ([agility](agility.md), "Live exchanges"). Nothing extra is sent: both
-  ends hold it.
+  transcript digest or the rendezvous transcript digest, taken with the
+  accepted hash for that exchange ([agility](agility.md), "Live exchanges").
+  Both ends compute it locally.
 * **Mandatory:** a missing or invalid proof gets `StreamRefused`. There is
   no unauthenticated mode, because an opt-in would split every application
   into two code paths.
@@ -1045,7 +1047,7 @@ No wire change.
 * **Throwaways belong to the client that created them.** Other clients
   don't see them in `list_identities`, and can't connect, listen, sign or
   put as them. They are dropped when their client disconnects.
-* **IPC protocol version 7** (`IPC_VERSION = IPC_MIN_VERSION = 7`). Method
+* **IPC protocol version 0** (`IPC_VERSION = IPC_MIN_VERSION = 0`). Method
   ids `0x0030`–`0x003F` are the identity-bound set:
 
   | Id | Method | What it does |

@@ -1,6 +1,6 @@
 # Circuit repair and multipath (draft)
 
-Status: **phases 1–3 implemented for wire v13** (`src/node/repair.rs`,
+Status: **phases 1–3 implemented for wire v0** (`src/node/repair.rs`,
 the reattach and detach code in `src/circuit.rs` and `src/node/circuit.rs`;
 tests in `tests/repair.rs`). Phases 4–5 are design only. Every node has
 repair from the start, so no capability bit is needed. Relays between waypoints need no change at all: a reattach travels
@@ -152,9 +152,8 @@ from a build only in size.
   from inner hops, reassembled per hop (an `Extended` carrying a signed
   CREATED reply spans several cells); anything else from an inner hop is
   refused.
-* **Hold time:** CREATE body extension `0x0001` carries the requested
-  `hold_secs(u32)`. CREATED extension `0x0001` carries the granted value.
-  Both are non-critical, so a hop that ignores them simply grants no hold.
+* **Hold time:** CREATE carries `requested_hold(u32)` and CREATED carries
+  `granted_hold(u32)`, in seconds. Both are covered by the reply signature.
 
 ### At the waypoint
 
@@ -234,8 +233,8 @@ under the same nonce.
 
 ### Hold time
 
-The initiator asks for one in a CREATE extension (`hold_secs`). The waypoint
-grants `min(requested, local maximum)` in CREATED's extension, and the
+The initiator asks for one in CREATE. The waypoint
+grants `min(requested, local maximum)` in CREATED, and the
 initiator keeps trying for the smallest hold any of its layers granted.
 
 The request comes from the identity the circuit is built for: each identity

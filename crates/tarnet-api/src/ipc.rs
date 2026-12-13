@@ -348,9 +348,9 @@ pub async fn recv_frame<R: AsyncReadExt + Unpin>(reader: &mut R) -> ApiResult<Ip
 // ── Version handshake ──
 
 /// IPC protocol version. Increment when making breaking changes.
-pub const IPC_VERSION: u16 = 7;
+pub const IPC_VERSION: u16 = 0;
 /// Minimum IPC version we can talk to.
-pub const IPC_MIN_VERSION: u16 = 7;
+pub const IPC_MIN_VERSION: u16 = 0;
 /// Magic bytes for version handshake.
 pub const IPC_MAGIC: &[u8; 4] = b"TNET";
 
@@ -377,7 +377,7 @@ fn check_peer_hello(peer: &str, hello: &[u8; 8]) -> ApiResult<u16> {
             "{peer} requires IPC version >= {peer_min}, we are {IPC_VERSION}"
         )));
     }
-    if peer_version < IPC_MIN_VERSION {
+    if !(IPC_MIN_VERSION..).contains(&peer_version) {
         return Err(ApiError::Protocol(format!(
             "{peer} IPC version {peer_version} too old, we require >= {IPC_MIN_VERSION}"
         )));
@@ -666,6 +666,13 @@ pub fn defaults_path_for(config_dir: &std::path::Path) -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reset_ipc_negotiates_v0_and_refuses_v7() {
+        assert_eq!(super::hello_bytes(), *b"TNET\0\0\0\0");
+        assert_eq!(super::check_peer_hello("peer", &super::hello_bytes()).unwrap(), 0);
+        assert!(super::check_peer_hello("peer", b"TNET\0\x07\0\x07").is_err());
+    }
+
 
     /// Structs travel as maps: an older reader ignores a field added later,
     /// and a newer reader fills a field an older sender lacks with its default.

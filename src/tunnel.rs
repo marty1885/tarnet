@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap};
 use zeroize::Zeroizing;
 
 use crate::crypto::Ratchet;
-use crate::suite::{counter_nonce, CipherOps as _, Choice, HashOps as _};
+use crate::suite::{counter_nonce, CipherOps as _, Choice, HashId, HashOps as _};
 use crate::types::{Error, PeerId, Result};
 
 const TAG_SIZE: usize = 16;
@@ -79,11 +79,10 @@ fn data_aad(sequence: u64) -> Vec<u8> {
 
 /// Hash of a tunnel key exchange: the response's signed bytes, which hold
 /// the initiator's whole signed message (both ends, offer, key, nonce) and
-/// the response (choice, ciphertext, nonces). Under `H`, like the other
-/// transcripts; the tunnel's keys are derived from it and the KEM secret
-/// under the chosen hash.
-pub fn kex_transcript(response_signed: &[u8]) -> [u8; 32] {
-    tarnet_api::bundle::h("tarnet tunnel v3 transcript", &[response_signed])
+/// the response (choice, ciphertext, nonces). The accepted hash binds the
+/// transcript and derives the tunnel's keys from it and the KEM secret.
+pub fn kex_transcript(hash: HashId, response_signed: &[u8]) -> [u8; 32] {
+    hash.hash("tarnet tunnel v3 transcript", &[response_signed])
 }
 
 /// End-to-end encrypted tunnel to a remote peer.

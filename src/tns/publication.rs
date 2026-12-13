@@ -34,20 +34,20 @@ pub const MAX_VALUE_BYTES: usize = 60 * 1024;
 pub const READ_MAX_VALUE_BYTES: usize = 160 * 1024;
 /// The value of a direct identity's ZoneKey descriptor. A rooted identity's
 /// descriptor carries its certificate instead.
-pub const KEY_MARKER: &[u8] = b"tarnet tns public key v3";
-/// Outer envelope version. From 5 the sealed blob is
+pub const KEY_MARKER: &[u8] = b"tarnet tns public key v0";
+/// Outer envelope version. The sealed blob is
 /// `hash(u16) || cipher(u16) || salt(32) || aead`, naming its pair.
-const VERSION: u8 = 5;
+const VERSION: u8 = 0;
 /// Signed plaintext format with 32-bit record framing and field lengths.
-const RECORDS_VERSION: u8 = 6;
+const RECORDS_VERSION: u8 = 0;
 const WORK_HEADER: usize = 1 + 8;
 const PAIR_LEN: usize = 4;
 const SALT_LEN: usize = 32;
 const MIN_BLOB: usize = PAIR_LEN + SALT_LEN + 16;
 /// Associated-data prefix of the lane seal.
-const SEAL_AAD: &[u8] = b"tarnet tns envelope v5";
+const SEAL_AAD: &[u8] = b"tarnet tns envelope v0";
 const WORK_BASE_BITS: u32 = 14;
-const INNER_DOMAIN: &[u8] = b"tarnet tns label records v6\0";
+const INNER_DOMAIN: &[u8] = b"tarnet tns label records v0\0";
 /// How far past its signed expiry a candidate is still accepted, for
 /// clocks that disagree.
 pub const CLOCK_SKEW: u64 = 300;
@@ -220,7 +220,6 @@ fn inner_message(
     sequence: u64,
     expires_at: u64,
     set: &[u8],
-    ext: &tarnet_api::ext::Ext,
 ) -> Vec<u8> {
     let mut m = INNER_DOMAIN.to_vec();
     m.extend_from_slice(sid.as_bytes());
@@ -231,7 +230,6 @@ fn inner_message(
     m.extend_from_slice(&expires_at.to_be_bytes());
     m.extend_from_slice(&(set.len() as u32).to_be_bytes());
     m.extend_from_slice(set);
-    ext.encode(&mut m);
     m
 }
 
@@ -268,13 +266,13 @@ fn valid_work(prefix: &[u8; 32], nonce: u64, bits: u32) -> bool {
 /// flag day (`docs/spec/tns.md`, "Changing the blinding scheme").
 pub fn verify_envelope(record: &DhtRecord) -> std::result::Result<(), &'static str> {
     match record.value.first() {
-        Some(&VERSION) => verify_envelope_v5(record),
+        Some(&VERSION) => verify_envelope_v0(record),
         _ => Err("TNS envelope version this release doesn't know"),
     }
 }
 
-/// Version 5: P-521 blinded keys, `H` work puzzle.
-fn verify_envelope_v5(record: &DhtRecord) -> std::result::Result<(), &'static str> {
+/// Version 0: P-521 blinded keys, `H` work puzzle.
+fn verify_envelope_v0(record: &DhtRecord) -> std::result::Result<(), &'static str> {
     if record.record_type != RecordType::TnsLabel
         || record.sequence != 0
         || record.signer_algo != SigningAlgo::Direct as u8
@@ -334,14 +332,13 @@ fn build_expiring(
     factor(&ZoneKeys::of(owner)?, label, lane)?;
     let sig = owner
         .identity
-        .sign(&inner_message(&sid, label, lane, sequence, expires_at, set, &tarnet_api::ext::Ext::new()));
+        .sign(&inner_message(&sid, label, lane, sequence, expires_at, set));
     let mut plaintext = vec![RECORDS_VERSION, owner.identity.signing_algo() as u8];
     crate::codec::write_vec(&mut plaintext, &pk);
     plaintext.extend_from_slice(&sequence.to_be_bytes());
     plaintext.extend_from_slice(&expires_at.to_be_bytes());
     plaintext.extend_from_slice(&(set.len() as u32).to_be_bytes());
     plaintext.extend_from_slice(set);
-    tarnet_api::ext::Ext::new().encode(&mut plaintext);
     crate::codec::write_vec(&mut plaintext, &sig);
     seal_candidate(owner, label, lane, &plaintext, ttl)
 }
@@ -485,7 +482,6 @@ fn open_inner(
         return None;
     }
     let set = r.read_bytes(set_len).ok()?;
-    let ext = r.read_ext(&[]).ok()?;
     let signature = r.read_vec().ok()?;
     if let Some(tarnet_api::bundle::Signer::Rooted(rr)) = tarnet_api::bundle::Signer::parse(&inner_pk) {
         if rr.sid == *sid && matches!(certs.lookup(&rr), crate::identity::Lookup::Missing) {
@@ -499,7 +495,7 @@ fn open_inner(
             crate::identity::SignedBy::Service(sid),
             Some(algo),
             &inner_pk,
-            &inner_message(sid, label, lane, sequence, expires_at, &set, &ext),
+            &inner_message(sid, label, lane, sequence, expires_at, &set),
             &signature,
         )
     {

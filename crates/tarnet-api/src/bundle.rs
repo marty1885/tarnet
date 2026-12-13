@@ -61,6 +61,16 @@ pub fn name(a: u32) -> &'static str {
 
 /// The frozen hash: `SHAKE256(len(label)(u8) || label || data)`, filling `out`.
 pub fn h_into(label: &str, data: &[&[u8]], out: &mut [u8]) {
+    shake256_v3(label, data, out);
+}
+
+/// Derive persisted v3 secret keys from their seed. A new address/hash
+/// namespace must keep this derivation for stored v3 seeds.
+pub fn derive_key_material_v3(label: &str, data: &[&[u8]], out: &mut [u8]) {
+    shake256_v3(label, data, out);
+}
+
+fn shake256_v3(label: &str, data: &[&[u8]], out: &mut [u8]) {
     use sha3::digest::{ExtendableOutput, Update, XofReader};
     assert!(label.len() <= 255, "hash labels are at most 255 bytes");
     let mut x = sha3::Shake256::default();

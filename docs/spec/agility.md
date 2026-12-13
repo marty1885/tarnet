@@ -1,4 +1,9 @@
-# Hash, cipher and KEM agility (wire v13)
+# Cryptographic agility
+
+The reset network uses wire v0 and the mainline DHT namespace `tarnet-v0`.
+Install the v0 daemon and its IPC clients together.
+References to v13 below describe the earlier agility rollout, whose negotiated
+algorithms and identity formats v0 uses.
 
 Status: **implemented (2026-12-13), wire v13.** Wire v12 hard-wires BLAKE3
 and XChaCha20 into every handshake, cell, record and name. v13 makes every
@@ -153,9 +158,9 @@ prp(key, block(16)), prp⁻¹       a permutation on 128-bit blocks
   algorithms negotiated. HQC handshakes run only when a node's policy asks
   for them, so the default handshake stays at about 1.6 KB of KEM material
   each way.
-* **Identity keys stay on ML-KEM-1024 + P-521.** Hidden services encrypt
-  INTRODUCE to the service's static key, so they depend on ML-KEM until
-  identities can carry an HQC key (see "Open").
+* **Hidden services advertise both static KEMs under the default policy.**
+  They derive one key per KEM from the identity seed and advertise the
+  available keys in intro records. Both KEMs retain the P-521 hedge.
 * A KEM refused by policy is refused everywhere: a node never encapsulates
   to it and never answers a key share under it.
 
@@ -197,8 +202,12 @@ warning, so a release that drops an algorithm doesn't stop nodes whose
 config still refuses it. The daemon logs the effective policy at startup. The config is refused if it leaves no root,
 everyday, machine or post-quantum direct signature algorithm, or no
 default for new identities. Refusing P-521 makes throwaway identities
-unavailable (they are P-521 only). Refusing the default machine algorithm
-cuts the node off from nodes still signing only with it.
+unavailable (they are P-521 only). Links and circuit setup select a
+committed machine key from an explicit offer. Routed tunnels use the
+established link or signed Hello as a hint and try another permitted KEM
+and signing key after an unanswered exchange. Stored machine-signed
+advertisements still carry one signature and need to be republished when
+that key becomes unacceptable to readers.
 
 **Policy at wire v13:**
 
@@ -238,21 +247,16 @@ answers.
   An attacker who could break the hash in real time still can't remove a
   strong entry from the offer, because it would have to forge an ML-DSA (or
   SLH-DSA) signature, whose own hashing is outside this registry.
-* **Transcripts and bindings are digests under `H`.** Wherever a digest of
-  the exchange is kept, signed or reused (the CREATE, rendezvous, layer
-  rekey and tunnel transcripts, the client-auth binding), it is taken with
-  `H`, not the negotiated hash. Only key derivation uses the negotiated
-  hash's `kdf`. A break of the negotiated hash then reaches keys, which the
-  KEM already protects, and never what a signature vouches for. The link
-  handshake's running transcript (`th1`–`th3`) and its rekey binding are
-  the exception: they use the negotiated hash, because they are only KDF
-  input and AAD; the link signatures cover the raw messages.
+* **Transcripts and bindings follow the accepted hash.** This covers link
+  setup, CREATE, rendezvous, layer rekeys, tunnels and the circuit binding
+  used for client authentication. Refuse a broken hash before starting a
+  new exchange. Handshake signatures still cover the raw negotiation bytes.
 
 | Exchange | Offer in | Choice in | Signed raw by | Spec |
 |---|---|---|---|---|
 | Link handshake | Hello | responder's Auth (KEM: Hello's share, after at most one retry) | both sides' `sig_r`, `sig_i` | [identity](identity.md), "Link" |
 | Link rekey | — (keeps the link's, KEM included) | — | — | identity, "Link rekey" |
-| Circuit hop | the hop's hello record | CREATE | CREATED | [routing](routing.md), "Waypoint authentication" |
+| Circuit hop | the hop's Hello (pair and KEM), CREATE (machine signing keys) | CREATE (pair and KEM), CREATED (machine signing key) | CREATED | [routing](routing.md), "Waypoint authentication" |
 | Tunnel | TunnelKeyExchange | TunnelKeyResponse | both signatures | identity, "Tunnels" |
 | Hidden service | the service's intro record | INTRODUCE (in clear, bound as AAD) | the intro record; the client's choice is bound by AEAD | identity, "Hidden services" |
 
@@ -366,14 +370,14 @@ context.
 | Link rekey binding and chain | BLAKE3 | link; signature over raw bytes | `src/link.rs` (`rekey_secret`, `rekey_tag`) |
 | Epoch ratchet | BLAKE3 | context's hash | `src/crypto.rs` (`ratchet_step`, `message_key`) |
 | Route digest | BLAKE3 | `H` (both ends compute it alike) | `src/wire.rs` (`RouteDigestMsg::of`, `of_with_degree`) |
-| CREATE transcript, hop keys | BLAKE3 | transcript digest `H`, keys hop; CREATED signs raw | `src/circuit.rs` (`raw_transcript`, `transcript_hash`) |
+| CREATE transcript, hop keys | BLAKE3 | v0 uses the layer hash; CREATED signs raw | `src/circuit.rs` (`raw_transcript`, `CreatedReply::verify`) |
 | Cell keystream, tag, trailer | XChaCha20, keyed BLAKE3, AES-256 | hop `stream`, end-layer `aead`, hop `prp` | `src/onion.rs`, `src/circuit.rs` |
 | Relay message id | BLAKE3 | `H` (`"tarnet relay message id v2"`) | `src/circuit.rs` (`message_id`) |
-| Layer rekey transcript | BLAKE3 | transcript `H`, keys hop | `src/circuit.rs` (`layer_rekey_keys`) |
-| Rendezvous transcript, secret, confirm | BLAKE3 | transcript `H`; secret and confirm chosen | `src/circuit.rs` (`rendezvous_keys`) |
+| Layer rekey transcript | BLAKE3 | v0 uses the layer hash | `src/circuit.rs` (`layer_rekey_keys`) |
+| Rendezvous transcript, secret, confirm | BLAKE3 | v0 uses the accepted pair | `src/circuit.rs` (`rendezvous_keys`) |
 | INTRODUCE seal | XChaCha20-Poly1305 | chosen | `src/circuit.rs` (`build_introduce_payload`, `parse_introduce_payload`) |
-| Client auth binding | a transcript digest | a transcript digest under `H` | `src/circuit.rs` (`client_auth_signed`) |
-| Tunnel transcript, session, frames | BLAKE3, XChaCha20-Poly1305 | transcript `H`; session and frames tunnel | `src/tunnel.rs` (`kex_transcript`, `Tunnel::encrypt`, `Tunnel::decrypt`) |
+| Client auth binding | a transcript digest | v0 uses the circuit transcript | `src/circuit.rs` (`client_auth_signed`) |
+| Tunnel transcript, session, frames | BLAKE3, XChaCha20-Poly1305 | v0 uses the accepted pair | `src/tunnel.rs` (`kex_transcript`, `Tunnel::encrypt`, `Tunnel::decrypt`) |
 | KEM combiner | BLAKE3, fixed in KEM id `0x100` | context's hash | `src/identity/mod.rs` (KEM combiner) |
 | App KEM decapsulation | BLAKE3 | hash named by the caller | `src/node/identity_mgmt.rs` (`identity_kem_decap`) |
 | DHT id of a peer | BLAKE3 XOF | `H("tarnet dht id v1", peer, 64)` | `src/identity/mod.rs` (`dht_id_from_peer_id`) |
@@ -425,8 +429,11 @@ through a `Hash` value; `XChaCha20Poly1305` and the cell keystream through a
 
 ## Changing `H`
 
-`H` names addresses, so it changes only by an identity migration. It's
-planned here so that it never has to be improvised:
+`H` names addresses. Changing it requires supporting both address formats
+through an overlap period. Wire v0 does not implement that overlap. Existing
+seed-derived keys use a separate versioned derivation function with the
+original SHAKE256 encoding, so assigning a new address hash cannot silently
+regenerate keys.
 
 * Each `H` has its own bundle version (SHAKE256 is version 3). A new SID is
   the new `H` over the **same root keys**; nothing is regenerated.
@@ -438,17 +445,16 @@ planned here so that it never has to be improvised:
   historically lasts years after collisions are found (MD5 and SHA-1 have
   practical collisions and no practical second preimages). Shared old
   addresses keep working through the redirect until then.
-* PeerIds, names and DHT locations are recomputed by every node; that part
-  is a network flag day, but no one re-shares an address. Two things are
-  derived from secrets only their holders have, so nodes can't recompute
-  them: content handles (`chk` is under `H`) must be published again and
-  re-shared, and pools (their root is `H` of the shared key) move to the
-  new root when their members next publish.
+* A staged migration needs dual PeerId and SID resolution, lookup and
+  publication in both DHT namespaces, and upgraded nodes that reach peers
+  still on the old namespace. Existing content handles also need legacy
+  reads or republication. Pool members can derive new locations from the
+  shared key and publish in both namespaces during overlap.
 * It is more than swapping the hash: the 32- and 64-byte id sizes, the
   algorithm ids and the bundle layout belong to the same address format,
   so a new `H` comes with a new bundle version.
 
-## Rollout
+## Historical v13 rollout
 
 **Wire version 13, a hard network break, no identity reset.** It is the
 last planned break before real use, so it also adds an extension block to
@@ -512,7 +518,7 @@ per-node policy):
     wrap the link, which seals its own frames under the negotiated cipher.
   * The P-521 signer's hedged nonce: ChaCha20 seeded with SHA-512 over the
     key, the message and fresh randomness. Local, and P-521 is the hedge.
-  * The mainline-DHT bootstrap infohash: SHA-1 of `"tarnet-v1" || PeerId`.
+  * The v0 mainline-DHT bootstrap infohash is SHA-1 of `"tarnet-v0" || PeerId`.
     Only a rendezvous hint; the link handshake authenticates the peer.
 * **Content handles with BLAKE3 refused.** `chk` is SHAKE256, and a blob
   written under the SHAKE256 entry derives its key with SHAKE256 too, so
@@ -532,12 +538,6 @@ per-node policy):
   [tns](tns.md), "Changing the blinding scheme": certificates may carry
   one blind key per scheme. Throwaway identities are P-521 only; refusing
   P-521 turns them off.
-* **Certificate chunks use the writer's preferred pair.** A certificate
-  too large for one record (three roots) travels as `Content` chunks sealed
-  under the publisher's first hash and cipher; a reader that refuses that
-  pair can't fetch it until the publisher's policy changes. The pointer's
-  extension block leaves room for a second set of handles under another
-  pair without a break.
 * **IPC carries algorithm ids raw.** `list_identities` reports scheme,
   signer kind and KEM as integers; a client skips an entry naming an id it
   doesn't know instead of failing the whole list, and reports every KEM an

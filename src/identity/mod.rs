@@ -67,12 +67,12 @@ impl SecretKey {
         let input: &[&[u8]] = &[seed, &a.to_be_bytes(), extra];
         let mldsa = |level| {
             let mut xi = Zeroizing::new([0u8; 32]);
-            bundle::h_into(label, input, &mut *xi);
+            bundle::derive_key_material_v3(label, input, &mut *xi);
             Some(Self::MlDsa(MlDsaSk::from_seed(level, &xi)))
         };
         let slhdsa = |set: SlhDsa| {
             let mut seeds = Zeroizing::new(vec![0u8; 3 * set.n()]);
-            bundle::h_into(label, input, &mut seeds);
+            bundle::derive_key_material_v3(label, input, &mut seeds);
             Some(Self::SlhDsa(SlhDsaSk::from_seeds(set, &seeds)))
         };
         match a {
@@ -116,7 +116,7 @@ impl SecretKey {
 
 fn derive_p521(label: &str, input: &[&[u8]]) -> Option<P521Sk> {
     let mut b = Zeroizing::new([0u8; tarnet_pq::P521_SCALAR_LEN]);
-    bundle::h_into(label, input, &mut *b);
+    bundle::derive_key_material_v3(label, input, &mut *b);
     b[0] &= 0x01;
     P521Sk::from_bytes(&b)
 }
@@ -408,7 +408,7 @@ impl StaticKem {
     /// A static KEM key, generation `g`, derived from a seed.
     fn mlkem(seed: &[u8; 32], g: u32) -> KemKeypair {
         let mut out = Zeroizing::new([0u8; 64 + tarnet_pq::P521_SCALAR_LEN]);
-        bundle::h_into(KEM_LABEL, &[seed, &g.to_be_bytes()], &mut *out);
+        bundle::derive_key_material_v3(KEM_LABEL, &[seed, &g.to_be_bytes()], &mut *out);
         let mut scalar = Zeroizing::new([0u8; tarnet_pq::P521_SCALAR_LEN]);
         scalar.copy_from_slice(&out[64..]);
         scalar[0] &= 0x01;
@@ -420,7 +420,7 @@ impl StaticKem {
     /// label, so a service can publish intro records under both KEMs.
     fn hqc(seed: &[u8; 32], g: u32) -> KemKeypair {
         let mut out = Zeroizing::new([0u8; 32 + tarnet_pq::P521_SCALAR_LEN]);
-        bundle::h_into(KEM_HQC_LABEL, &[seed, &g.to_be_bytes()], &mut *out);
+        bundle::derive_key_material_v3(KEM_HQC_LABEL, &[seed, &g.to_be_bytes()], &mut *out);
         let mut scalar = Zeroizing::new([0u8; tarnet_pq::P521_SCALAR_LEN]);
         scalar.copy_from_slice(&out[32..]);
         scalar[0] &= 0x01;
@@ -447,6 +447,16 @@ pub struct IdentityKeypair {
 const STORED_VERSION: u8 = 3;
 
 impl IdentityKeypair {
+    pub(crate) fn machine_signer(&self, algorithm: u32) -> Result<SigningKeypair, &'static str> {
+        let Role::Machine { backups } = &self.signing.role else {
+            return Err("link identity is not a machine");
+        };
+        if self.signing.keys.0[0].0 == algorithm {
+            return Ok(self.signing.clone());
+        }
+        SigningKeypair::machine_using(&self.seed, Some(*backups), &[algorithm])
+    }
+
     fn from_signing(seed: Zeroizing<[u8; 32]>, signing: SigningKeypair) -> Self {
         let kem = StaticKem::mlkem(&seed, 0);
         Self {
@@ -893,7 +903,7 @@ impl Keypair {
             data.push(len);
             data.push(c);
         }
-        bundle::h_into("tarnet disposable key v1", &data, &mut *seed);
+        bundle::derive_key_material_v3("tarnet disposable key v1", &data, &mut *seed);
         Self::disposable_from_seed(seed)
     }
 
@@ -1274,7 +1284,7 @@ mod tests {
     /// too large for one DHT record: the descriptor points to chunks.
     #[test]
     fn zone_descriptor_points_to_chunks_when_the_certificate_is_large() {
-        use crate::dht::{content_address_get, CertPointer, Rejected, VerifiedRecord};
+        use crate::dht::{cert_chunk_bytes, content_key_of_blob, CertPointer, Rejected, VerifiedRecord};
         let big = Keypair { identity: IdentityKeypair::generate_rooted(policy::ROOTS, policy::DEFAULT_SIGNING).unwrap() };
         let cert = big.identity.signing.cert().unwrap().bytes.clone();
         assert!(cert.len() > 60 * 1024, "{} bytes", cert.len());
@@ -1289,7 +1299,11 @@ mod tests {
             .chunks
             .iter()
             .zip(&records[1..])
-            .flat_map(|(h, r)| content_address_get(h, &r.record().value).unwrap())
+            .flat_map(|(key, r)| {
+                assert_eq!(*key, content_key_of_blob(&r.record().value));
+                cert_chunk_bytes(&r.record().value).unwrap()
+            })
+            .copied()
             .collect();
         assert_eq!(joined, cert);
 

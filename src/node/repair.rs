@@ -596,7 +596,7 @@ impl Node {
             self.move_first_leg(id, last, new).await;
         }
         let layer = crate::onion::HopKey::derive(suite, &shared, &transcript);
-        let granted = crate::circuit::hold_secs(&reply.ext).map(|s| Duration::from_secs(s as u64));
+        let granted = (reply.granted_hold != 0).then(|| Duration::from_secs(u64::from(reply.granted_hold)));
         {
             let mut circuits = self.circuits.outbound.lock().await;
             let c = circuits.get_mut(&id).ok_or_else(|| Error::Protocol("circuit gone".into()))?;

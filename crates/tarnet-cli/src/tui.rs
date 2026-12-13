@@ -2,6 +2,7 @@
 //! identities, routing, service configuration, TNS records and DHT. The
 //! daemon remains the source of truth for everything shown.
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use tarnet_api::{hex, hex_decode};
 use tarnet_api::service::{ServiceApi, TnsRecord, TnsResolution};
 use tarnet_api::types::{
     ContentHandle, IdentityScheme, KemAlgo, LinkStatus, NodeStatus, PeerId, PeerStatus,
-    PrivacyLevel, ServiceId, SigningAlgo,
+    PrivacyLevel, ServiceId,
 };
 use tarnet_client::IpcServiceApi;
 use tarnet_expose::expose::ServiceConfig;
@@ -52,7 +53,6 @@ struct Identity {
     privacy: PrivacyLevel,
     hops: u8,
     scheme: IdentityScheme,
-    signing: SigningAlgo,
     kem: Vec<KemAlgo>,
 }
 
@@ -141,22 +141,28 @@ enum Input {
 }
 
 impl Input {
-    fn help(&self) -> &'static str {
-        match self {
-            Self::SetName(_) => "Give a Tarnet identity or service a name you can remember. A ServiceId is its long address; a zone is an identity's list of names.\nNames start from your selected identity's list, not a shared DNS root. Your alice can differ from someone else's alice.\nEnter one name, e.g. alice or ssh. Use @ for this identity itself.\nAn existing name's records will be replaced.",
-            Self::SetType { .. } => "Choose what you want this name to do:\nzone: save someone's address book; reach their names as ssh.alice.\nidentity: give an identity's long address a short name.\nvhost: name a hosted service, such as a website.\nalias: give an existing name another name.\ntext: save a note, not a connection address.\nExample: enter zone to add someone as alice.",
+    fn help(&self) -> Cow<'static, str> {
+        let text = match self {
+            Self::Resolve(_) => "Enter a name such as ssh.alice.",
+            Self::SetName(_) => "Enter one label without dots, such as ssh. Use @ for the zone itself.\nSaving replaces all records at that label.",
+            Self::SetType { .. } => "identity — Name an identity.\nzone — Use names from another zone.\nvhost — Name a hosted service.\nalias — Point to another name.\ntext — Save a note.",
             Self::SetValue { kind, .. } => match kind.to_ascii_lowercase().as_str() {
-                "identity" => "Use this for a direct nickname for one identity. It does not let you look up names inside that identity's zone; use zone for that.\nExample: label alice + this value makes alice resolve to that identity.\nFormat: paste its full 52-character ServiceId, without quotes. Find your own on the Identities tab; ask the other person for theirs.\nExample: K8SGMKEVVV0R4C9SRFKN92RS4RTKWTTCTK146RYSQZEJ0K63AXSG",
-                "zone" => "Use this to reach names someone else manages.\nExample: label alice + Alice's ServiceId lets ssh.alice look up ssh in Alice's records. Alice must publish ssh for you to find it.\nThere is no global DNS root. a.b.c.d is read d -> c -> b -> a: adding d is not enough. d, c and b must each lead to a zone with the next record.\nalice alone looks for @ in Alice's zone; it does not create a service there.\nFormat: paste the other identity's full 52-character ServiceId, without quotes.\nExample: K8SGMKEVVV0R4C9SRFKN92RS4RTKWTTCTK146RYSQZEJ0K63AXSG",
-                "vhost" => "Use this to name a service hosted by an identity, such as blog.\nThe host must run a service configured for this exact record label. Adding the record does not start a server or expose a local port.\nAn alias can give it another name while keeping the original service destination.\nFormat: paste the hosting identity's full 52-character ServiceId, without quotes.\nExample: K8SGMKEVVV0R4C9SRFKN92RS4RTKWTTCTK146RYSQZEJ0K63AXSG",
-                "alias" => "Use this to give an existing name another name.\nExample: label blog + value @ sends blog to this zone's @ record. This is one-way: @ does not point back to blog.\nFormat: @, a name such as ssh.alice, or ssh.<ServiceId> to start in an explicit zone. Replace <ServiceId> with the full address; no quotes.\nTargets start in the alias's zone, not the caller's zone. You cannot jump back to a caller's private nicknames or a parent with '..'.\nNames to the left are kept: ssh.friend with friend -> alice becomes ssh.alice. The target must support that lookup.\nThe target must exist and be readable by the resolver. Publishing an alias does not publish its target; loops fail.",
-                "text" => "Use this for a note attached to a name, such as contact details. It does not make the name connect to a service.\nFormat: non-empty plain text. Spaces are allowed; do not add quotes.\nExample: contact=alice@example.com",
-                _ => "Choose identity, zone, vhost, alias, or text. Press Esc to cancel and start again.",
+                "identity" => "Paste the identity's 52-character Service ID.",
+                "zone" => "Paste the zone owner's 52-character Service ID.\nIf the label is alice, use ssh.alice to find ssh in that zone.",
+                "vhost" => "Paste the host's 52-character Service ID.\nThe host must serve this exact label.",
+                "alias" => "Enter one label in this zone, such as @ or ssh.\nFor a dotted name, end with the full Service ID of the zone.",
+                "text" => "Enter a note. Spaces are allowed.",
+                _ => "Press Esc. Start again and choose a record type from the list.",
             },
-            Self::SetPublic { .. } => "Should other people be able to look up this record?\ny or yes: save here and share through Tarnet's distributed network (DHT).\nn or blank: save only here. Useful for your own nicknames for other people.\nSharing does not reserve a global name. Others still need a path to your zone or your ServiceId. They also need access to each target record.\nAnyone who knows your ServiceId and guesses this label can read a shared record.",
-            Self::DeleteIdentity { .. } => "Deleting an identity destroys its keys. Its ServiceId stops working for good: nobody can reach it, and it can never be recreated.\nIts TNS labels and published records are withdrawn, and services configured for it stop being reachable.\nType the identity's name exactly to confirm.",
-            _ => "",
-        }
+            Self::SetPublic { .. } => "Type y to publish, or leave blank to save locally.\nAnyone with the Service ID and label can look up a published record.",
+            Self::Remove(_) => "Type y to remove all records at this label.",
+            Self::DhtPut(_) => "Enter text or @ followed by a file path.",
+            Self::DhtGet(_) => "Paste the 128-character hex handle.",
+            Self::DeleteIdentity { name, .. } => {
+                return format!("“{name}”\nDeletes the local keys and TNS labels.").into();
+            }
+        };
+        text.into()
     }
 
     fn value_mut(&mut self) -> &mut String {
@@ -172,28 +178,30 @@ impl Input {
         }
     }
 
-    fn label(&self) -> String {
+    fn label(&self) -> &'static str {
         match self {
-            Self::Resolve(_) => "Resolve name".into(),
-            Self::SetName(_) => "Record label (@, ssh, alice)".into(),
-            Self::SetType { .. } => "Type (identity, zone, vhost, alias, text)".into(),
-            Self::SetValue { .. } => "Value (ServiceId or text)".into(),
-            Self::SetPublic { .. } => "Publish to DHT? (y/N)".into(),
-            Self::Remove(_) => "Remove selected record? (y/N)".into(),
-            Self::DhtPut(_) => "Put content (text, or @path to a file)".into(),
-            Self::DhtGet(_) => "Get content handle (128 hex chars)".into(),
-            Self::DeleteIdentity { name, .. } => format!("Delete identity '{name}'? Type its name"),
+            Self::Resolve(_) => "Name",
+            Self::SetName(_) => "Label",
+            Self::SetType { .. } => "Record type",
+            Self::SetValue { .. } => "Value",
+            Self::SetPublic { .. } => "Publish? [y/N]",
+            Self::Remove(_) => "Remove? [y/N]",
+            Self::DhtPut(_) => "Content",
+            Self::DhtGet(_) => "Content handle",
+            Self::DeleteIdentity { .. } => "Type the exact name",
         }
     }
 
     fn title(&self) -> &'static str {
         match self {
             Self::Resolve(_) => "Lookup",
-            Self::SetName(_) | Self::SetType { .. } | Self::SetValue { .. } | Self::SetPublic { .. } => {
-                "Add TNS record"
-            }
-            Self::Remove(_) => "Remove record",
-            Self::DhtPut(_) | Self::DhtGet(_) => "DHT",
+            Self::SetName(_) => "Name the TNS record",
+            Self::SetType { .. } => "Choose a record type",
+            Self::SetValue { .. } => "Set the record value",
+            Self::SetPublic { .. } => "Save record",
+            Self::Remove(_) => "Remove TNS label",
+            Self::DhtPut(_) => "Store in DHT",
+            Self::DhtGet(_) => "Fetch from DHT",
             Self::DeleteIdentity { .. } => "Delete identity",
         }
     }
@@ -204,15 +212,15 @@ impl Input {
     }
 }
 
-/// Ready-made privacy settings: (name, summary, hidden, intro points, hops).
-const PRESETS: [(&str, &str, bool, u8, u8); 4] = [
-    ("Public · direct", "fastest; this node's address is visible both ways", false, 0, 0),
-    ("Public · relayed", "findable, but outgoing connections go through a relay", false, 0, 1),
-    ("Hidden", "reached only by rendezvous; outgoing through 3 relays", true, 3, 3),
-    ("Hidden · max", "more intro points and relays; slowest", true, 5, 5),
+/// Ready-made privacy settings: (name, hidden, introduction points, outbound relays).
+const PRESETS: [(&str, bool, u8, u8); 4] = [
+    ("Public · direct", false, 0, 0),
+    ("Public · 1 relay", false, 0, 1),
+    ("Hidden · 3 relays", true, 3, 3),
+    ("Hidden · 5 relays", true, 5, 5),
 ];
 
-/// The preset a new identity starts from: Public · relayed.
+/// A new identity starts public with one outbound relay.
 const DEFAULT_PRESET: usize = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -236,7 +244,7 @@ struct IdentityForm {
     intro_points: u8,
     hops: u8,
     field: Field,
-    /// The anonymity reduction was shown; the next submit goes ahead.
+    /// The privacy or reachability warning was shown.
     confirmed: bool,
     error: Option<String>,
 }
@@ -245,7 +253,7 @@ impl IdentityForm {
     fn create() -> Self {
         // Public by default: direct inbound connections are the fast path.
         // Hidden is one keypress away.
-        let (_, _, hidden, _, hops) = PRESETS[DEFAULT_PRESET];
+        let (_, hidden, _, hops) = PRESETS[DEFAULT_PRESET];
         Self {
             editing: None,
             name: String::new(),
@@ -323,7 +331,7 @@ impl IdentityForm {
                     (None, true) => 0,
                     (None, false) => n - 1,
                 };
-                let (_, _, hidden, intro, hops) = PRESETS[next];
+                let (_, hidden, intro, hops) = PRESETS[next];
                 self.hidden = hidden;
                 if hidden {
                     self.intro_points = intro;
@@ -365,17 +373,20 @@ impl IdentityForm {
         let mut out = Vec::new();
         match (old_privacy, self.privacy()) {
             (PrivacyLevel::Hidden { .. }, PrivacyLevel::Public) => {
-                out.push("hidden → public: this node's address becomes findable".to_string())
+                out.push("Public exposes this node's address".to_string())
             }
             (PrivacyLevel::Hidden { intro_points: old }, PrivacyLevel::Hidden { intro_points: new })
                 if new < *old =>
             {
-                out.push(format!("intro points {old} → {new}: easier to take offline"))
+                out.push(format!("Introduction points {old} → {new}"))
             }
             _ => {}
         }
         if self.hops < *old_hops {
-            out.push(format!("outbound hops {old_hops} → {}: fewer relays between you and destinations", self.hops));
+            out.push(match self.hops {
+                0 => "Direct outbound exposes this node".to_string(),
+                n => format!("Outbound relays {old_hops} → {n}"),
+            });
         }
         out
     }
@@ -383,7 +394,7 @@ impl IdentityForm {
 
 /// The preset matching these settings, if any.
 fn preset_of(privacy: PrivacyLevel, hops: u8) -> Option<usize> {
-    PRESETS.iter().position(|&(_, _, hidden, intro, h)| {
+    PRESETS.iter().position(|&(_, hidden, intro, h)| {
         h == hops
             && match privacy {
                 PrivacyLevel::Public => !hidden,
@@ -476,13 +487,12 @@ impl App {
             Ok(ids) => {
                 self.identities = ids
                     .into_iter()
-                    .map(|(name, sid, privacy, hops, scheme, signing, kem)| Identity {
+                    .map(|(name, sid, privacy, hops, scheme, _, kem)| Identity {
                         name,
                         sid,
                         privacy,
                         hops,
                         scheme,
-                        signing,
                         kem,
                     })
                     .collect();
@@ -493,7 +503,7 @@ impl App {
                     .or_else(|| self.identities.iter().position(|i| i.name == "default"))
                     .unwrap_or(0);
             }
-            Err(e) => self.message = format!("Identity lookup failed: {e}"),
+            Err(e) => self.message = format!("Listing identities failed ({e})"),
         }
     }
 
@@ -592,7 +602,7 @@ impl App {
     async fn use_identity(&mut self, index: usize) {
         if index < self.identities.len() {
             self.identity = index;
-            self.message = format!("Zone is now {}", self.identity_name());
+            self.message = format!("Using {} as the TNS zone", self.identity_name());
             self.refresh_labels().await;
         }
     }
@@ -693,7 +703,7 @@ impl App {
                 KeyCode::Char('x') | KeyCode::Delete if self.tab == IDENTITIES => {
                     match self.identities.get(self.selected) {
                         Some(i) if i.name == "default" => {
-                            self.message = "The default identity can't be deleted (failed)".into()
+                            self.message = "The default identity can't be deleted".into()
                         }
                         Some(i) => {
                             self.detail_scroll = 0;
@@ -795,7 +805,7 @@ impl App {
                 }
                 let form = self.form.take().unwrap();
                 self.message = match &form.editing {
-                    None => format!("Creating identity '{}' (generating post-quantum keys)…", form.name),
+                    None => format!("Generating keys for '{}'…", form.name),
                     Some((name, ..)) => format!("Updating '{name}'…"),
                 };
                 self.pending = Some(Pending::SaveIdentity(form));
@@ -988,7 +998,7 @@ impl App {
                 .client
                 .update_identity(name, privacy, form.hops)
                 .await
-                .map(|_| format!("Updated '{name}': {}", describe_privacy(privacy, form.hops))),
+                .map(|_| format!("Updated '{name}' ({})", describe_privacy(privacy, form.hops))),
         };
         match result {
             Ok(message) => {
@@ -998,7 +1008,7 @@ impl App {
                     self.selected = i;
                     if form.editing.is_none() {
                         self.use_identity(i).await;
-                        self.message = format!("Created identity '{}'; it is now the active zone", form.name);
+                        self.message = format!("Created '{}' and selected it as the TNS zone", form.name);
                     }
                 }
                 self.tab = IDENTITIES;
@@ -1151,16 +1161,16 @@ fn best_link(peer: &PeerStatus) -> Option<&LinkStatus> {
         .or_else(|| peer.links.first())
 }
 
-/// One line on what these settings mean, e.g. "hidden (3 intro points), 3 hops".
+/// Compact inbound and outbound settings.
 fn describe_privacy(privacy: PrivacyLevel, hops: u8) -> String {
     let inbound = match privacy {
         PrivacyLevel::Public => "public".to_string(),
         PrivacyLevel::Hidden { intro_points } => format!("hidden ({intro_points} intro points)"),
     };
     let outbound = match hops {
-        0 => "direct".to_string(),
-        1 => "1 hop".to_string(),
-        n => format!("{n} hops"),
+        0 => "direct outbound".to_string(),
+        1 => "1 outbound relay".to_string(),
+        n => format!("{n} outbound relays"),
     };
     format!("{inbound}, {outbound}")
 }
@@ -1556,7 +1566,6 @@ mod tests {
             privacy: PrivacyLevel::Hidden { intro_points: 3 },
             hops: 3,
             scheme: IdentityScheme::Rooted,
-            signing: SigningAlgo::Rooted,
             kem: vec![KemAlgo::MlKem1024P521],
         };
         let mut edit = IdentityForm::edit(&identity);

@@ -339,9 +339,9 @@ pub struct CircuitState {
     /// skip next time: a waypoint whose policy changed since its hello
     /// refuses the pair we picked, and the next build tries another.
     pub suite_fallback: Arc<std::sync::Mutex<crate::bounded::BoundedMap<PeerId, usize>>>,
-    /// The same for tunnel key exchanges: how many KEMs to skip toward a
-    /// destination that left one unanswered.
-    pub tunnel_kem_fallback: Arc<std::sync::Mutex<crate::bounded::BoundedMap<PeerId, usize>>>,
+    /// The next KEM and machine signature pair to try after an unanswered
+    /// tunnel exchange.
+    pub tunnel_crypto_fallback: Arc<std::sync::Mutex<crate::bounded::BoundedMap<PeerId, usize>>>,
     /// Expected peer for an initial CircuitCreated response (before hop keys exist).
     pub pending_create_peers: Arc<Mutex<HashMap<u32, PeerId>>>,
     /// Pending relay extends: outbound_circuit_id → (inbound_from, inbound_circuit_id).
@@ -424,7 +424,7 @@ impl CircuitState {
                 4096,
                 Duration::from_secs(30 * 60),
             ))),
-            tunnel_kem_fallback: Arc::new(std::sync::Mutex::new(crate::bounded::BoundedMap::new(
+            tunnel_crypto_fallback: Arc::new(std::sync::Mutex::new(crate::bounded::BoundedMap::new(
                 4096,
                 Duration::from_secs(10 * 60),
             ))),

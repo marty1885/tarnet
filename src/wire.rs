@@ -1,10 +1,9 @@
 use crate::types::{Error, PeerId, RecordType, Result, ScopedAddress, TransportType};
 
-/// Minimum supported version. Version 13 negotiates hashes and ciphers and
-/// adds extension blocks (`docs/spec/agility.md`).
-pub const WIRE_VERSION_MIN: u8 = 13;
+/// Minimum supported version of the reset network.
+pub const WIRE_VERSION_MIN: u8 = 0;
 /// Maximum (current) wire protocol version this node supports.
-pub const WIRE_VERSION_MAX: u8 = 13;
+pub const WIRE_VERSION_MAX: u8 = 0;
 /// Current wire version used in outgoing messages.
 pub const WIRE_VERSION: u8 = WIRE_VERSION_MAX;
 /// `version(u8) || type(u16) || length(u32)`.
@@ -163,7 +162,7 @@ impl WireMessage {
         // from our minimum up is accepted, so a later release can raise its
         // own without today's nodes dropping its Hellos or tunnel messages.
         let ver = data[0];
-        if ver < WIRE_VERSION_MIN {
+        if !(WIRE_VERSION_MIN..).contains(&ver) {
             return Err(Error::Wire(format!(
                 "unsupported version: {} (supported {}-{})",
                 ver, WIRE_VERSION_MIN, WIRE_VERSION_MAX,
@@ -192,26 +191,24 @@ impl WireMessage {
 
 /// HandshakeHello, initiator → responder (link handshake v3, see
 /// `docs/spec/identity.md`): `min_version(u8) || max_version(u8) || offer ||
-/// nonce(32) || kem(u8) || eph_kem_pk_len(u32) || eph_kem_pk || ext`.
+/// auth_count(u8) || auth_ids(u32 each) || nonce(32) || kem(u8) ||
+/// retried_from(u8, zero if absent) || eph_kem_pk_len(u32) || eph_kem_pk || ext`.
 /// `offer` lists the hashes, ciphers and KEMs the initiator accepts
 /// (`docs/spec/agility.md`); `kem` names the KEM of the key share. No
 /// identity travels in the clear.
 ///
-/// Extension [`HELLO_EXT_RETRIED_FROM`] (one byte) marks a Hello sent after a
-/// [`HandshakeRetry`]: the KEM of the share the responder turned down.
 #[derive(Debug, Clone)]
 pub struct HandshakeHello {
     pub min_version: u8,
     pub max_version: u8,
     pub offer: Offer,
+    pub auth_algorithms: Vec<u32>,
     pub nonce: [u8; 32],
     pub kem_algo: u8,
+    pub retried_from: Option<u8>,
     pub eph_kem_pubkey: Vec<u8>,
     pub ext: Ext,
 }
-
-/// Hello extension: the KEM of the share a [`HandshakeRetry`] turned down.
-pub const HELLO_EXT_RETRIED_FROM: u16 = 0x0001;
 
 impl HandshakeHello {
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -219,8 +216,10 @@ impl HandshakeHello {
         buf.push(self.min_version);
         buf.push(self.max_version);
         self.offer.encode(&mut buf);
+        crate::codec::write_auth_offer(&mut buf, &self.auth_algorithms);
         buf.extend_from_slice(&self.nonce);
         buf.push(self.kem_algo);
+        buf.push(self.retried_from.unwrap_or(0));
         crate::codec::write_vec(&mut buf, &self.eph_kem_pubkey);
         self.ext.encode(&mut buf);
         buf
@@ -230,30 +229,29 @@ impl HandshakeHello {
         let mut r = Reader::new(data);
         let (min_version, max_version) = (r.read_u8()?, r.read_u8()?);
         let offer = r.read_offer()?;
+        let auth_algorithms = r.read_auth_offer()?;
         let nonce = r.read_array::<32>()?;
         let kem_algo = r.read_u8()?;
+        let retried_from = match r.read_u8()? {
+            0 => None,
+            algo => Some(algo),
+        };
         let eph_kem_pubkey = r.read_vec()?;
-        let ext = r.read_ext(&[HELLO_EXT_RETRIED_FROM])?;
+        let ext = r.read_ext(&[])?;
         r.finish()?;
         Ok(Self {
             min_version,
             max_version,
             offer,
+            auth_algorithms,
             nonce,
             kem_algo,
+            retried_from,
             eph_kem_pubkey,
             ext,
         })
     }
 
-    /// The KEM a [`HandshakeRetry`] turned down, if this Hello follows one.
-    pub fn retried_from(&self) -> Result<Option<u8>> {
-        match self.ext.get(HELLO_EXT_RETRIED_FROM) {
-            None => Ok(None),
-            Some([k]) => Ok(Some(*k)),
-            Some(_) => Err(Error::Wire("retried-from extension must be one byte".into())),
-        }
-    }
 }
 impl_to_wire!(HandshakeHello => MessageType::HandshakeHello);
 
@@ -294,7 +292,7 @@ impl_to_wire!(HandshakeRetry => MessageType::HandshakeRetry);
 
 /// The responder's HandshakeAuth: `version(u8) || min_version(u8) ||
 /// max_version(u8) || hash(u16) || cipher(u16) || nonce(32) || ct_len(u32) ||
-/// kem_ct || sealed_len(u32) || sealed`, where `hash` and `cipher` are the
+/// kem_ct || ext || sealed_len(u32) || sealed`, where `hash` and `cipher` are the
 /// responder's choice from the offer and `sealed` is its bundle and
 /// signature encrypted under the handshake key.
 #[derive(Debug, Clone)]
@@ -305,6 +303,7 @@ pub struct HandshakeResponse {
     /// Raw ids: the initiator checks them against its own offer.
     pub hash: u16,
     pub cipher: u16,
+    pub auth_algorithm: u32,
     pub nonce: [u8; 32],
     pub kem_ciphertext: Vec<u8>,
     pub sealed: Vec<u8>,
@@ -320,6 +319,7 @@ impl HandshakeResponse {
         buf.push(self.max_version);
         buf.extend_from_slice(&self.hash.to_be_bytes());
         buf.extend_from_slice(&self.cipher.to_be_bytes());
+        buf.extend_from_slice(&self.auth_algorithm.to_be_bytes());
         buf.extend_from_slice(&self.nonce);
         crate::codec::write_vec(&mut buf, &self.kem_ciphertext);
         buf
@@ -336,6 +336,7 @@ impl HandshakeResponse {
         let version = r.read_u8()?;
         let (min_version, max_version) = (r.read_u8()?, r.read_u8()?);
         let (hash, cipher) = (r.read_u16()?, r.read_u16()?);
+        let auth_algorithm = r.read_u32()?;
         let nonce = r.read_array::<32>()?;
         let kem_ciphertext = r.read_vec()?;
         let sealed = r.read_vec()?;
@@ -346,6 +347,7 @@ impl HandshakeResponse {
             max_version,
             hash,
             cipher,
+            auth_algorithm,
             nonce,
             kem_ciphertext,
             sealed,
@@ -354,8 +356,7 @@ impl HandshakeResponse {
 }
 impl_to_wire!(HandshakeResponse => MessageType::HandshakeAuth);
 
-/// HandshakeConfirm: 32 bytes, `hash.mac` under `kdf("tarnet link v4
-/// confirm key", session)` of `"tarnet link v4 confirm responder" || th3`.
+/// HandshakeConfirm: the MAC of the final handshake transcript, 32 bytes.
 #[derive(Debug, Clone)]
 pub struct HandshakeConfirmMsg {
     pub confirm_hash: [u8; 32],
@@ -569,9 +570,9 @@ impl RouteEntry {
 }
 
 /// RouteUpdate: flags(u8) || degree(u8) || dump_id(u16) || chunk_index(u16) || count(u16) || count × entry || ext.
-/// Entry: dest(32) || seqno(u16) || metric(u16) || eflags(u8). No extension
-/// is defined yet: one is sent empty and read leniently, so a later release
-/// can add fields old nodes skip.
+/// Entry: dest(32) || seqno(u16) || metric(u16) || eflags(u8). Extensions
+/// apply to the message. Per-route metadata can be keyed by destination
+/// inside an extension, leaving the packed entries fixed-size.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteUpdateMsg {
     pub flags: u8,
@@ -618,7 +619,7 @@ impl RouteUpdateMsg {
                 eflags: r.read_u8()?,
             });
         }
-        r.read_ext_lenient()?;
+        r.read_ext(&[])?;
         r.finish()?;
         Ok(Self {
             flags,
@@ -680,7 +681,7 @@ impl RouteDigestMsg {
             digest: r.read_array::<16>()?,
             count: r.read_u16()?,
         };
-        r.read_ext_lenient()?;
+        r.read_ext(&[])?;
         r.finish()?;
         Ok(msg)
     }
@@ -693,6 +694,7 @@ pub struct RouteRequestMsg {
     pub full_dump: bool,
     /// `(dest, seqno, hop_count)`
     pub seqno: Option<(PeerId, u16, u8)>,
+    pub ext: Ext,
 }
 
 impl RouteRequestMsg {
@@ -710,7 +712,7 @@ impl RouteRequestMsg {
             buf.extend_from_slice(&seqno.to_be_bytes());
             buf.push(hops);
         }
-        Ext::new().encode(&mut buf);
+        self.ext.encode(&mut buf);
         buf
     }
 
@@ -722,11 +724,12 @@ impl RouteRequestMsg {
         } else {
             None
         };
-        r.read_ext_lenient()?;
+        let ext = r.read_ext(&[])?;
         r.finish()?;
         Ok(Self {
             full_dump: flags & ROUTE_REQ_FULL_DUMP != 0,
             seqno,
+            ext,
         })
     }
 }
@@ -1270,7 +1273,7 @@ impl_to_wire!(PathTraceResultMsg => MessageType::PathTraceResult);
 
 /// Current DHT protocol version, the first byte of every walk header and of
 /// `DhtNeighbor`. Messages with any other version are dropped.
-pub const DHT_VERSION: u8 = 1;
+pub const DHT_VERSION: u8 = 0;
 
 /// Walk-header flag bits. Unknown bits are sent as zero and ignored.
 pub mod walk_flags {
@@ -1287,7 +1290,8 @@ pub mod walk_flags {
 /// count: nothing here distinguishes the originator of a walking message from
 /// a node forwarding someone else's walk. See `docs/spec/dht.md`.
 ///
-/// Wire: version(u8) || flags(u8) || greedy_budget(u8) || bloom_salt(u32 BE) || bloom(256) || ext
+/// Wire: version(u8) || flags(u8) || greedy_budget(u8) || detour? || ext.
+/// Only `DELIVER` carries a detour: bloom_salt(u32 BE) || bloom(256).
 ///
 /// Forwarders pass `ext` on unchanged, unknown entries included, so a later
 /// release can add walk fields that old relays carry through.
@@ -1305,8 +1309,13 @@ pub struct WalkHeader {
 }
 
 impl WalkHeader {
-    /// Length with an empty extension block.
-    pub const LEN: usize = 1 + 1 + 1 + 4 + 256 + 1;
+    /// Length with an empty extension block and no detour.
+    pub const LEN: usize = 4;
+
+    fn encoded_len(&self) -> usize {
+        let detour_len = if self.deliver() { 4 + self.bloom.len() } else { 0 };
+        3 + detour_len + self.ext.encoded_len()
+    }
 
     /// The header an originator sends: walking, empty bloom.
     pub fn origin() -> Self {
@@ -1331,8 +1340,10 @@ impl WalkHeader {
         buf.push(DHT_VERSION);
         buf.push(self.flags);
         buf.push(self.greedy_budget);
-        buf.extend_from_slice(&self.bloom_salt.to_be_bytes());
-        buf.extend_from_slice(&self.bloom);
+        if self.deliver() {
+            buf.extend_from_slice(&self.bloom_salt.to_be_bytes());
+            buf.extend_from_slice(&self.bloom);
+        }
         self.ext.encode(buf);
     }
 
@@ -1345,8 +1356,11 @@ impl WalkHeader {
         // survives old relays; this release only reads its own.
         let flags = r.read_u8()?;
         let greedy_budget = r.read_u8()?;
-        let bloom_salt = r.read_u32()?;
-        let bloom = r.read_array::<256>()?;
+        let (bloom_salt, bloom) = if flags & walk_flags::DELIVER != 0 {
+            (r.read_u32()?, r.read_array::<256>()?)
+        } else {
+            (0, [0; 256])
+        };
         // Every node a walk visits acts on its header (routes it, answers
         // it), so each one is a consumer: an unknown critical entry is
         // refused at each hop. Non-critical ones pass on unchanged.
@@ -1480,7 +1494,7 @@ pub struct DhtGetMsg {
 
 impl DhtGetMsg {
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(WalkHeader::LEN + 64 + 32);
+        let mut buf = Vec::with_capacity(self.walk.encoded_len() + 64 + 32);
         self.walk.write(&mut buf);
         buf.extend_from_slice(&self.key);
         buf.extend_from_slice(&self.query_token);
@@ -2178,6 +2192,15 @@ pub mod capabilities {
 }
 
 impl HelloRecord {
+    pub(crate) const EXT_MACHINE_AUTH: u16 = 1;
+
+    pub(crate) fn machine_auth_offer(&self) -> Option<Vec<u32>> {
+        let mut reader = Reader::new(self.ext.get(Self::EXT_MACHINE_AUTH)?);
+        let ids = reader.read_auth_offer().ok()?;
+        reader.finish().ok()?;
+        Some(ids)
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::new();
         buf.extend_from_slice(self.peer_id.as_bytes());
@@ -2274,7 +2297,7 @@ pub struct DhtWatchMsg {
 
 impl DhtWatchMsg {
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(WalkHeader::LEN + 100);
+        let mut buf = Vec::with_capacity(self.walk.encoded_len() + 100);
         self.walk.write(&mut buf);
         buf.extend_from_slice(&self.key);
         buf.extend_from_slice(&self.query_token);
@@ -2581,6 +2604,25 @@ mod tests {
     }
 
     #[test]
+    fn sequence_request_retains_optional_extensions() {
+        let mut ext = Ext::new();
+        ext.set(1, vec![7]);
+        let req = RouteRequestMsg {
+            full_dump: false,
+            seqno: Some((PeerId([8; 32]), 5, 2)),
+            ext: ext.clone(),
+        };
+        let mut forwarded = RouteRequestMsg::from_bytes(&req.to_bytes()).unwrap();
+        forwarded.seqno.as_mut().unwrap().2 -= 1;
+        let decoded = RouteRequestMsg::from_bytes(&forwarded.to_bytes()).unwrap();
+        assert_eq!(decoded.ext, ext);
+        assert_eq!(decoded.seqno.unwrap().2, 1);
+
+        forwarded.ext.set(tarnet_api::ext::CRITICAL, vec![]);
+        assert!(RouteRequestMsg::from_bytes(&forwarded.to_bytes()).is_err());
+    }
+
+    #[test]
     fn sample_messages_round_trip() {
         let walk = SampleWalkMsg { token: [3; 32], steps: 24, ext: Default::default() };
         assert_eq!(SampleWalkMsg::from_bytes(&walk.to_bytes()).unwrap(), walk);
@@ -2777,7 +2819,7 @@ mod tests {
     }
 
     #[test]
-    fn header_accepts_later_versions_and_refuses_older() {
+    fn header_accepts_later_versions_before_version_negotiation() {
         let msg = WireMessage::new(MessageType::HandshakeHello, vec![1, 2, 3]);
         let mut bytes = msg.encode();
         assert_eq!(bytes[0], WIRE_VERSION);
@@ -2787,8 +2829,6 @@ mod tests {
         assert_eq!(WireMessage::decode(&bytes).unwrap().payload, vec![1, 2, 3]);
         bytes[0] = u8::MAX;
         assert!(WireMessage::decode(&bytes).is_ok());
-        bytes[0] = WIRE_VERSION_MIN - 1;
-        assert!(WireMessage::decode(&bytes).is_err());
     }
 
     #[test]
@@ -2806,8 +2846,10 @@ mod tests {
             min_version: 10,
             max_version: 11,
             offer: crate::suite::SuitePolicy::default().offer(),
+            auth_algorithms: vec![tarnet_api::bundle::algo::MLDSA44, 0xFA11],
             nonce: [0xAB; 32],
             kem_algo: 0x04,
+            retried_from: None,
             eph_kem_pubkey: vec![77u8; 1216],
             ext: {
                 let mut e = Ext::new();
@@ -2818,16 +2860,17 @@ mod tests {
         let decoded = HandshakeHello::from_bytes(&hello.to_bytes()).unwrap();
         assert_eq!((decoded.min_version, decoded.max_version), (10, 11));
         assert_eq!(decoded.offer, hello.offer);
+        assert_eq!(decoded.auth_algorithms, hello.auth_algorithms);
         assert_eq!(decoded.ext, hello.ext);
         assert_eq!(decoded.nonce, [0xAB; 32]);
         assert_eq!(decoded.eph_kem_pubkey, vec![77u8; 1216]);
         assert_eq!(decoded.kem_algo, 0x04);
-        assert_eq!(decoded.retried_from().unwrap(), None);
+        assert_eq!(decoded.retried_from, None);
         let mut retried = hello.clone();
-        retried.ext.set(HELLO_EXT_RETRIED_FROM, vec![0x77]);
-        assert_eq!(HandshakeHello::from_bytes(&retried.to_bytes()).unwrap().retried_from().unwrap(), Some(0x77));
-        retried.ext.set(HELLO_EXT_RETRIED_FROM, vec![0x77, 0]);
-        assert!(HandshakeHello::from_bytes(&retried.to_bytes()).unwrap().retried_from().is_err());
+        retried.retried_from = Some(0x77);
+        assert_eq!(HandshakeHello::from_bytes(&retried.to_bytes()).unwrap().retried_from, Some(0x77));
+        retried.auth_algorithms.push(retried.auth_algorithms[0]);
+        assert!(HandshakeHello::from_bytes(&retried.to_bytes()).is_err());
         let mut retry = HandshakeRetry::new(0x04);
         assert_eq!(retry.to_bytes(), [4, 0]);
         retry.ext.set(9, b"later".to_vec());
@@ -2847,6 +2890,7 @@ mod tests {
             max_version: 10,
             hash: 2,
             cipher: 3,
+            auth_algorithm: tarnet_api::bundle::algo::MLDSA87,
             nonce: [1; 32],
             kem_ciphertext: vec![2; 1120],
             sealed: vec![3; 1800],
@@ -3284,21 +3328,31 @@ mod tests {
 
     #[test]
     fn dht_get_msg_roundtrip() {
-        let get = DhtGetMsg {
+        let mut get = DhtGetMsg {
             walk: WalkHeader {
                 flags: 0,
                 greedy_budget: 9,
-                bloom_salt: 1,
-                bloom: [0x5A; 256],
+                bloom_salt: 0,
+                bloom: [0; 256],
                 ext: Ext::new(),
             },
             key: [0x42; 64],
             query_token: [0x24; 32],
         };
-        let decoded = DhtGetMsg::from_bytes(&get.to_bytes()).unwrap();
+        let bytes = get.to_bytes();
+        assert_eq!(bytes.len(), WalkHeader::LEN + 64 + 32);
+        let decoded = DhtGetMsg::from_bytes(&bytes).unwrap();
         assert_eq!(decoded.walk, get.walk);
         assert_eq!(decoded.key, get.key);
         assert_eq!(decoded.query_token, get.query_token);
+
+        get.walk.flags = walk_flags::DELIVER;
+        get.walk.bloom_salt = 1;
+        get.walk.bloom = [0x5A; 256];
+        let detour = get.to_bytes();
+        assert_eq!(detour.len(), bytes.len() + 260);
+        assert_eq!(DhtGetMsg::from_bytes(&detour).unwrap().walk, get.walk);
+        assert!(DhtGetMsg::from_bytes(&detour[..detour.len() - 1]).is_err());
     }
 
     #[test]
@@ -3309,10 +3363,10 @@ mod tests {
             query_token: [0; 32],
         };
         let mut bytes = get.to_bytes();
-        bytes[1] = 0xFF; // reserved flag bits set by a future sender
+        bytes[1] = 0xFD; // reserved flag bits set by a future sender
         let decoded = DhtGetMsg::from_bytes(&bytes).unwrap();
-        assert!(decoded.walk.walking() && decoded.walk.deliver());
-        assert_eq!(decoded.to_bytes()[1], 0xFF);
+        assert!(decoded.walk.walking());
+        assert_eq!(decoded.to_bytes()[1], 0xFD);
 
         bytes[0] = DHT_VERSION + 1;
         assert!(DhtGetMsg::from_bytes(&bytes).is_err());
@@ -3560,13 +3614,10 @@ mod tests {
 
 
     #[test]
-    fn address_ttl_is_mutable_but_previous_wire_version_is_rejected() {
+    fn address_ttl_is_mutable() {
         let kp = crate::identity::Keypair::generate();
         let mut record = AddressRecord::sign(&kp, 1, 600, Vec::new());
         record.ttl_secs = 10;
         assert!(record.verify());
-        let mut message = WireMessage::new(MessageType::DirResult, Vec::new()).encode();
-        message[0] = 5;
-        assert!(WireMessage::decode(&message).is_err());
     }
 }

@@ -13,6 +13,8 @@
 
 /// Bit 15 of an entry type: a receiver that doesn't know it must refuse.
 pub const CRITICAL: u16 = 0x8000;
+pub const MAX_ENTRIES: usize = 16;
+pub const MAX_ENCODED_LEN: usize = 8 * 1024;
 
 /// An extension block. The empty block encodes as one zero byte.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -23,7 +25,8 @@ pub struct Ext {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtError {
     Truncated,
-    /// Types not strictly increasing, or a value over 65535 bytes.
+    TooLarge,
+    /// Types not strictly increasing.
     Malformed,
     /// A critical entry this release doesn't know.
     UnknownCritical(u16),
@@ -33,6 +36,7 @@ impl std::fmt::Display for ExtError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ExtError::Truncated => f.write_str("extension block truncated"),
+            ExtError::TooLarge => f.write_str("extension block exceeds limits"),
             ExtError::Malformed => f.write_str("extension block out of order"),
             ExtError::UnknownCritical(t) => write!(f, "unknown critical extension {t:#06x}"),
         }
@@ -52,11 +56,14 @@ impl Ext {
 
     /// Add or replace an entry, keeping types in order.
     pub fn set(&mut self, ty: u16, value: Vec<u8>) {
-        assert!(value.len() <= u16::MAX as usize, "extension value too long");
+        let size = self.encoded_len();
         match self.entries.binary_search_by_key(&ty, |(t, _)| *t) {
-            Ok(i) => self.entries[i].1 = value,
+            Ok(i) => {
+                assert!(size - self.entries[i].1.len() + value.len() <= MAX_ENCODED_LEN);
+                self.entries[i].1 = value;
+            }
             Err(i) => {
-                assert!(self.entries.len() < u8::MAX as usize, "too many extensions");
+                assert!(self.entries.len() < MAX_ENTRIES && size + 4 + value.len() <= MAX_ENCODED_LEN);
                 self.entries.insert(i, (ty, value));
             }
         }
@@ -96,7 +103,14 @@ impl Ext {
     /// Refuses unknown critical entries: `known` lists the types this
     /// release understands for the message being decoded.
     pub fn decode<'a>(data: &'a [u8], known: &[u16]) -> Result<(Self, &'a [u8]), ExtError> {
+        Self::decode_with(data, Some(known))
+    }
+
+    fn decode_with<'a>(data: &'a [u8], known: Option<&[u16]>) -> Result<(Self, &'a [u8]), ExtError> {
         let (&count, mut rest) = data.split_first().ok_or(ExtError::Truncated)?;
+        if usize::from(count) > MAX_ENTRIES {
+            return Err(ExtError::TooLarge);
+        }
         let mut entries: Vec<(u16, Vec<u8>)> = Vec::with_capacity(count as usize);
         for _ in 0..count {
             if rest.len() < 4 {
@@ -104,6 +118,9 @@ impl Ext {
             }
             let ty = u16::from_be_bytes([rest[0], rest[1]]);
             let len = u16::from_be_bytes([rest[2], rest[3]]) as usize;
+            if data.len() - rest.len() + 4 + len > MAX_ENCODED_LEN {
+                return Err(ExtError::TooLarge);
+            }
             rest = &rest[4..];
             if rest.len() < len {
                 return Err(ExtError::Truncated);
@@ -111,7 +128,7 @@ impl Ext {
             if entries.last().is_some_and(|(prev, _)| *prev >= ty) {
                 return Err(ExtError::Malformed);
             }
-            if ty & CRITICAL != 0 && !known.contains(&ty) {
+            if ty & CRITICAL != 0 && known.is_some_and(|known| !known.contains(&ty)) {
                 return Err(ExtError::UnknownCritical(ty));
             }
             entries.push((ty, rest[..len].to_vec()));
@@ -124,19 +141,7 @@ impl Ext {
     /// passes the message on, or holds it for others. The consumer checks
     /// [`unknown_critical`](Self::unknown_critical) before acting on it.
     pub fn decode_lenient(data: &[u8]) -> Result<(Self, &[u8]), ExtError> {
-        let mut known = Vec::new();
-        // Accept every critical type by naming each one present.
-        let (&count, mut rest) = data.split_first().ok_or(ExtError::Truncated)?;
-        for _ in 0..count {
-            if rest.len() < 4 {
-                return Err(ExtError::Truncated);
-            }
-            let ty = u16::from_be_bytes([rest[0], rest[1]]);
-            let len = u16::from_be_bytes([rest[2], rest[3]]) as usize;
-            rest = rest.get(4 + len..).ok_or(ExtError::Truncated)?;
-            known.push(ty);
-        }
-        Self::decode(data, &known)
+        Self::decode_with(data, None)
     }
 
     /// The first critical entry not in `known`, if any.
@@ -189,5 +194,7 @@ mod tests {
         assert_eq!(Ext::decode_exact(&[2, 0, 5, 0, 0, 0, 5, 0, 0], &[]), Err(ExtError::Malformed));
         assert_eq!(Ext::decode_exact(&[1, 0, 5, 0, 2, 9], &[]), Err(ExtError::Truncated));
         assert_eq!(Ext::decode_exact(&[0, 0], &[]), Err(ExtError::Malformed));
+        assert_eq!(Ext::decode_lenient(&[MAX_ENTRIES as u8 + 1]), Err(ExtError::TooLarge));
+        assert_eq!(Ext::decode_lenient(&[1, 0, 5, 0x20, 0]), Err(ExtError::TooLarge));
     }
 }

@@ -36,6 +36,22 @@ impl<'a> Reader<'a> {
         self.decode_tail(tarnet_api::suite::Offer::decode)
     }
 
+    pub(crate) fn read_auth_offer(&mut self) -> Result<Vec<u32>> {
+        let count = usize::from(self.read_u8()?);
+        if count == 0 || count > tarnet_api::suite::READ_OFFER_MAX {
+            return Err(Error::Wire("invalid machine authentication offer length".into()));
+        }
+        let mut ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            let id = self.read_u32()?;
+            if ids.contains(&id) {
+                return Err(Error::Wire("duplicate machine authentication algorithm".into()));
+            }
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
     /// Decode one value from the unread bytes with `f` (which returns the
     /// value and what it left over), mapping its error to [`Error::Wire`]
     /// and advancing past what it consumed.
@@ -142,6 +158,14 @@ pub(crate) fn write_len(buf: &mut Vec<u8>, n: usize) {
 pub(crate) fn write_vec(buf: &mut Vec<u8>, bytes: &[u8]) {
     write_len(buf, bytes.len());
     buf.extend_from_slice(bytes);
+}
+
+pub(crate) fn write_auth_offer(buf: &mut Vec<u8>, ids: &[u32]) {
+    assert!(!ids.is_empty() && ids.len() <= tarnet_api::suite::READ_OFFER_MAX);
+    buf.push(ids.len() as u8);
+    for id in ids {
+        buf.extend_from_slice(&id.to_be_bytes());
+    }
 }
 
 /// Write a peer list as [`Reader::read_peers`] reads it, losslessly (up

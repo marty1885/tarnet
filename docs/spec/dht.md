@@ -1,4 +1,4 @@
-# DHT protocol (v1 messages over wire v13)
+# DHT protocol (v0 messages over wire v0)
 
 Status: wire format frozen with this revision. Everything under "Local policy"
 may change between releases without a compatibility break.
@@ -101,19 +101,19 @@ All multi-byte integers are big-endian.
 Walk header, shared by PUT, GET and WATCH:
 
 ```
-dht_version(u8) = 1
+dht_version(u8) = 0
 flags(u8)            bit0 WALKING, bit1 DELIVER; other bits reserved:
                      sent as 0, ignored on receipt
 greedy_budget(u8)    meaningful only once WALKING is clear
-bloom_salt(u32)      chosen by whoever first inserts into the bloom
-bloom(256)           2048-bit filter, k = 4; bit `idx` is byte `idx / 8`,
-                     mask `1 << (idx % 8)` (least significant bit first),
-                     index_i = u16(H("tarnet dht bloom v1" || salt || peer)[2i..2i+2]) mod 2048
-                     (H: BLAKE3 in v12; from v13 identity.md's H,
-                     H("tarnet dht bloom v2", salt || peer))
-ext                  extension block (v13; routing.md, "Encoding rules").
+detour?              bloom_salt(u32) || bloom(256), present only with DELIVER
+ext                  extension block (routing.md, "Encoding rules").
                      Forwarders pass it on unchanged, unknown entries included.
 ```
+
+The node that starts a detour chooses the salt. The Bloom filter has 2048
+bits and four indices. Index `i` is the big-endian u16 at bytes `2i..2i+2`
+of `H("tarnet dht bloom v2", salt || peer)`, modulo 2048. Bit `idx` is
+`1 << (idx % 8)` in byte `idx / 8`. Ordinary walks omit all 260 detour bytes.
 
 Messages:
 
@@ -122,7 +122,7 @@ DhtPut         (0x0200)  walk_header || record
 DhtGet         (0x0201)  walk_header || key(64) || query_token(32)
 DhtGetResponse (0x0202)  query_token(32) || key(64) || count(u16) || records || ext   (v13; ext passed on unchanged)
 DhtWatch       (0x0203)  walk_header || key(64) || query_token(32) || expiration_secs(u32)
-DhtWatchNotify (0x0204)  query_token(32) || record                               (DhtPut minus the walk header)
+DhtWatchNotify (0x0204)  query_token(32) || record                 (DhtPut record without the walk header)
 DhtNeighbor    (0x0205)  dht_version(u8) || flags(u8)   bit0 STORES, bit1 NO_TRANSIT; sent on link-up by relay-only and leaf nodes
 DhtGetCancel   (0x0206)  key(64) || query_token(32) || ext   (v13; ext passed on unchanged)
 CertRequest    (0x0600)  sid(32) || cert_id(32) || offset(u32) || ext   (v13)
@@ -164,6 +164,9 @@ carry walks. A false claim to store only sends a `DELIVER` detour one hop
 further. Unknown flag bits are ignored, so a node that predates `NO_TRANSIT`
 keeps routing through a leaf; a leaf therefore still forwards any walk that
 reaches it, and never drops one.
+
+Watch notifications carry the publisher's signed record, including its
+extension block.
 
 `NO_TRANSIT` trades the leaf's own cover for its bandwidth: its neighbours
 know that every walk arriving from it is one it started, where otherwise "a

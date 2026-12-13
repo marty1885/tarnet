@@ -1,4 +1,5 @@
 use super::*;
+use crate::suite::HashOps as _;
 use zeroize::Zeroizing;
 
 /// How long the initiator waits for CircuitCreated, resending CREATE every
@@ -1538,7 +1539,7 @@ impl Node {
     /// Admit a leg `from` asks us to install. A reattach (body version
     /// `0x80`, visible to relays) draws on its own budget.
     async fn admit_circuit(&self, from: &PeerId, body: &[u8]) -> bool {
-        let reattach = body.first() == Some(&crate::circuit::REATTACH_VERSION);
+        let reattach = body.first() == Some(&crate::circuit::REATTACH_TAG);
         let circuits = self.circuits.table.lock().await.circuits_for_peer(from);
         self.governor.lock().await.admit_circuit(from, circuits, reattach)
     }
@@ -1767,7 +1768,7 @@ impl Node {
             return Ok(());
         }
 
-        if req.destination == self.peer_id() && req.body.first() == Some(&crate::circuit::REATTACH_VERSION) {
+        if req.destination == self.peer_id() && req.body.first() == Some(&crate::circuit::REATTACH_TAG) {
             return self.answer_reattach(key, &req.body, create_hash).await;
         }
         if req.destination == self.peer_id() {
@@ -2004,25 +2005,30 @@ impl Node {
             self.refuse_create(&key.from_peer, key.circuit_id).await;
             return Ok(());
         };
+        let Some(auth_algorithm) = crate::identity::policy::machine().into_iter()
+            .find(|algorithm| req.auth_algorithms.contains(algorithm))
+        else {
+            self.refuse_create(&key.from_peer, key.circuit_id).await;
+            return Ok(());
+        };
         let (shared, kem_ct) = kex_accept(algo, &req.eph_pk, suite.hash)?;
         let shared = Zeroizing::new(shared);
-        let mut reply_ext = tarnet_api::ext::Ext::new();
-        // The hold time we grant this layer once its upstream leg breaks.
-        let hold = crate::circuit::hold_secs(&req.ext)
-            .map(|secs| Duration::from_secs(secs as u64).min(HOLD_GRANT_MAX))
-            .unwrap_or(Duration::ZERO);
-        if !hold.is_zero() {
-            reply_ext.set(crate::circuit::EXT_HOLD_SECS, (hold.as_secs() as u32).to_be_bytes().to_vec());
-        }
-        let raw = req.raw_transcript(&kem_ct, &reply_ext);
-        let transcript = crate::circuit::transcript_hash(crate::circuit::CREATE_TRANSCRIPT, &raw);
-        let hop_keys = HopKey::derive(suite, &shared, &transcript);
-        let reply = CreatedReply {
-            sig: self.identity.sign(&created_signed_message(&raw)),
-            signing_pk: self.identity.identity.signing.signing_pubkey_bytes(),
+        let hold = Duration::from_secs(u64::from(req.requested_hold)).min(HOLD_GRANT_MAX);
+        let identity = self.identity.clone();
+        let signer = crate::cpu::offload(move || identity.identity.machine_signer(auth_algorithm))
+            .await.map_err(|e| Error::Crypto(e.into()))?;
+        let mut reply = CreatedReply {
+            signing_pk: signer.signing_pubkey_bytes(),
+            sig: Vec::new(),
             kem_ct,
-            ext: reply_ext,
+            auth_algorithm,
+            granted_hold: hold.as_secs() as u32,
+            ext: Default::default(),
         };
+        let raw = req.raw_transcript(&reply);
+        let transcript = suite.hash.hash(crate::circuit::CREATE_TRANSCRIPT, &[&raw]);
+        let hop_keys = HopKey::derive(suite, &shared, &transcript);
+        reply.sig = crate::cpu::offload(move || signer.sign(&created_signed_message(&raw))).await;
 
         let reserved = self.circuits.pending_create_peers.lock().await;
         let outbound = self.circuits.outbound.lock().await;
@@ -2530,8 +2536,9 @@ impl Node {
     /// As an intro point: pass a sealed INTRODUCE to the service registered
     /// for `target_sid`, on its circuit to us. Returns whether one was.
     /// The service gets `ext || hash || cipher || sealed`: `ext` is for the
-    /// intro point to tell the service things (none defined yet), and the
-    /// client's pick travels with the seal it is bound into.
+    /// intro point to tell the service things (none defined yet). The outer
+    /// client extensions are for the intro point. Client-to-service
+    /// extensions are carried untouched in the sealed introduction.
     pub(super) async fn forward_introduce(
         &self,
         target_sid: &tarnet_api::types::ServiceId,
@@ -2889,9 +2896,7 @@ impl Node {
         let reply = CreatedReply::from_bytes(reply)?;
         let transcript = reply.verify(request)?;
         let shared = Zeroizing::new(kex.complete(&reply.kem_ct, suite.hash)?);
-        let hold = crate::circuit::hold_secs(&reply.ext)
-            .filter(|s| *s > 0)
-            .map(|s| Duration::from_secs(s as u64));
+        let hold = (reply.granted_hold != 0).then(|| Duration::from_secs(u64::from(reply.granted_hold)));
         Ok((HopKey::derive(suite, &shared, &transcript), transcript, hold))
     }
 
@@ -3930,11 +3935,7 @@ impl Node {
 /// Ask the layer a CREATE sets up to hold it for `hold` once its upstream
 /// leg breaks (`docs/spec/multipath.md`, "Hold time").
 pub(super) fn ask_hold(request: &mut CreateRequest, hold: Duration) {
-    if !hold.is_zero() {
-        request
-            .ext
-            .set(crate::circuit::EXT_HOLD_SECS, (hold.as_secs().min(u32::MAX as u64) as u32).to_be_bytes().to_vec());
-    }
+    request.requested_hold = hold.as_secs().min(u64::from(u32::MAX)) as u32;
 }
 
 /// What a STREAM_BEGIN asks for, to tell a retransmission from a different

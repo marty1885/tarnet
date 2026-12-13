@@ -171,8 +171,8 @@ pub struct StateDb {
     db: Database,
 }
 
-/// Layout version, kept in [`META`] under [`SCHEMA_KEY`] (1 = wire v13, the
-/// first redb layout). A later layout raises it and migrates up from each
+/// Layout version, kept in [`META`] under [`SCHEMA_KEY`] (1 = the first redb
+/// layout). A later layout raises it and migrates up from each
 /// older one; this release refuses a higher one.
 const SCHEMA_VERSION: u64 = 1;
 const SCHEMA_KEY: &str = "schema_version";

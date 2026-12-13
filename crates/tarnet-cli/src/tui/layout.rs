@@ -11,7 +11,7 @@ use tarnet_api::types::{IdentityScheme, LinkStatus, PrivacyLevel};
 
 use super::{
     best_link, describe_privacy, preset_of, short_record, App, Field, IdentityForm, Input, DHT,
-    IDENTITIES, LOOKUP, MAX_HOPS, MAX_INTRO_POINTS, NODE, PRESETS, ROUTING, SERVICES, TNS,
+    IDENTITIES, LOOKUP, MAX_INTRO_POINTS, NODE, PRESETS, ROUTING, SERVICES, TNS,
 };
 
 const ACCENT: Color = Color::Cyan;
@@ -84,7 +84,7 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     let top = Rect { height: 1, ..area };
     let mut left = vec![
         Span::styled(" ◆ tarnet", fg(ACCENT).add_modifier(Modifier::BOLD)),
-        Span::styled("   zone ", muted()),
+        Span::styled("   TNS zone ", muted()),
         Span::styled(app.identity_name().to_string(), bold()),
     ];
     if let Some(identity) = app.identities.get(app.identity) {
@@ -169,9 +169,23 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         Rect { height: 1, ..area },
     );
 
+    let identity_hints;
     let contextual: &[(&str, &str)] = match app.tab {
-        NODE => &[("↑↓", "peer")],
-        IDENTITIES => &[("n", "new"), ("e", "privacy"), ("x", "delete"), ("enter", "use as zone")],
+        NODE => &[("↑↓", "select peer")],
+        IDENTITIES => {
+            let mut hints = vec![("n", "new identity")];
+            if let Some(identity) = app.identities.get(app.selected) {
+                hints.push(("enter", "use as TNS zone"));
+                if identity.scheme != IdentityScheme::Throwaway {
+                    hints.push(("e", "edit privacy"));
+                }
+                if identity.name != "default" {
+                    hints.push(("x", "delete"));
+                }
+            }
+            identity_hints = hints;
+            &identity_hints
+        }
         ROUTING => &[("↑↓", "route")],
         SERVICES => &[("enter", "check"), ("e", "edit"), ("R", "reload")],
         TNS => &[("a", "add"), ("d", "remove"), ("enter", "resolve")],
@@ -227,7 +241,7 @@ fn render_body(frame: &mut Frame, app: &App, area: Rect) {
     let (left, right) = panel_areas(area);
     let count = app.item_count();
     let (list_title, detail_title) = match app.tab {
-        NODE => (format!("Peers · {count}"), "Node".to_string()),
+        NODE => (format!("Direct peers · {count}"), "Status".to_string()),
         IDENTITIES => (format!("Identities · {count}"), "Identity".to_string()),
         ROUTING => (
             format!("Routes · {count}"),
@@ -347,7 +361,7 @@ fn render_left(frame: &mut Frame, app: &App, area: Rect, title: &str) {
     frame.render_stateful_widget(list, area, &mut state);
     if empty && area.height > 2 {
         let hint = match app.tab {
-            NODE => "No peers connected yet.",
+            NODE => "No direct peers connected.",
             IDENTITIES => "No identities. Press n to create one.",
             TNS => "No labels. Press a to add one.",
             DHT => "Press p to put or g to get.",
@@ -419,7 +433,7 @@ fn blank() -> Line<'static> {
     Line::raw("")
 }
 
-/// Key hints inside a detail pane: `enter use as zone  e privacy`.
+/// Key hints inside a detail pane.
 fn actions(items: &[(&str, &str)]) -> Line<'static> {
     let mut spans = Vec::new();
     for (key, desc) in items {
@@ -567,29 +581,12 @@ fn peer_items(app: &App, inner: usize) -> Vec<ListItem<'static>> {
 
 fn node_details(app: &App, width: usize, lines: &mut Vec<Line<'static>>) {
     let Some(s) = &app.status else {
-        lines.push(note("Waiting for daemon status…"));
+        lines.push(note("Waiting for node status…"));
         return;
     };
     if let Some(peer) = app.sorted_peers().get(app.selected) {
         lines.push(section("Selected peer"));
         lines.push(kv_fit("Peer ID", &peer.peer_id.to_string(), width));
-        for (label, state) in [("Active", "active"), ("Standby", "standby")] {
-            let mut transports: Vec<_> = peer
-                .links
-                .iter()
-                .filter(|link| link.state == state)
-                .map(|link| link.transport.as_str())
-                .collect();
-            transports.sort_unstable();
-            transports.dedup();
-            if transports.is_empty() {
-                lines.push(kv(label, "None"));
-            } else {
-                for (index, transport) in transports.into_iter().enumerate() {
-                    lines.push(kv_fit(if index == 0 { label } else { "" }, transport, width));
-                }
-            }
-        }
         let mut links: Vec<_> = peer.links.iter().collect();
         links.sort_by_key(|link| (link.state != "active", link.transport.as_str(), link.link_id));
         link_table(&links, width, lines);
@@ -599,16 +596,15 @@ fn node_details(app: &App, width: usize, lines: &mut Vec<Line<'static>>) {
     lines.push(section("This node"));
     lines.push(kv_fit("Peer ID", &s.peer_id.to_string(), width));
     lines.push(kv("Uptime", format_uptime(s.uptime_secs)));
-    lines.push(kv("Network size", format!("~{} nodes", s.dht.nse)));
     lines.push(blank());
 
-    lines.push(section("Relay role"));
+    lines.push(section("Circuits"));
     let c = &s.circuits;
-    lines.push(kv("Forwarding", format!("{} circuits", c.relay_forwards)));
-    lines.push(kv("Endpoint for", format!("{} circuits", c.relay_endpoints)));
-    lines.push(kv("Intro point", format!("{} services", c.intro_points)));
-    lines.push(kv("Rendezvous", format!("{} meetings", c.rendezvous_points)));
-    lines.push(kv("Own circuits", c.outbound_circuits.to_string()));
+    lines.push(kv("Forwarding", c.relay_forwards.to_string()));
+    lines.push(kv("Ending here", c.relay_endpoints.to_string()));
+    lines.push(kv("Started here", c.outbound_circuits.to_string()));
+    lines.push(kv("Introduction", format!("{} registered", c.intro_points)));
+    lines.push(kv("Rendezvous", format!("{} slots", c.rendezvous_points)));
     lines.push(blank());
 
     lines.push(section("Traffic (5 min · total)"));
@@ -622,7 +618,8 @@ fn node_details(app: &App, width: usize, lines: &mut Vec<Line<'static>>) {
     lines.push(blank());
 
     lines.push(section("DHT"));
-    lines.push(kv("Records", format!("{} under {} keys", s.dht.stored_records, s.dht.stored_keys)));
+    lines.push(kv("Network est.", format!("{} nodes", s.dht.nse)));
+    lines.push(kv("Stored", format!("{} records across {} keys", s.dht.stored_records, s.dht.stored_keys)));
     lines.push(kv("Watches", format!("{} local · {} remote", s.dht.local_watches, s.dht.remote_watches)));
 }
 
@@ -653,26 +650,22 @@ fn identity_items(app: &App, inner: usize) -> Vec<ListItem<'static>> {
 
 fn identity_details(app: &App, lines: &mut Vec<Line<'static>>) {
     let Some(identity) = app.identities.get(app.selected) else {
-        lines.push(note("No identity selected."));
-        lines.push(blank());
-        lines.push(actions(&[("n", "new identity")]));
         return;
     };
-    lines.push(section("Identity"));
     let mut name = vec![
         Span::styled(format!("{:<KEY_W$}", "Name"), muted()),
         Span::styled(identity.name.clone(), bold()),
     ];
     if app.selected == app.identity {
-        name.push(Span::styled("  ◆ active zone", fg(ACCENT)));
+        name.push(Span::styled("  ◆ TNS zone", fg(ACCENT)));
     }
     lines.push(Line::from(name));
     lines.push(kv("Service ID", identity.sid.to_string()));
     let keys = match identity.scheme {
-        IdentityScheme::Rooted => "rooted · post-quantum (SLH-DSA + ML-DSA roots)",
-        IdentityScheme::Throwaway => "throwaway · single P-521 key",
+        IdentityScheme::Rooted => "Rooted · certificate-backed",
+        IdentityScheme::Throwaway => "Throwaway · P-521",
     };
-    lines.push(kv("Keys", keys));
+    lines.push(kv("Key type", keys));
     let kem = identity
         .kem
         .iter()
@@ -682,64 +675,43 @@ fn identity_details(app: &App, lines: &mut Vec<Line<'static>>) {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let signing = match identity.signing {
-        tarnet_api::types::SigningAlgo::Rooted => "keys named by its certificate",
-        tarnet_api::types::SigningAlgo::Direct => "P-521",
-        tarnet_api::types::SigningAlgo::Machine => "machine keys",
-    };
-    lines.push(kv("Signing", signing));
-    lines.push(kv("Encryption", kem));
+    if !kem.is_empty() {
+        lines.push(kv("Key exchange", kem));
+    }
     lines.push(blank());
 
     lines.push(section("Privacy"));
     let preset = preset_of(identity.privacy, identity.hops)
-        .map_or("custom", |i| PRESETS[i].0);
-    lines.push(kv_styled("Level", preset, bold()));
+        .map_or("Custom", |i| PRESETS[i].0);
+    lines.push(kv_styled("Preset", preset, bold()));
     let (badge, color) = privacy_badge(identity.privacy);
     let inbound = match identity.privacy {
         PrivacyLevel::Public => badge.to_string(),
-        PrivacyLevel::Hidden { intro_points } => format!("{badge} · {intro_points} intro points"),
+        PrivacyLevel::Hidden { intro_points } => {
+            let unit = if intro_points == 1 { "point" } else { "points" };
+            format!("{badge} · {intro_points} introduction {unit}")
+        }
     };
     lines.push(kv_styled("Inbound", inbound, fg(color)));
     let outbound = match identity.hops {
-        0 => "direct · no relays".to_string(),
-        1 => "1 relay hop".to_string(),
-        n => format!("{n} relay hops"),
+        0 => "Direct".to_string(),
+        1 => "1 relay".to_string(),
+        n => format!("{n} relays"),
     };
     lines.push(kv_styled("Outbound", outbound, fg(if identity.hops == 0 { WARN } else { OK })));
-    lines.push(blank());
-    for line in privacy_explanation(identity.privacy, identity.hops) {
-        lines.push(note(line));
-    }
-    lines.push(blank());
-    let mut keys = vec![("enter", "use as zone")];
-    if identity.scheme != IdentityScheme::Throwaway {
-        keys.push(("e", "privacy"));
-    }
-    if identity.name != "default" {
-        keys.push(("x", "delete"));
-    }
-    keys.push(("n", "new"));
-    lines.push(actions(&keys));
 }
 
 /// Plain-language consequences of a privacy setting.
-fn privacy_explanation(privacy: PrivacyLevel, hops: u8) -> Vec<String> {
+fn privacy_explanation(privacy: PrivacyLevel, hops: u8) -> [&'static str; 2] {
     let inbound = match privacy {
-        PrivacyLevel::Public => "Inbound: the zone publishes this node's address. Anyone who resolves it can connect directly and learn where it runs.".to_string(),
-        PrivacyLevel::Hidden { intro_points } => format!(
-            "Inbound: reached only through {intro_points} introduction point{} and a rendezvous; this node's address is never published. More intro points keep it reachable, not more anonymous.",
-            if intro_points == 1 { "" } else { "s" }
-        ),
+        PrivacyLevel::Public => "Public shares this node's address.",
+        PrivacyLevel::Hidden { .. } => "Hidden uses introduction points and rendezvous circuits.",
     };
     let outbound = match hops {
-        0 => "Outbound: connections go straight to the destination, which sees this node's address.".to_string(),
-        n => format!(
-            "Outbound: connections pass {n} relay{} first. More hops hide you better but add latency.",
-            if n == 1 { "" } else { "s" }
-        ),
+        0 => "Direct connections reveal this node's address to the destination.",
+        _ => "More outbound relays add latency.",
     };
-    vec![inbound, outbound]
+    [inbound, outbound]
 }
 
 fn render_identity_form(frame: &mut Frame, form: &IdentityForm) {
@@ -779,7 +751,7 @@ fn render_identity_form(frame: &mut Frame, form: &IdentityForm) {
         let mut name = row(Field::Name, "Name", String::new(), false, Style::default());
         name.spans.pop();
         let (text, style) = if form.name.is_empty() {
-            ("e.g. entry, blog, alice".to_string(), faint())
+            ("e.g. blog".to_string(), faint())
         } else {
             (form.name.clone(), bold())
         };
@@ -792,9 +764,6 @@ fn render_identity_form(frame: &mut Frame, form: &IdentityForm) {
     let preset = form.preset();
     let preset_text = preset.map_or("Custom".to_string(), |i| PRESETS[i].0.to_string());
     lines.push(row(Field::Preset, "Preset", preset_text, true, Style::default()));
-    if let Some(i) = preset {
-        lines.extend(wrap_indented(PRESETS[i].1, inner_w, 17, faint()));
-    }
     let (badge, color) = privacy_badge(form.privacy());
     lines.push(row(Field::Inbound, "Inbound", badge.to_string(), true, fg(color)));
     if form.hidden {
@@ -807,23 +776,16 @@ fn render_identity_form(frame: &mut Frame, form: &IdentityForm) {
         ));
     }
     let hops = match form.hops {
-        0 => "0 · direct".to_string(),
-        n => format!("{n} of {MAX_HOPS}"),
+        0 => "Direct".to_string(),
+        1 => "1 relay".to_string(),
+        n => format!("{n} relays"),
     };
-    lines.push(row(Field::Hops, "Outbound hops", hops, true, fg(if form.hops == 0 { WARN } else { OK })));
+    lines.push(row(Field::Hops, "Outbound", hops, true, fg(if form.hops == 0 { WARN } else { OK })));
     let mut explain: Vec<Line<'static>> = vec![blank()];
     explain.extend(explanation.iter().flat_map(|line| wrap_indented(line, inner_w, 2, muted())));
-    if form.editing.is_none() {
-        explain.extend(wrap_indented(
-            "Keys: a rooted post-quantum identity. Generating them takes a few seconds.",
-            inner_w,
-            2,
-            faint(),
-        ));
-    }
     // The fields, warnings and buttons come first: on a short screen the
     // explanation gives way.
-    let warning_rows = if form.confirmed && !reductions.is_empty() { reductions.len() * 2 + 3 } else { 0 };
+    let warning_rows = if form.confirmed && !reductions.is_empty() { reductions.len() * 2 + 2 } else { 0 };
     let error_rows = if form.error.is_some() { 3 } else { 0 };
     let tail_rows = 6 + warning_rows + error_rows;
     if lines.len() + explain.len() + tail_rows <= screen.height as usize {
@@ -831,11 +793,10 @@ fn render_identity_form(frame: &mut Frame, form: &IdentityForm) {
     }
     if form.confirmed && !reductions.is_empty() {
         lines.push(blank());
-        lines.push(Line::styled("  This reduces anonymity:", fg(WARN).add_modifier(Modifier::BOLD)));
+        lines.push(Line::styled("  Review these privacy changes", fg(WARN).add_modifier(Modifier::BOLD)));
         for r in &reductions {
             lines.extend(wrap_indented(&format!("• {r}"), inner_w, 3, fg(WARN)));
         }
-        lines.push(Line::styled("  Press Enter again to apply, Esc to cancel.", fg(WARN)));
     }
     if let Some(e) = &form.error {
         lines.push(blank());
@@ -844,8 +805,8 @@ fn render_identity_form(frame: &mut Frame, form: &IdentityForm) {
     lines.push(blank());
     let submit = match (&form.editing, form.confirmed && !reductions.is_empty()) {
         (None, _) => "[ Create identity ]",
-        (Some(_), false) => "[ Apply ]",
-        (Some(_), true) => "[ Apply anyway ]",
+        (Some(_), false) => "[ Save changes ]",
+        (Some(_), true) => "[ Confirm changes ]",
     };
     let focused = form.field == Field::Submit;
     lines.push(Line::from(vec![
@@ -856,7 +817,7 @@ fn render_identity_form(frame: &mut Frame, form: &IdentityForm) {
         ),
     ]));
     lines.push(blank());
-    lines.push(Line::styled("  ↑↓ field   ←→ change   enter confirm   esc cancel", faint()));
+    lines.push(Line::styled("  ↑↓ Move  ←→ Edit  Enter Save  Esc Cancel", faint()));
 
     // Wrapped height of the content, plus the border.
     let height = lines
@@ -1228,14 +1189,13 @@ fn render_input_popup(frame: &mut Frame, input: &Input, help_scroll: u16) {
     let screen = frame.area();
     let width = screen.width.saturating_sub(4).min(80);
     let help = input.help();
-    let help_width = width.saturating_sub(6).max(1) as usize;
-    // Allow for word wrapping as well as explicit line breaks.
-    let help_height = if help.is_empty() {
-        0
-    } else {
-        help.lines().map(|line| line.chars().count() / help_width + 1).sum::<usize>() as u16 + 1
-    };
-    let height = screen.height.min(7 + help_height);
+    let help_width = width.saturating_sub(4).max(1) as usize;
+    let help_height = help.lines().map(|line| {
+        let raw_rows = Span::raw(line).width().div_ceil(help_width);
+        let wrapped_rows = wrap_indented(line, help_width, 0, muted()).len();
+        raw_rows.max(wrapped_rows) as u16
+    }).sum::<u16>();
+    let height = screen.height.min(5 + help_height);
     let area = Rect::new(
         screen.x + (screen.width - width) / 2,
         screen.y + (screen.height - height) / 2,
@@ -1252,14 +1212,14 @@ fn render_input_popup(frame: &mut Frame, input: &Input, help_scroll: u16) {
     let content = block.inner(area);
     frame.render_widget(block, area);
     frame.render_widget(
-        Paragraph::new(input.label()).style(bold()).wrap(Wrap { trim: false }),
-        Rect { y: content.y + 1, height: 1, ..content },
+        Paragraph::new(input.label()).style(bold()),
+        Rect { height: 1, ..content },
     );
-    let field = Rect::new(content.x, content.y + 2, content.width, 1);
+    let field = Rect::new(content.x, content.y + 1, content.width, 1);
     // Reserve a cell for the cursor and scroll long values by terminal columns.
     let text = super::input_text(input);
     let prompt = "› ";
-    let room = field.width.saturating_sub(prompt.len() as u16 + 1) as usize;
+    let room = field.width.saturating_sub(3) as usize;
     let mut start = text.len();
     let mut used = 0;
     for (index, ch) in text.char_indices().rev() {
@@ -1278,22 +1238,26 @@ fn render_input_popup(frame: &mut Frame, input: &Input, help_scroll: u16) {
         field,
     );
     frame.set_cursor_position((field.x + 2 + used as u16, field.y));
+    let help_rows = content.height.saturating_sub(3);
+    let scroll_help = help_height > help_rows;
+    let controls = if scroll_help && content.width < 35 {
+        "Enter OK Esc PgUp/Dn"
+    } else if scroll_help {
+        "Enter OK  Esc Cancel  PgUp/PgDn Help"
+    } else {
+        "Enter OK  Esc Cancel"
+    };
     frame.render_widget(
-        Paragraph::new(if help.is_empty() {
-            "enter confirm   esc cancel"
-        } else {
-            "enter confirm   esc cancel   PgUp/Dn help"
-        })
-        .style(faint()),
-        Rect::new(content.x, content.y + 4, content.width, 1),
+        Paragraph::new(controls).style(faint()),
+        Rect::new(content.x, content.y + 2, content.width, 1),
     );
-    if !help.is_empty() && content.height > 6 {
+    if help_rows > 0 {
         frame.render_widget(
-            Paragraph::new(help)
+            Paragraph::new(help.as_ref())
                 .style(muted())
-                .scroll((help_scroll.min(help_height.saturating_sub(2)), 0))
+                .scroll((help_scroll.min(help_height.saturating_sub(help_rows)), 0))
                 .wrap(Wrap { trim: false }),
-            Rect::new(content.x, content.y + 6, content.width, content.height.saturating_sub(6)),
+            Rect::new(content.x, content.y + 3, content.width, help_rows),
         );
     }
 }
@@ -1308,16 +1272,33 @@ mod tests {
     }
 
     #[test]
-    fn record_value_popup_shows_example_and_controls() {
-        for kind in ["identity", "zone", "vhost", "alias", "text"] {
+    fn record_value_popup_shows_required_input() {
+        for (kind, instruction) in [
+            ("identity", "52-character Service ID"),
+            ("zone", "ssh.alice"),
+            ("vhost", "serve this exact label"),
+            ("alias", "end with the full Service ID"),
+            ("text", "Enter a note"),
+        ] {
             let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
             let input = Input::SetValue { name: "example".into(), kind: kind.into(), value: String::new() };
             terminal.draw(|frame| render_input_popup(frame, &input, 0)).unwrap();
             let rendered = rendered(&terminal);
-            assert!(rendered.contains("Example:"), "{kind}: {rendered}");
-            assert!(rendered.contains("Format:"), "{kind}: {rendered}");
-            assert!(rendered.contains("enter confirm"), "{kind}: {rendered}");
+            assert!(rendered.contains(instruction), "{kind}: {rendered}");
+            assert!(rendered.contains("Enter OK  Esc Cancel"), "{kind}: {rendered}");
         }
+    }
+
+    #[test]
+    fn compact_dialog_keeps_delete_target_and_controls_visible() {
+        let mut terminal = Terminal::new(TestBackend::new(36, 10)).unwrap();
+        let input = Input::DeleteIdentity { name: "blog  owner".into(), typed: String::new() };
+        terminal.draw(|frame| render_input_popup(frame, &input, 0)).unwrap();
+        let text = rendered(&terminal);
+        assert!(text.contains("Type the exact name"), "{text}");
+        assert!(text.contains("“blog  owner”"), "{text}");
+        assert!(text.contains("Deletes the local keys"), "{text}");
+        assert!(text.contains("Enter OK  Esc Cancel"), "{text}");
     }
 
     #[test]
@@ -1326,7 +1307,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
         terminal.draw(|frame| render_identity_form(frame, &form)).unwrap();
         let text = rendered(&terminal);
-        for want in ["New identity", "Name", "Preset", "Public · relayed", "Outbound hops", "Create identity"] {
+        for want in ["New identity", "Name", "Preset", "Public · 1 relay", "Outbound", "Create identity"] {
             assert!(text.contains(want), "missing {want}: {text}");
         }
         assert!(!text.contains("Intro points"), "a public identity has no intro points");
@@ -1346,8 +1327,8 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
         terminal.draw(|frame| render_identity_form(frame, &form)).unwrap();
         let text = rendered(&terminal);
-        assert!(text.contains("This reduces anonymity"), "{text}");
-        assert!(text.contains("Apply anyway"), "{text}");
+        assert!(text.contains("Review these privacy changes"), "{text}");
+        assert!(text.contains("Confirm changes"), "{text}");
         assert!(!text.contains("Intro points"), "public identities have no intro points");
     }
 

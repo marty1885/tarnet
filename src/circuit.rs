@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
-use crate::suite::{CipherOps as _, Choice, HashOps as _, SuitePolicy, ZERO_NONCE};
+use crate::suite::{CipherOps as _, Choice, HashId, HashOps as _, SuitePolicy, ZERO_NONCE};
 use tarnet_api::ext::Ext;
 use crate::types::{Error, PeerId, Result};
 
@@ -1573,7 +1573,8 @@ impl OutboundCircuit {
 ///
 /// `destination(32) || hint_count(u8) || hint_count × peer(32) ||
 /// body_len(u32) || body || route_ext`, where body is `version(u8) || hash(u16) ||
-/// cipher(u16) || flags(u8) || kem_algo(u8) || pk_len(u32) || eph_pk || ext`.
+/// cipher(u16) || flags(u8) || kem_algo(u8) || pk_len(u32) || eph_pk ||
+/// auth_offer || requested_hold(u32) || ext`.
 ///
 /// Relays read only the destination, hints and `route_ext` ([`CreateRoute`])
 /// and pass the bytes on unchanged; only the destination parses the body.
@@ -1591,6 +1592,8 @@ pub struct CreateRequest {
     pub cipher: u16,
     pub kem_algo: u8,
     pub eph_pk: Vec<u8>,
+    pub auth_algorithms: Vec<u32>,
+    pub requested_hold: u32,
     pub destination: PeerId,
     pub hints: Vec<PeerId>,
     /// Bits 4–7 may be set by a later release; carried into the transcript.
@@ -1634,6 +1637,8 @@ impl CreateRequest {
             cipher: suite.cipher.as_u16(),
             kem_algo,
             eph_pk,
+            auth_algorithms: crate::identity::policy::machine(),
+            requested_hold: 0,
             destination,
             hints,
             flags: 0,
@@ -1651,6 +1656,8 @@ impl CreateRequest {
         body.push(self.kem_algo);
         crate::codec::write_len(&mut body, self.eph_pk.len());
         body.extend_from_slice(&self.eph_pk);
+        crate::codec::write_auth_offer(&mut body, &self.auth_algorithms);
+        body.extend_from_slice(&self.requested_hold.to_be_bytes());
         self.ext.encode(&mut body);
         let mut buf = Vec::with_capacity(body.len() + 64 + 32 * self.hints.len());
         buf.extend_from_slice(self.destination.as_bytes());
@@ -1681,6 +1688,8 @@ impl CreateRequest {
         let kem_algo = r.read_u8()?;
         let pk_len = r.read_len()?;
         let eph_pk = r.read_bytes(pk_len)?;
+        let auth_algorithms = r.read_auth_offer()?;
+        let requested_hold = r.read_u32()?;
         let ext = r.read_ext(&[])?;
         r.finish()?;
         Ok(Self {
@@ -1688,6 +1697,8 @@ impl CreateRequest {
             cipher,
             kem_algo,
             eph_pk,
+            auth_algorithms,
+            requested_hold,
             destination: route.destination,
             hints: route.hints.clone(),
             flags,
@@ -1704,12 +1715,12 @@ impl CreateRequest {
     /// The handshake's raw bytes: what CREATED signs and what the
     /// transcript hash is taken over. The pair and both extension blocks are
     /// in it, so a relay that rewrites any of them is caught.
-    pub fn raw_transcript(&self, kem_ct: &[u8], reply_ext: &Ext) -> Vec<u8> {
+    pub fn raw_transcript(&self, reply: &CreatedReply) -> Vec<u8> {
         let ext = self.ext.to_bytes();
-        let reply_ext = reply_ext.to_bytes();
+        let reply_ext = reply.ext.to_bytes();
         let route_ext = self.route_ext.to_bytes();
         let mut raw = Vec::with_capacity(
-            16 + 32 + 20 + self.eph_pk.len() + kem_ct.len() + ext.len() + reply_ext.len() + route_ext.len(),
+            16 + 32 + 20 + self.eph_pk.len() + reply.kem_ct.len() + ext.len() + reply_ext.len() + route_ext.len(),
         );
         raw.push(CELL_CRYPTO_VERSION);
         raw.extend_from_slice(&self.hash.to_be_bytes());
@@ -1717,20 +1728,16 @@ impl CreateRequest {
         raw.push(self.flags);
         raw.push(self.kem_algo);
         raw.extend_from_slice(self.destination.as_bytes());
-        for field in [&self.eph_pk[..], kem_ct, &ext, &reply_ext, &route_ext] {
+        crate::codec::write_auth_offer(&mut raw, &self.auth_algorithms);
+        raw.extend_from_slice(&reply.auth_algorithm.to_be_bytes());
+        raw.extend_from_slice(&self.requested_hold.to_be_bytes());
+        raw.extend_from_slice(&reply.granted_hold.to_be_bytes());
+        for field in [&self.eph_pk[..], &reply.kem_ct, &ext, &reply_ext, &route_ext] {
             raw.extend_from_slice(&(field.len() as u32).to_be_bytes());
             raw.extend_from_slice(field);
         }
         raw
     }
-}
-
-/// Hash of a handshake's raw transcript: mixed into the hop's keys, chains
-/// the layer's rekeys, and is the binding client proofs sign. Under `H`, the
-/// identity layer's own frozen hash, not the layer's negotiated one: a proof
-/// or a key binding must not rest on a hash the policy may later refuse.
-pub fn transcript_hash(label: &str, raw: &[u8]) -> [u8; 32] {
-    tarnet_api::bundle::h(label, &[raw])
 }
 
 /// What the destination signs in CREATED: the raw transcript itself.
@@ -1744,12 +1751,14 @@ pub fn created_signed_message(raw: &[u8]) -> Vec<u8> {
 /// EXTENDED (an empty EXTENDED means the step failed).
 ///
 /// `kem_ct_len(u32) || kem_ct || signing_pk_len(u32) || signing_pk ||
-/// sig_len(u32) || sig || ext`
+/// sig_len(u32) || sig || auth_algorithm(u32) || granted_hold(u32) || ext`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatedReply {
     pub kem_ct: Vec<u8>,
     pub signing_pk: Vec<u8>,
     pub sig: Vec<u8>,
+    pub auth_algorithm: u32,
+    pub granted_hold: u32,
     pub ext: Ext,
 }
 
@@ -1760,6 +1769,8 @@ impl CreatedReply {
             crate::codec::write_len(&mut buf, field.len());
             buf.extend_from_slice(field);
         }
+        buf.extend_from_slice(&self.auth_algorithm.to_be_bytes());
+        buf.extend_from_slice(&self.granted_hold.to_be_bytes());
         self.ext.encode(&mut buf);
         buf
     }
@@ -1771,6 +1782,8 @@ impl CreatedReply {
             let len = r.read_len()?;
             fields.push(r.read_bytes(len)?);
         }
+        let auth_algorithm = r.read_u32()?;
+        let granted_hold = r.read_u32()?;
         let ext = r.read_ext(&[])?;
         r.finish()?;
         let sig = fields.pop().unwrap();
@@ -1780,6 +1793,8 @@ impl CreatedReply {
             kem_ct,
             signing_pk,
             sig,
+            auth_algorithm,
+            granted_hold,
             ext,
         })
     }
@@ -1788,9 +1803,12 @@ impl CreatedReply {
     /// hashes to the destination and signed this handshake's raw bytes.
     /// Returns the transcript hash for key derivation.
     pub fn verify(&self, request: &CreateRequest) -> Result<[u8; 32]> {
-        let raw = request.raw_transcript(&self.kem_ct, &self.ext);
-        if !crate::identity::is_machine(&self.signing_pk) {
-            return Err(Error::Crypto("CREATED from a non-machine".into()));
+        let raw = request.raw_transcript(self);
+        let uses_offered_key = request.auth_algorithms.contains(&self.auth_algorithm)
+            && tarnet_api::bundle::Bundle::parse(&self.signing_pk)
+                .is_some_and(|b| b.key(self.auth_algorithm).is_some());
+        if !uses_offered_key || self.granted_hold > request.requested_hold {
+            return Err(Error::Crypto("CREATED chose invalid authentication or hold time".into()));
         }
         if !crate::identity::verify_peer(
             crate::identity::SignedBy::Peer(&request.destination),
@@ -1801,7 +1819,9 @@ impl CreatedReply {
         ) {
             return Err(Error::Crypto("CREATED not signed by the destination".into()));
         }
-        Ok(transcript_hash(CREATE_TRANSCRIPT, &raw))
+        let hash = HashId::from_u16(request.hash)
+            .ok_or_else(|| Error::Crypto("unknown CREATE hash".into()))?;
+        Ok(hash.hash(CREATE_TRANSCRIPT, &[&raw]))
     }
 }
 
@@ -1814,11 +1834,7 @@ pub const CREATE_TRANSCRIPT: &str = "tarnet circuit create transcript v2";
 
 /// First byte of a CREATE body that reattaches an existing layer instead of
 /// creating one. Cell-crypto versions stay below it.
-pub const REATTACH_VERSION: u8 = 0x80;
-
-/// CREATE body extension: the hold time the initiator asks for, in seconds
-/// (`u32`). CREATED extension: the hold time granted.
-pub const EXT_HOLD_SECS: u16 = 0x0001;
+pub const REATTACH_TAG: u8 = 0x80;
 
 /// The name reattaches of a layer use after `epoch` successful ones, from
 /// the key it keeps from setup ([`crate::onion::LayerKeys::attach_id_key`]).
@@ -1857,7 +1873,7 @@ pub struct ReattachRequest {
 impl ReattachRequest {
     /// The body, tagged under the layer's current attach key.
     pub fn to_body(&self, suite: Choice, attach_key: &[u8; 32]) -> Vec<u8> {
-        let mut body = vec![REATTACH_VERSION];
+        let mut body = vec![REATTACH_TAG];
         body.extend_from_slice(&self.attach_id);
         body.extend_from_slice(&self.seq.to_be_bytes());
         body.push(self.flags);
@@ -1870,7 +1886,7 @@ impl ReattachRequest {
     /// Parse a body without checking its tag (the end looks the layer up by
     /// `attach_id` first, then checks with [`Self::verify`]).
     pub fn parse(body: &[u8]) -> Result<Self> {
-        if body.len() < 1 + 16 + 4 + 1 + 16 || body[0] != REATTACH_VERSION {
+        if body.len() < 1 + 16 + 4 + 1 + 16 || body[0] != REATTACH_TAG {
             return Err(Error::Wire("not a reattach body".into()));
         }
         let mut r = crate::codec::Reader::new(&body[1..body.len() - 16]);
@@ -1940,13 +1956,6 @@ pub fn verify_reattach_reply(
     Ok(ext)
 }
 
-/// The hold time in an extension block, if any.
-pub fn hold_secs(ext: &Ext) -> Option<u32> {
-    ext.get(EXT_HOLD_SECS)
-        .and_then(|v| <[u8; 4]>::try_from(v).ok())
-        .map(u32::from_be_bytes)
-}
-
 // ---------------------------------------------------------------------------
 // STREAM_BEGIN / STREAM_END payload helpers
 // ---------------------------------------------------------------------------
@@ -1992,6 +2001,8 @@ pub fn parse_stream_begin_payload(
         .map_err(|_| Error::Wire("STREAM_BEGIN port is not valid UTF-8".into()))?;
     let auth_len = r.read_len()?;
     let client_auth = r.read_bytes(auth_len)?;
+    // STREAM_BEGIN terminates here. Ignore optional unknown fields and
+    // refuse critical ones before opening the service connection.
     r.read_ext(&[])?;
     r.finish()?;
     Ok((tarnet_api::types::ServiceId(sid), mode, port, client_auth))
@@ -2031,9 +2042,8 @@ fn client_auth_signed(
 /// over the circuit binding, the target SID, the mode, the port and `ext`
 /// (signed fields for authorization added later; none defined yet). `binding` is the
 /// destination's CREATED transcript hash (direct circuits) or the rendezvous
-/// transcript hash (hidden services), both under `H`
-/// ([`transcript_hash`]), so the proof is good for this circuit only and
-/// doesn't rest on a negotiated hash.
+/// transcript hash (hidden services). The circuit's accepted hash binds
+/// the proof to that circuit.
 pub fn build_client_auth(
     source: &crate::identity::Keypair,
     binding: &[u8; 32],
@@ -2294,8 +2304,8 @@ pub fn rendezvous_keys(
     kem_ct: &[u8],
     join_ext: &Ext,
 ) -> (HopKey, [u8; 16], [u8; 32]) {
-    // The transcript binds client proofs: `H`, with the pair in it. The
-    // service's JOIN extensions are in it too, so the confirm tag covers them.
+    // The transcript binds client proofs to the selected pair and the
+    // service's JOIN extensions.
     let join_ext = join_ext.to_bytes();
     let mut raw = Vec::with_capacity(16 + sealed.len() + kem_ct.len() + join_ext.len());
     raw.extend_from_slice(&suite.to_bytes());
@@ -2303,7 +2313,7 @@ pub fn rendezvous_keys(
         raw.extend_from_slice(&(field.len() as u32).to_be_bytes());
         raw.extend_from_slice(field);
     }
-    let transcript = transcript_hash("tarnet rendezvous transcript v2", &raw);
+    let transcript = suite.hash.hash("tarnet rendezvous transcript v2", &[&raw]);
     let secret = suite.hash.kdf("tarnet rendezvous secret v2", &[static_secret, eph_secret, &transcript]);
     let confirm_key = suite.hash.kdf("tarnet rendezvous confirm key v2", &[&*secret]);
     (
@@ -2376,7 +2386,7 @@ pub fn layer_rekey_keys(
         raw.extend_from_slice(&(field.len() as u32).to_be_bytes());
         raw.extend_from_slice(field);
     }
-    let transcript = transcript_hash("tarnet layer rekey transcript v4", &raw);
+    let transcript = suite.hash.hash("tarnet layer rekey transcript v4", &[&raw]);
     // The next generation chains from a secret, not from this public
     // transcript: whoever later steals one generation's keys can't run a
     // rekey that the two ends would accept as the next one.
@@ -3132,7 +3142,8 @@ mod tests {
         assert_eq!(back, req);
         let mut plain = req.clone();
         plain.route_ext = Ext::new();
-        assert_ne!(req.raw_transcript(b"ct", &Ext::new()), plain.raw_transcript(b"ct", &Ext::new()));
+        let reply = answer(&crate::identity::Keypair::generate(), &req);
+        assert_ne!(req.raw_transcript(&reply), plain.raw_transcript(&reply));
         // Each relay acts on it: an unknown critical entry is refused there.
         let mut crit = req.clone();
         crit.route_ext.set(0x8004, vec![]);
@@ -3189,15 +3200,18 @@ mod tests {
     }
 
     fn answer(kp: &crate::identity::Keypair, req: &CreateRequest) -> CreatedReply {
-        let kem_ct = vec![0xDD; 1120];
-        let ext = Ext::new();
-        let sig = kp.sign(&created_signed_message(&req.raw_transcript(&kem_ct, &ext)));
-        CreatedReply {
-            kem_ct,
-            signing_pk: kp.identity.signing.signing_pubkey_bytes(),
-            sig,
-            ext,
-        }
+        let auth_algorithm = req.auth_algorithms[0];
+        let signer = kp.identity.machine_signer(auth_algorithm).unwrap();
+        let mut reply = CreatedReply {
+            kem_ct: vec![0xDD; 1120],
+            signing_pk: signer.signing_pubkey_bytes(),
+            sig: Vec::new(),
+            auth_algorithm,
+            granted_hold: req.requested_hold,
+            ext: Ext::new(),
+        };
+        reply.sig = signer.sign(&created_signed_message(&req.raw_transcript(&reply)));
+        reply
     }
 
     #[test]
@@ -3209,7 +3223,7 @@ mod tests {
         assert_eq!(parsed, reply);
         assert_eq!(
             parsed.verify(&req).unwrap(),
-            transcript_hash(CREATE_TRANSCRIPT, &req.raw_transcript(&reply.kem_ct, &reply.ext))
+            HashId::from_u16(req.hash).unwrap().hash(CREATE_TRANSCRIPT, &[&req.raw_transcript(&reply)])
         );
         // A relay rewriting the initiator's pick.
         let mut repicked = req.clone();
@@ -3231,6 +3245,14 @@ mod tests {
         let mut other = req.clone();
         other.eph_pk[0] ^= 1;
         assert!(reply.verify(&other).is_err());
+
+        let mut backup_request = req.clone();
+        backup_request.auth_algorithms = vec![tarnet_api::bundle::algo::SLHDSA_SHAKE_128F];
+        backup_request.requested_hold = 60;
+        let mut backup = answer(&dest, &backup_request);
+        assert!(backup.verify(&backup_request).is_ok());
+        backup.granted_hold -= 1;
+        assert!(backup.verify(&backup_request).is_err());
     }
 
     fn pieces_of(len: usize, stream_id: u16) -> (RelayCell, Vec<RelayPiece>) {

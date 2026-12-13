@@ -596,9 +596,20 @@ impl Node {
     /// caller checks the certificate id.
     pub(crate) async fn fetch_pointed_bytes(&self, pointer: &crate::dht::CertPointer, deadline: Instant) -> Option<Vec<u8>> {
         let mut bytes = Vec::with_capacity(pointer.len as usize);
-        for handle in &pointer.chunks {
-            let left = deadline.saturating_duration_since(Instant::now());
-            bytes.extend_from_slice(&self.dht_get_content(handle, left).await?);
+        for key in &pointer.chunks {
+            let mut search = self.dht_search(*key, deadline).await;
+            loop {
+                let record = search.next().await?;
+                if record.record().record_type != crate::types::RecordType::Content {
+                    continue;
+                }
+                let Some(chunk) = crate::dht::cert_chunk_bytes(&record.record().value) else { continue };
+                if bytes.len() + chunk.len() > pointer.len as usize {
+                    return None;
+                }
+                bytes.extend_from_slice(chunk);
+                break;
+            }
         }
         (bytes.len() == pointer.len as usize).then_some(bytes)
     }

@@ -44,6 +44,14 @@ impl Node {
             );
             return Ok(());
         }
+        // Reply with a committed key the authenticated initiator already
+        // uses. Choosing our preferred key here could strand a peer that
+        // has switched off that algorithm.
+        let initiator = tarnet_api::bundle::Bundle::parse(&ke.signer_pubkey)
+            .ok_or_else(|| Error::Crypto("invalid tunnel machine bundle".into()))?;
+        let auth_algorithm = crate::identity::policy::machine().into_iter()
+            .find(|id| initiator.key(*id).is_some())
+            .ok_or_else(|| Error::Crypto("no shared tunnel authentication".into()))?;
 
         // Check nonce replay. A validly signed repeat of an exchange we
         // already answered is the initiator retrying after a lost response:
@@ -119,6 +127,9 @@ impl Node {
 
         // The initiator may be beyond our local area: reach it by its address.
         let hints = self.address_hints(&ke.initiator_peer_id).await;
+        let identity = self.identity.clone();
+        let signer = crate::cpu::offload(move || identity.identity.machine_signer(auth_algorithm))
+            .await.map_err(|e| Error::Crypto(e.into()))?;
         let mut response = TunnelKeyResponseMsg {
             kem_algo: ke.kem_algo,
             hash: suite.hash.as_u16(),
@@ -128,8 +139,8 @@ impl Node {
             nonce: resp_nonce,
             initiator_nonce: ke.nonce,
             ext: tarnet_api::ext::Ext::new(),
-            signer_algo: self.identity.identity.signing_algo() as u8,
-            signer_pubkey: self.identity.identity.signing.signing_pubkey_bytes(),
+            signer_algo: signer.algo() as u8,
+            signer_pubkey: signer.signing_pubkey_bytes(),
             signature: Vec::new(),
         };
         // Authenticate the response: bind the KEM ciphertext and our choice
@@ -138,8 +149,11 @@ impl Node {
         // actually sent, so a relay that swapped the ephemeral key or the
         // offer is detected.
         let response_signed = response.signed_bytes(&ke.signed_bytes(&self.peer_id()));
-        response.signature = self.identity.sign(&response_signed);
-        let transcript = crate::tunnel::kex_transcript(&response_signed);
+        response.signature = crate::cpu::offload({
+            let message = response_signed.clone();
+            move || signer.sign(&message)
+        }).await;
+        let transcript = crate::tunnel::kex_transcript(suite.hash, &response_signed);
         let mut tunnel = Tunnel::new(ke.initiator_peer_id, suite, &shared_bytes, &transcript, false);
         tunnel.hints = hints.clone();
         {
@@ -242,7 +256,7 @@ impl Node {
             };
 
             let shared_bytes = Zeroizing::new(kex.complete(&kr.ciphertext, suite.hash)?);
-            let transcript = crate::tunnel::kex_transcript(&kr.signed_bytes(ke_signed));
+            let transcript = crate::tunnel::kex_transcript(suite.hash, &kr.signed_bytes(ke_signed));
 
             // Authentication and decapsulation both succeeded.  Only now is it
             // safe to consume the one-shot state and notifier.
@@ -455,24 +469,28 @@ impl Node {
             tokio::time::sleep(Duration::from_millis(500)).await;
         };
 
-        // Our first choice among the KEMs the destination's hello record
-        // offers, or our preferred one. A responder that refuses it stays
-        // silent; after an exchange that got no answer, the next try to this
-        // destination moves on to our next KEM (remembered per destination
-        // for 10 min).
-        let kem_algo = {
+        // The destination's signed Hello can be stale or absent. After an
+        // unanswered exchange, the next attempt tries another combination
+        // from the locally allowed KEMs and committed machine keys.
+        let (kem_algo, auth_algorithm) = {
             let policy = crate::suite::policy();
-            let first = self
-                .lookup_hello(&dest)
-                .await
+            let hello = self.lookup_hello(&dest).await;
+            let first = hello.as_ref()
                 .and_then(|hello| policy.choose_kem(&hello.offer))
                 .unwrap_or_else(|| policy.preferred_kem());
             let kems: Vec<_> =
                 std::iter::once(first).chain(policy.kems().iter().copied().filter(|k| *k != first)).collect();
-            let skip = self.circuits.tunnel_kem_fallback.lock().unwrap().get(&dest).copied().unwrap_or(0);
-            kems[skip % kems.len()]
+            let mut auth = crate::identity::policy::machine();
+            let offer = hello.and_then(|hello| hello.machine_auth_offer()).unwrap_or_default();
+            let linked_auth = self.links.lock().await.get(&dest).and_then(|link| link.machine_auth_algorithm());
+            auth.sort_by_key(|id| (linked_auth != Some(*id), !offer.contains(id)));
+            let skip = self.circuits.tunnel_crypto_fallback.lock().unwrap().get(&dest).copied().unwrap_or(0);
+            (kems[skip % kems.len()], auth[(skip / kems.len()) % auth.len()])
         };
         let kex = KexOffer::new(kem_algo);
+        let identity = self.identity.clone();
+        let signer = crate::cpu::offload(move || identity.identity.machine_signer(auth_algorithm))
+            .await.map_err(|e| Error::Crypto(e.into()))?;
 
         let mut rng = rand::rngs::OsRng;
         let mut nonce = [0u8; 32];
@@ -485,15 +503,18 @@ impl Node {
             initiator_peer_id: self.peer_id(),
             nonce,
             ext: tarnet_api::ext::Ext::new(),
-            signer_algo: self.identity.identity.signing_algo() as u8,
-            signer_pubkey: self.identity.identity.signing.signing_pubkey_bytes(),
+            signer_algo: signer.algo() as u8,
+            signer_pubkey: signer.signing_pubkey_bytes(),
             signature: Vec::new(),
         };
         // Authenticate the offer: bind the ephemeral KEM key to our static
         // identity and to `dest` as the intended responder, so an on-path relay
         // cannot substitute its own ephemeral key and MITM the tunnel.
         let ke_signed = ke.signed_bytes(&dest);
-        ke.signature = self.identity.sign(&ke_signed);
+        ke.signature = crate::cpu::offload({
+            let message = ke_signed.clone();
+            move || signer.sign(&message)
+        }).await;
 
         // Wrap in a DataMsg for routing
         let inner = ke.to_wire().encode();
@@ -526,7 +547,7 @@ impl Node {
         // responder answers a repeat with its cached response.
         let pending = self.pending_key_exchanges.clone();
         let sender = self.sender.clone();
-        let fallback = self.circuits.tunnel_kem_fallback.clone();
+        let fallback = self.circuits.tunnel_crypto_fallback.clone();
         tokio::spawn(async move {
             let mut wait = KEX_RETRY_INITIAL;
             let give_up = Instant::now() + KEX_RETRY_WINDOW;
@@ -537,7 +558,7 @@ impl Node {
                     return;
                 }
                 if Instant::now() >= give_up {
-                    // No answer at all: the destination may refuse our KEM.
+                    // No answer: the destination may refuse this KEM or key.
                     let mut map = fallback.lock().unwrap();
                     let next = map.get(&dest).copied().unwrap_or(0) + 1;
                     let _ = map.upsert(dest, next);

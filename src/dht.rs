@@ -435,15 +435,22 @@ impl std::fmt::Display for Rejected {
 const RECORD_OVERHEAD: usize = 1024;
 /// Plaintext per certificate chunk.
 const CERT_CHUNK: usize = 48 * 1024;
+const CERT_CHUNK_TAG: &[u8] = b"tarnet public cert chunk v0\0";
+
+/// Certificate chunks are public. Their DHT key authenticates the blob's
+/// location, and the assembled certificate is checked against the signed
+/// descriptor and the identity's roots.
+pub(crate) fn cert_chunk_bytes(blob: &[u8]) -> Option<&[u8]> {
+    blob.strip_prefix(CERT_CHUNK_TAG)
+}
 /// Most chunks a reader accepts in a certificate pointer.
 const CERT_POINTER_READ_MAX_CHUNKS: usize = 32;
 /// Largest certificate a reader fetches through a pointer.
 const CERT_POINTER_READ_MAX_LEN: usize = 1024 * 1024;
 /// A ZoneKey value naming a certificate stored as content-addressed chunks:
 /// `magic(8) || cert_id(32) || cert_seq(u64) || len(u32) || n(u8) ||
-/// handle(64) × n || ext`. `cert_seq` orders descriptors at storage nodes
-/// (checked against the certificate when the node holds it); `ext` leaves
-/// room for later fields.
+/// key(64) × n`. The keys name public content-addressed chunks.
+/// `cert_seq` orders descriptors at storage nodes.
 ///
 /// Storage nodes check the descriptor like any rooted-signed record (they
 /// fetch a certificate they lack from the sender, `NeedCert`); readers that
@@ -454,8 +461,7 @@ pub struct CertPointer {
     pub cert_id: [u8; 32],
     pub cert_seq: u64,
     pub len: u32,
-    pub chunks: Vec<ContentHandle>,
-    pub ext: tarnet_api::ext::Ext,
+    pub chunks: Vec<DhtId>,
 }
 
 impl CertPointer {
@@ -471,7 +477,6 @@ impl CertPointer {
         for h in &self.chunks {
             out.extend_from_slice(h.as_bytes());
         }
-        self.ext.encode(&mut out);
         out
     }
 
@@ -492,11 +497,10 @@ impl CertPointer {
                 return None;
             }
             let chunks = (0..n)
-                .map(|_| r.read_array::<64>().ok().map(ContentHandle))
+                .map(|_| r.read_array::<64>().ok().map(DhtId))
                 .collect::<Option<Vec<_>>>()?;
-            let ext = r.read_ext(&[]).ok()?;
             r.finish().ok()?;
-            Some(Self { cert_id, cert_seq, len, chunks, ext })
+            Some(Self { cert_id, cert_seq, len, chunks })
         })()
         .ok_or(Rejected::Invalid("malformed certificate pointer")))
     }
@@ -793,7 +797,11 @@ impl VerifiedRecord {
     /// decrypt it.
     pub fn new_content(plaintext: &[u8], ttl: Duration) -> (Self, ContentHandle) {
         let (key, blob, inner_hash) = content_address_put(plaintext);
-        let record = DhtRecord {
+        (Self::content_record(key, blob, ttl), inner_hash)
+    }
+
+    fn content_record(key: DhtId, blob: Vec<u8>, ttl: Duration) -> Self {
+        Self(DhtRecord {
             ext: Default::default(),
             key,
             record_type: RecordType::Content,
@@ -805,8 +813,7 @@ impl VerifiedRecord {
             expires: expires_in(ttl.min(MAX_RECORD_TTL)),
             stored_at: Instant::now(),
             signature: Vec::new(),
-        };
-        (Self(record), inner_hash)
+        })
     }
 
     /// Mint a signed, content-addressed record: the content blob, signed by
@@ -891,13 +898,15 @@ impl VerifiedRecord {
         {
             return vec![Self(inline)];
         }
-        let (chunks, handles): (Vec<_>, Vec<_>) = cert.chunks(CERT_CHUNK).map(|c| Self::new_content(c, ttl)).unzip();
+        let chunks: Vec<_> = cert.chunks(CERT_CHUNK).map(|chunk| {
+            let blob = [CERT_CHUNK_TAG, chunk].concat();
+            Self::content_record(content_key_of_blob(&blob), blob, ttl)
+        }).collect();
         let pointer = CertPointer {
             cert_id,
             cert_seq,
             len: cert.len() as u32,
-            chunks: handles,
-            ext: Default::default(),
+            chunks: chunks.iter().map(|chunk| chunk.record().key).collect(),
         };
         let record = Self(sign_record(zone_keypair, key, record_type, sequence, pointer.to_bytes(), ttl));
         std::iter::once(record).chain(chunks).collect()
@@ -2538,8 +2547,7 @@ mod tests {
             cert_id: [4; 32],
             cert_seq: 77,
             len: 100_000,
-            chunks: vec![ContentHandle([1; 64]), ContentHandle([2; 64])],
-            ext: Default::default(),
+            chunks: vec![DhtId([1; 64]), DhtId([2; 64])],
         };
         let back = CertPointer::parse(&p.to_bytes()).unwrap().unwrap();
         assert_eq!(back, p);

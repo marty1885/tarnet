@@ -56,7 +56,8 @@ pub(crate) enum Record<'a> {
 }
 
 /// Parse a frame's records until `END` or the end of the frame. An unknown
-/// kind (0x04 and up) is skipped by its length; a malformed record drops the
+/// kind from 0x04 through 0x7f is skipped by its length. An unknown kind
+/// with bit 7 set refuses the whole frame. A malformed record drops the
 /// rest of the frame.
 pub(crate) fn parse_frame(mut buf: &[u8]) -> Vec<Record<'_>> {
     let mut out = Vec::new();
@@ -106,7 +107,8 @@ pub(crate) fn parse_frame(mut buf: &[u8]) -> Vec<Record<'_>> {
                 out.push(Record::Nack { msg_id, missing });
                 buf = &rest[3 + 2 * n..];
             }
-            // A later record kind (0x04 and up) always has the shape
+            0x80..=0xff => return Vec::new(),
+            // A later optional record kind always has the shape
             // `kind || len(u16) || body`, so a node that doesn't know it
             // skips it and keeps the records behind it.
             _ => {
@@ -683,6 +685,9 @@ mod tests {
         frame.push(REC_END);
         let recs = parse_frame(&frame);
         assert!(matches!(recs.as_slice(), [Record::Message(b)] if *b == [0xAA, 0xBB]));
+        frame[0] |= 0x80;
+        assert!(parse_frame(&frame).is_empty());
+        assert!(parse_frame(&[REC_MESSAGE, 0, 1, 42, 0x84, 0, 0]).is_empty());
     }
 
     fn records_of(frame: &[u8]) -> Vec<Record<'_>> {

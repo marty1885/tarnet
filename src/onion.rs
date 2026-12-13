@@ -1,4 +1,4 @@
-//! Onion layer crypto for circuit cells (cell crypto version 2), see
+//! Onion layer crypto for circuit cells (cell crypto version 0), see
 //! `docs/spec/routing.md`, "Cell crypto".
 //!
 //! ```text
@@ -45,7 +45,7 @@ pub const CELL_REGION_SIZE: usize = CELL_SIZE - CELL_TRAILER_SIZE;
 pub const CELL_BODY_SIZE: usize = CELL_REGION_SIZE - CELL_TAG_SIZE;
 
 /// Cell crypto version carried in CREATE.
-pub const CELL_CRYPTO_VERSION: u8 = 2;
+pub const CELL_CRYPTO_VERSION: u8 = 0;
 
 /// Trailers a relay remembers per circuit direction to drop replays.
 const RECENT_TRAILERS: usize = 2048;

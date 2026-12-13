@@ -8,7 +8,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::crypto::Ratchet;
 use tarnet_api::ext::Ext;
 use crate::suite::{counter_nonce, CipherId, CipherOps as _, Choice, HashId, HashOps as _, SuitePolicy, ZERO_NONCE};
-use crate::identity::{self, peer_id_from_signing_pubkey, KemKeypair, Keypair};
+use crate::identity::{self, peer_id_from_signing_pubkey, KemKeypair, Keypair, SigningKeypair};
 use crate::transport::Transport;
 use crate::types::{Error, PeerId, Result};
 use crate::wire::{
@@ -773,9 +773,11 @@ impl Sealed {
 
 /// A peer's handshake identity: a machine bundle (nodes are machines) whose
 /// signature covers the transcript. Returns its kind.
-fn check_peer(bundle: &[u8], sig: &[u8], signed: &[u8]) -> Result<SigningAlgo> {
-    if !identity::is_machine(bundle) {
-        return Err(Error::Crypto("peer is not a machine".into()));
+fn check_peer(bundle: &[u8], sig: &[u8], signed: &[u8], algorithm: u32) -> Result<SigningAlgo> {
+    let uses_chosen_key = tarnet_api::bundle::Bundle::parse(bundle)
+        .is_some_and(|b| b.kind == tarnet_api::bundle::Kind::Machine && b.key(algorithm).is_some());
+    if !uses_chosen_key {
+        return Err(Error::Crypto("peer did not reveal the negotiated machine key".into()));
     }
     // The peer is whoever holds the key (its id is derived from it).
     if !identity::verify_peer(identity::SignedBy::AnyPeer, None, bundle, signed, sig) {
@@ -1059,7 +1061,7 @@ pub struct PeerLink {
     remote_signing_algo: SigningAlgo,
     remote_signing_pubkey: Vec<u8>,
     is_initiator: bool,
-    identity: std::sync::Arc<Keypair>,
+    signer: SigningKeypair,
     /// Negotiated KEM algorithm for rekey exchanges.
     rekey_kem_algo: KemAlgo,
     /// Initiator side of an in-flight rekey. `None` when idle.
@@ -1122,7 +1124,7 @@ impl PeerLink {
     ) -> Result<Self> {
         let deadline = handshake_deadline(transport.as_ref());
         let progress = HandshakeProgress::new(std::time::Instant::now().into());
-        let inner = Self::initiator_inner(transport, identity, expected_peer, policy, progress.clone());
+        let inner = Self::initiator_inner(transport, identity, expected_peer, policy, identity::policy::machine(), progress.clone());
         with_handshake_deadline(deadline, progress, inner).await
     }
 
@@ -1131,8 +1133,12 @@ impl PeerLink {
         identity: &Keypair,
         expected_peer: Option<PeerId>,
         policy: SuitePolicy,
+        auth_algorithms: Vec<u32>,
         progress: HandshakeProgress,
     ) -> Result<Self> {
+        if identity.identity.signing_algo() != SigningAlgo::Machine {
+            return Err(Error::Crypto("link identity is not a machine".into()));
+        }
         let mut io = HandshakeIo::new(transport.as_ref(), true, progress);
         // The key share is under our preferred KEM. A responder that doesn't
         // accept it answers HandshakeRetry naming one from our offer, once.
@@ -1142,18 +1148,16 @@ impl PeerLink {
             let eph_kem = crate::cpu::offload(move || KemKeypair::generate_ephemeral(kem)).await;
             let mut nonce = [0u8; 32];
             rand::rngs::OsRng.fill_bytes(&mut nonce);
-            let mut ext = Ext::new();
-            if let Some(from) = retried_from {
-                ext.set(crate::wire::HELLO_EXT_RETRIED_FROM, vec![from.as_u8()]);
-            }
             let hello = HandshakeHello {
                 min_version: WIRE_VERSION_MIN,
                 max_version: WIRE_VERSION_MAX,
                 offer: policy.offer(),
+                auth_algorithms: auth_algorithms.clone(),
                 nonce,
                 kem_algo: kem.as_u8(),
+                retried_from: retried_from.map(KemAlgo::as_u8),
                 eph_kem_pubkey: eph_kem.kem_pubkey_bytes(),
-                ext,
+                ext: Ext::new(),
             };
             let hello_bytes = hello.to_bytes();
             io.send(hello.to_wire().encode()).await?;
@@ -1188,6 +1192,10 @@ impl PeerLink {
         if resp.version != negotiated_version {
             return Err(Error::Wire("responder chose a version outside the negotiation".into()));
         }
+        let auth_algorithm = resp.auth_algorithm;
+        if !auth_algorithms.contains(&auth_algorithm) {
+            return Err(Error::Wire("responder chose machine authentication outside our offer".into()));
+        }
         // The choice must come from our own offer: anything else is a
         // responder ignoring the rules or an attacker, and is refused.
         let suite = policy
@@ -1203,7 +1211,7 @@ impl PeerLink {
         let r = hs.open(&hs.responder, &hs.th1, &resp.sealed)?;
         let remote_signing_algo = {
             let (b, s, m) = (r.bundle.clone(), r.sig.clone(), hs.responder_signed(&r));
-            crate::cpu::offload(move || check_peer(&b, &s, &m)).await?
+            crate::cpu::offload(move || check_peer(&b, &s, &m, auth_algorithm)).await?
         };
         let bundle_r = r.bundle.clone();
         let remote_peer = peer_id_from_signing_pubkey(&bundle_r);
@@ -1217,9 +1225,12 @@ impl PeerLink {
         }
 
         let th2 = hs.step("tarnet link v3 th2", &hs.th1, &r.bundle, &r.sig);
-        let mut i = Sealed::ours(identity.identity.signing.signing_pubkey_bytes());
+        let local = identity.clone();
+        let signer = crate::cpu::offload(move || local.identity.machine_signer(auth_algorithm))
+            .await.map_err(|e| Error::Crypto(e.into()))?;
+        let mut i = Sealed::ours(signer.signing_pubkey_bytes());
         i.sig = {
-            let (id, m) = (identity.clone(), hs.initiator_signed(&r, &i));
+            let (id, m) = (signer.clone(), hs.initiator_signed(&r, &i));
             crate::cpu::offload(move || id.sign(&m)).await
         };
         let sealed = hs.seal(&hs.initiator, &th2, &i);
@@ -1263,7 +1274,7 @@ impl PeerLink {
 
         Ok(Self::establish(
             transport,
-            identity,
+            signer,
             crypto,
             EstablishedPeer {
                 peer: remote_peer,
@@ -1292,7 +1303,7 @@ impl PeerLink {
     ) -> Result<Self> {
         let deadline = handshake_deadline(transport.as_ref());
         let progress = HandshakeProgress::new(std::time::Instant::now().into());
-        let inner = Self::responder_inner(transport, identity, policy, progress.clone());
+        let inner = Self::responder_inner(transport, identity, policy, identity::policy::machine(), progress.clone());
         with_handshake_deadline(deadline, progress, inner).await
     }
 
@@ -1300,8 +1311,12 @@ impl PeerLink {
         transport: Box<dyn Transport>,
         identity: &Keypair,
         policy: SuitePolicy,
+        auth_algorithms: Vec<u32>,
         progress: HandshakeProgress,
     ) -> Result<Self> {
+        if identity.identity.signing_algo() != SigningAlgo::Machine {
+            return Err(Error::Crypto("link identity is not a machine".into()));
+        }
         let mut io = HandshakeIo::new(transport.as_ref(), false, progress);
         // `retry`: the share KEM we turned down and the one we asked for.
         let mut retry: Option<(u8, KemAlgo)> = None;
@@ -1311,8 +1326,7 @@ impl PeerLink {
             if !hello.offer.kems.contains(&hello.kem_algo) {
                 return Err(Error::Wire("Hello's key share is outside its own offer".into()));
             }
-            let retried_from = hello.retried_from()?;
-            match (retry, retried_from) {
+            match (retry, hello.retried_from) {
                 // A copy of the Hello we already answered with a retry.
                 (Some((refused, _)), None) if hello.kem_algo == refused => {
                     io.resend().await?;
@@ -1350,6 +1364,9 @@ impl PeerLink {
         let suite = policy
             .choose(&hello.offer)
             .ok_or_else(|| Error::Wire("initiator offers no hash or no cipher we accept".into()))?;
+        let auth_algorithm = auth_algorithms.into_iter()
+            .find(|algo| hello.auth_algorithms.contains(algo))
+            .ok_or_else(|| Error::Wire("initiator offers no machine authentication we accept".into()))?;
 
         let pk = hello.eph_kem_pubkey.clone();
         let (ss, kem_ciphertext) = crate::cpu::offload(move || KemKeypair::encapsulate_to(&pk, kem, suite.hash))
@@ -1364,14 +1381,18 @@ impl PeerLink {
             max_version: WIRE_VERSION_MAX,
             hash: suite.hash.as_u16(),
             cipher: suite.cipher.as_u16(),
+            auth_algorithm,
             nonce,
             kem_ciphertext,
             sealed: Vec::new(),
         };
         let hs = HandshakeKeys::new(suite, &ss, &hello_bytes, &resp);
-        let mut r = Sealed::ours(identity.identity.signing.signing_pubkey_bytes());
+        let local = identity.clone();
+        let signer = crate::cpu::offload(move || local.identity.machine_signer(auth_algorithm))
+            .await.map_err(|e| Error::Crypto(e.into()))?;
+        let mut r = Sealed::ours(signer.signing_pubkey_bytes());
         r.sig = {
-            let (id, m) = (identity.clone(), hs.responder_signed(&r));
+            let (id, m) = (signer.clone(), hs.responder_signed(&r));
             crate::cpu::offload(move || id.sign(&m)).await
         };
         resp.sealed = hs.seal(&hs.responder, &hs.th1, &r);
@@ -1384,7 +1405,7 @@ impl PeerLink {
         let i = hs.open(&hs.initiator, &th2, &auth.sealed)?;
         let remote_signing_algo = {
             let (b, s, m) = (i.bundle.clone(), i.sig.clone(), hs.initiator_signed(&r, &i));
-            crate::cpu::offload(move || check_peer(&b, &s, &m)).await?
+            crate::cpu::offload(move || check_peer(&b, &s, &m, auth_algorithm)).await?
         };
         let remote_peer = peer_id_from_signing_pubkey(&i.bundle);
         let th3 = hs.step("tarnet link v3 th3", &th2, &i.bundle, &i.sig);
@@ -1402,7 +1423,7 @@ impl PeerLink {
 
         Ok(Self::establish(
             transport,
-            identity,
+            signer,
             crypto,
             EstablishedPeer {
                 peer: remote_peer,
@@ -1424,7 +1445,7 @@ impl PeerLink {
     #[allow(clippy::too_many_arguments)]
     fn establish(
         transport: Box<dyn Transport>,
-        identity: &Keypair,
+        signer: SigningKeypair,
         crypto: LinkCrypto,
         remote: EstablishedPeer,
         kem: KemAlgo,
@@ -1468,7 +1489,7 @@ impl PeerLink {
             rekey_budget: std::sync::Mutex::new(RekeyBudget::new()),
             force_rekey: std::sync::atomic::AtomicBool::new(false),
             negotiated_version,
-            identity: std::sync::Arc::new(identity.clone()),
+            signer,
             _drain_task: pipes.task,
             transport_name,
             inbox: std::sync::Mutex::new(std::collections::VecDeque::new()),
@@ -2201,6 +2222,11 @@ impl PeerLink {
         self.negotiated_version
     }
 
+    pub(crate) fn machine_auth_algorithm(&self) -> Option<u32> {
+        tarnet_api::bundle::Bundle::parse(&self.remote_signing_pubkey)?
+            .revealed().first().map(|(id, _)| *id)
+    }
+
     /// The KEM this link rekeys under (the one its handshake used).
     pub fn kem_algo(&self) -> KemAlgo {
         self.rekey_kem_algo
@@ -2323,7 +2349,7 @@ impl PeerLink {
             signature: Vec::new(),
         };
         rekey_msg.signature = {
-            let (id, m) = (self.identity.clone(), rekey_msg.signable_bytes(&transcript));
+            let (id, m) = (self.signer.clone(), rekey_msg.signable_bytes(&transcript));
             crate::cpu::offload(move || id.sign(&m)).await
         };
         let request = rekey_msg.to_wire().encode();
@@ -2445,7 +2471,7 @@ impl PeerLink {
             signature: Vec::new(),
         };
         reply.signature = {
-            let (id, m) = (self.identity.clone(), reply.signable_bytes(transcript));
+            let (id, m) = (self.signer.clone(), reply.signable_bytes(transcript));
             crate::cpu::offload(move || id.sign(&m)).await
         };
         let mut crypto = self.crypto.lock().await;
@@ -2508,6 +2534,12 @@ impl PeerLink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_link_negotiates_v0_and_refuses_the_previous_network() {
+        assert_eq!(negotiate_version(WIRE_VERSION_MIN, WIRE_VERSION_MAX, 0, 0).unwrap(), 0);
+        assert!(negotiate_version(WIRE_VERSION_MIN, WIRE_VERSION_MAX, 13, 13).is_err());
+    }
 
     #[test]
     fn rekey_budget_allows_a_burst_then_the_rate() {
@@ -3375,6 +3407,35 @@ mod tests {
         (Arc::new(la.unwrap()), Arc::new(lb.unwrap()))
     }
 
+    #[tokio::test]
+    async fn link_authentication_moves_to_a_shared_committed_backup() {
+        use tarnet_api::bundle::{algo, Bundle};
+        let (a, b) = lossy_pair(&[], &[]);
+        let (ia, ib) = (Keypair::generate(), Keypair::generate());
+        let preferred = algo::MLDSA44;
+        let backup = algo::SLHDSA_SHAKE_128F;
+        let (a, b) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                PeerLink::initiator_inner(
+                    Box::new(a), &ia, Some(ib.peer_id()), SuitePolicy::default(),
+                    vec![preferred, backup], HandshakeProgress::new(std::time::Instant::now().into()),
+                ),
+                PeerLink::responder_inner(
+                    Box::new(b), &ib, SuitePolicy::default(),
+                    vec![backup], HandshakeProgress::new(std::time::Instant::now().into()),
+                ),
+            )
+        }).await.unwrap();
+        for (link, expected) in [(a.unwrap(), ib.peer_id()), (b.unwrap(), ia.peer_id())] {
+            assert_eq!(link.remote_peer(), expected);
+            let peer = Bundle::parse(&link.remote_signing_pubkey).unwrap();
+            assert!(peer.key(backup).is_some());
+            assert!(peer.key(preferred).is_none());
+            let local = link.signer.signing_pubkey_bytes();
+            assert!(Bundle::parse(&local).unwrap().key(backup).is_some());
+        }
+    }
+
     /// A hybrid KEM key or ciphertext whose X25519 half is a low-order point.
     /// An invalid P-521 point in the KEM key's ECDH half: a bad tag, or an
     /// x coordinate past the field prime.
@@ -3387,18 +3448,16 @@ mod tests {
     fn hello_with(kem: u8, kems: Vec<u8>, pk: Vec<u8>, retried_from: Option<u8>) -> HandshakeHello {
         let mut offer = SuitePolicy::default().offer();
         offer.kems = kems;
-        let mut ext = Ext::new();
-        if let Some(from) = retried_from {
-            ext.set(crate::wire::HELLO_EXT_RETRIED_FROM, vec![from]);
-        }
         HandshakeHello {
             min_version: WIRE_VERSION_MIN,
             max_version: WIRE_VERSION_MAX,
             offer,
+            auth_algorithms: identity::policy::machine(),
             nonce: [7; 32],
             kem_algo: kem,
+            retried_from,
             eph_kem_pubkey: pk,
-            ext,
+            ext: Ext::new(),
         }
     }
 
@@ -3488,8 +3547,10 @@ mod tests {
                 min_version: WIRE_VERSION_MIN,
                 max_version: WIRE_VERSION_MAX,
                 offer: SuitePolicy::default().offer(),
+                auth_algorithms: identity::policy::machine(),
                 nonce: [42; 32],
                 kem_algo: KemAlgo::MlKem1024P521.as_u8(),
+                retried_from: None,
                 eph_kem_pubkey: low_order(eph.kem_pubkey_bytes(), first_byte),
                 ext: Ext::new(),
             };
@@ -3508,6 +3569,7 @@ mod tests {
                 max_version: WIRE_VERSION_MAX,
                 hash: 1,
                 cipher: 1,
+                auth_algorithm: identity::policy::machine()[0],
                 nonce: [7; 32],
                 kem_ciphertext: low_order(ct, first_byte),
                 sealed: vec![0; 64],
@@ -3521,7 +3583,7 @@ mod tests {
         }
     }
 
-    /// Nodes must be machines: either side refuses an identity's keys.
+    /// An identity's keys cannot start or authenticate a machine link.
     #[tokio::test]
     async fn handshake_refuses_non_machine_peers_in_both_roles() {
         for ecc_initiates in [true, false] {
@@ -3536,13 +3598,20 @@ mod tests {
             })
             .await
             .expect("handshake hung");
-            // The hybrid side is the one that notices and refuses.
-            let refused = if ecc_initiates { lb } else { la };
+            let refused = if ecc_initiates { la } else { lb };
             assert!(
                 matches!(refused, Some(Err(Error::Crypto(ref e))) if e.contains("not a machine")),
                 "ecc_initiates={ecc_initiates}"
             );
         }
+        let ecc = Keypair::generate_throwaway();
+        let message = b"handshake transcript";
+        assert!(check_peer(
+            &ecc.identity.signing.signing_pubkey_bytes(),
+            &ecc.sign(message),
+            message,
+            tarnet_api::bundle::algo::P521,
+        ).is_err());
     }
 
     #[tokio::test]
@@ -3946,6 +4015,7 @@ mod tests {
             max_version: WIRE_VERSION_MAX,
             hash: HashId::Blake3.as_u16(),
             cipher: CipherId::ChaCha.as_u16(),
+            auth_algorithm: identity::policy::machine()[0],
             nonce: [7; 32],
             kem_ciphertext: ct,
             sealed: vec![0; 64],

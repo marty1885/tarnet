@@ -106,9 +106,9 @@ impl Default for PoolStore {
 
 /// Domain separator for the inner master signature that authenticates a record
 /// set to its namespace owner.
-const TNS_RECORD_DOMAIN: &[u8] = b"tarnet tns record v3";
+const TNS_RECORD_DOMAIN: &[u8] = b"tarnet tns record v0";
 /// Version byte for the authenticity bundle wire format.
-const TNS_BUNDLE_VERSION: u8 = 3;
+const TNS_BUNDLE_VERSION: u8 = 0;
 
 /// Location of one lane of a pool label: a name every member computes
 /// alone, so `H`. Each lane is its own location, as in TNS, so a location
@@ -159,14 +159,13 @@ pub(crate) fn unseal(namespace: &ServiceId, label: &str, lane: u8, blob: &[u8]) 
 // is Falcon when the zone is PQ).
 
 /// A parsed bundle: `ver(1) || algo(1) || pk_len(4) || master_pubkey || seq(8) ||
-/// expires_at(8) || recs_len(4) || records || ext || sig_len(4) || master_sig`.
+/// expires_at(8) || recs_len(4) || records || sig_len(4) || master_sig`.
 struct Bundle {
     algo: u8,
     pubkey: Vec<u8>,
     sequence: u64,
     expires_at: u64,
     records: Vec<u8>,
-    ext: tarnet_api::ext::Ext,
     sig: Vec<u8>,
 }
 
@@ -186,10 +185,9 @@ impl Bundle {
             return None;
         }
         let records = r.read_bytes(recs_len).ok()?;
-        let ext = r.read_ext(&[]).ok()?;
         let sig = r.read_vec().ok()?;
         r.finish().ok()?;
-        Some(Self { algo, pubkey, sequence, expires_at, records, ext, sig })
+        Some(Self { algo, pubkey, sequence, expires_at, records, sig })
     }
 }
 
@@ -197,8 +195,8 @@ impl Bundle {
 /// sequence so a record can't be replayed into another name or rolled within
 /// one, and the expiry, so a storage node can't keep serving it past its life
 /// (the DHT TTL isn't signed).
-fn bundle_signable(namespace: &ServiceId, label: &str, sequence: u64, expires_at: u64, records_ser: &[u8], ext: &tarnet_api::ext::Ext) -> Vec<u8> {
-    let mut m = Vec::with_capacity(TNS_RECORD_DOMAIN.len() + 32 + 2 + label.len() + 16 + 4 + records_ser.len() + ext.encoded_len());
+fn bundle_signable(namespace: &ServiceId, label: &str, sequence: u64, expires_at: u64, records_ser: &[u8]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(TNS_RECORD_DOMAIN.len() + 32 + 2 + label.len() + 16 + 4 + records_ser.len());
     m.extend_from_slice(TNS_RECORD_DOMAIN);
     m.extend_from_slice(namespace.as_bytes());
     m.extend_from_slice(&(label.len() as u16).to_be_bytes());
@@ -207,12 +205,10 @@ fn bundle_signable(namespace: &ServiceId, label: &str, sequence: u64, expires_at
     m.extend_from_slice(&expires_at.to_be_bytes());
     m.extend_from_slice(&(records_ser.len() as u32).to_be_bytes());
     m.extend_from_slice(records_ser);
-    ext.encode(&mut m);
     m
 }
 
 /// Build the self-authenticating bundle (plaintext, before [`seal_with`]).
-/// The signature covers `ext`.
 pub(crate) fn build_bundle(
     owner: &Keypair,
     namespace: &ServiceId,
@@ -224,10 +220,9 @@ pub(crate) fn build_bundle(
     let records_ser = serialize_record_set(records);
     let pubkey = owner.identity.signing.signing_pubkey_bytes();
     let algo = owner.identity.signing_algo() as u8;
-    let ext = tarnet_api::ext::Ext::new();
-    let sig = owner.identity.sign(&bundle_signable(namespace, label, sequence, expires_at, &records_ser, &ext));
+    let sig = owner.identity.sign(&bundle_signable(namespace, label, sequence, expires_at, &records_ser));
 
-    let mut b = Vec::with_capacity(1 + 1 + 4 + pubkey.len() + 16 + 4 + records_ser.len() + ext.encoded_len() + 4 + sig.len());
+    let mut b = Vec::with_capacity(1 + 1 + 4 + pubkey.len() + 16 + 4 + records_ser.len() + 4 + sig.len());
     b.push(TNS_BUNDLE_VERSION);
     b.push(algo);
     crate::codec::write_vec(&mut b, &pubkey);
@@ -235,7 +230,6 @@ pub(crate) fn build_bundle(
     b.extend_from_slice(&expires_at.to_be_bytes());
     b.extend_from_slice(&(records_ser.len() as u32).to_be_bytes());
     b.extend_from_slice(&records_ser);
-    ext.encode(&mut b);
     crate::codec::write_vec(&mut b, &sig);
     b
 }
@@ -262,7 +256,7 @@ pub(crate) fn open_bundle(
     if crate::dht::unix_secs() > b.expires_at.saturating_add(publication::CLOCK_SKEW) {
         return None;
     }
-    let signable = bundle_signable(namespace, label, b.sequence, b.expires_at, &b.records, &b.ext);
+    let signable = bundle_signable(namespace, label, b.sequence, b.expires_at, &b.records);
     // The author is whoever holds the key; owners are checked below.
     if !crate::identity::verify_signed(certs, crate::identity::SignedBy::AnyIdentity, Some(b.algo), &b.pubkey, &signable, &b.sig) {
         return None;

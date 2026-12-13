@@ -440,6 +440,10 @@ impl Node {
         {
             transports.push(TransportType::WebRtc);
         }
+        let mut auth_offer = Vec::new();
+        crate::codec::write_auth_offer(&mut auth_offer, &crate::identity::policy::machine());
+        let mut ext = tarnet_api::ext::Ext::new();
+        ext.set(HelloRecord::EXT_MACHINE_AUTH, auth_offer);
         HelloRecord {
             peer_id: self.peer_id(),
             capabilities: capabilities::RELAY
@@ -447,7 +451,7 @@ impl Node {
                 | self.landmark_capabilities().await,
             signaling_secret: self.signaling_secret,
             offer: crate::suite::policy().offer(),
-            ext: tarnet_api::ext::Ext::new(),
+            ext,
             transports,
             introducers,
             global_addresses: global_addrs,

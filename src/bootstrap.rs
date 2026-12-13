@@ -25,7 +25,7 @@ pub fn format_mainline_addr(peer_id: &PeerId) -> String {
 #[cfg(feature = "mainline-bootstrap")]
 pub fn mainline_info_hash(peer_id: &PeerId) -> [u8; 20] {
     let mut hasher = sha1_smol::Sha1::new();
-    hasher.update(b"tarnet-v1");
+    hasher.update(b"tarnet-v0");
     hasher.update(peer_id.as_bytes());
     hasher.digest().bytes()
 }
@@ -83,6 +83,13 @@ pub use mainline_dht::MainlineDht;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "mainline-bootstrap")]
+    #[test]
+    fn mainline_info_hash_uses_the_v0_namespace() {
+        let hash = mainline_info_hash(&PeerId([0; 32]));
+        assert_eq!(tarnet_api::hex(&hash), "bdf73245bbfbcb7b12ff23de31976edbaa8afe2f");
+    }
 
     #[test]
     fn parse_mainline_addr_roundtrip() {

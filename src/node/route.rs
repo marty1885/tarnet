@@ -99,6 +99,7 @@ impl Node {
         let req = RouteRequestMsg {
             full_dump: true,
             seqno: None,
+            ext: Default::default(),
         };
         send_route(&self.sender, &from, &req.to_wire().encode()).await;
         Ok(())
@@ -128,8 +129,14 @@ impl Node {
                 .lock()
                 .await
                 .seqno_request(&from, dest, seqno, hops);
-            self.send_seqno_requests(forward.into_iter().collect())
-                .await;
+            if let Some(r) = forward {
+                let msg = RouteRequestMsg {
+                    full_dump: false,
+                    seqno: Some((r.dest, r.seqno, r.hops)),
+                    ext: req.ext,
+                };
+                send_route(&self.sender, &r.to, &msg.to_wire().encode()).await;
+            }
         }
         Ok(())
     }
@@ -139,6 +146,7 @@ impl Node {
             let msg = RouteRequestMsg {
                 full_dump: false,
                 seqno: Some((r.dest, r.seqno, r.hops)),
+                ext: Default::default(),
             };
             send_route(&self.sender, &r.to, &msg.to_wire().encode()).await;
         }
@@ -184,6 +192,7 @@ impl Node {
                             let msg = RouteRequestMsg {
                                 full_dump: false,
                                 seqno: Some((r.dest, r.seqno, r.hops)),
+                                ext: Default::default(),
                             };
                             to_send.push((r.to, msg.to_wire().encode()));
                         }
