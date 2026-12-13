@@ -443,9 +443,6 @@ const P521_PK: usize = tarnet_pq::P521_PUBLIC_LEN;
 pub const KEM_PUBKEY_LEN: usize = P521_PK + tarnet_pq::MLKEM1024_EK_LEN;
 /// ML-KEM-1024 + P-521: `p521_eph_pk(67) || mlkem_ct(1568)`.
 pub const KEM_CIPHERTEXT_LEN: usize = P521_PK + tarnet_pq::MLKEM1024_CT_LEN;
-/// The largest public key or ciphertext of any KEM this build ships
-/// (HQC-256 + P-521's ciphertext). Receive buffers size from this.
-pub const MAX_KEM_WIRE_LEN: usize = P521_PK + tarnet_pq::HQC256_CT_LEN;
 
 /// `(public key, ciphertext)` lengths of a KEM, P-521 half included.
 pub fn kem_lens(algo: KemAlgo) -> (usize, usize) {
@@ -649,9 +646,12 @@ impl IdentityKeypair {
     /// roots, and refuses if they no longer match the certificate (a library
     /// changed a frozen derivation).
     pub fn recertify(&self, signing: &[u32], generation: u32) -> Result<Self, &'static str> {
-        let seq = self.signing.cert().ok_or("not a rooted identity")?.seq
-            .checked_add(1).ok_or("certificate sequence exhausted")?;
-        self.recertify_at(seq, signing, generation)
+        self.recertify_at(self.next_seq()?, signing, generation)
+    }
+
+    /// The sequence a recertification takes.
+    fn next_seq(&self) -> Result<u64, &'static str> {
+        self.signing.cert().ok_or("not a rooted identity")?.seq.checked_add(1).ok_or("certificate sequence exhausted")
     }
 
     /// [`recertify`](Self::recertify) with an explicit sequence.
@@ -665,9 +665,7 @@ impl IdentityKeypair {
     /// (stored application signatures). A routine rotation or algorithm
     /// migration uses `recertify`, and its old signatures stand.
     pub fn recertify_revoking(&self, signing: &[u32], generation: u32) -> Result<Self, &'static str> {
-        let seq = self.signing.cert().ok_or("not a rooted identity")?.seq
-            .checked_add(1).ok_or("certificate sequence exhausted")?;
-        self.recertify_inner(seq, signing, generation, true)
+        self.recertify_inner(self.next_seq()?, signing, generation, true)
     }
 
     fn recertify_inner(&self, seq: u64, signing: &[u32], generation: u32, revoke: bool) -> Result<Self, &'static str> {
@@ -1024,12 +1022,6 @@ impl Keypair {
         }
     }
 
-    pub fn generate_with_scheme(scheme: IdentityScheme) -> Self {
-        Self {
-            identity: IdentityKeypair::generate(scheme),
-        }
-    }
-
     pub fn to_full_bytes(&self) -> Vec<u8> {
         self.identity.to_bytes()
     }
@@ -1232,33 +1224,6 @@ pub fn verify_with_pubkey(algo: SigningAlgo, pubkey: &[u8], peer_id: &PeerId, ms
 pub fn verify_peer(signed_by: SignedBy, kind: Option<u8>, pubkey: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     debug_assert!(matches!(signed_by, SignedBy::Peer(_) | SignedBy::BoundKey | SignedBy::AnyPeer));
     verify_signed(&CertStore::default(), signed_by, kind, pubkey, msg, sig)
-}
-
-// ---------------------------------------------------------------------------
-// TLV helpers for wire format
-// ---------------------------------------------------------------------------
-
-/// Write a TLV field: `algo(u8) || len(u16 BE) || data`.
-pub fn write_tlv(buf: &mut Vec<u8>, algo: u8, data: &[u8]) {
-    buf.push(algo);
-    buf.extend_from_slice(&(data.len() as u16).to_be_bytes());
-    buf.extend_from_slice(data);
-}
-
-/// Read a TLV field. Returns `(algo, data)`.
-pub fn read_tlv(data: &[u8], offset: &mut usize) -> Result<(u8, Vec<u8>), &'static str> {
-    if *offset + 3 > data.len() {
-        return Err("TLV too short");
-    }
-    let algo = data[*offset];
-    let len = u16::from_be_bytes([data[*offset + 1], data[*offset + 2]]) as usize;
-    *offset += 3;
-    if *offset + len > data.len() {
-        return Err("TLV data truncated");
-    }
-    let val = data[*offset..*offset + len].to_vec();
-    *offset += len;
-    Ok((algo, val))
 }
 
 #[cfg(test)]
@@ -1528,7 +1493,6 @@ mod tests {
             assert_eq!(kp.algo(), algo);
             let (pk_len, ct_len) = kem_lens(algo);
             assert_eq!(kp.kem_pubkey_bytes().len(), pk_len);
-            assert!(ct_len <= MAX_KEM_WIRE_LEN && pk_len <= MAX_KEM_WIRE_LEN);
             let h = HashId::Blake3;
             let (ss, ct) = KemKeypair::encapsulate_to(&kp.kem_pubkey_bytes(), algo, h).unwrap();
             assert_eq!(ct.len(), ct_len, "{algo}");
@@ -1663,14 +1627,5 @@ mod tests {
         let b = KemKeypair::derive_static(&seed, 1);
         assert_ne!(a.kem_pubkey_bytes(), b.kem_pubkey_bytes());
         assert_eq!(a.kem_pubkey_bytes(), KemKeypair::derive_static(&seed, 0).kem_pubkey_bytes());
-    }
-
-    #[test]
-    fn tlv_roundtrip() {
-        let mut buf = Vec::new();
-        write_tlv(&mut buf, 7, b"abc");
-        let mut off = 0;
-        assert_eq!(read_tlv(&buf, &mut off).unwrap(), (7, b"abc".to_vec()));
-        assert_eq!(off, buf.len());
     }
 }

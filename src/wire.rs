@@ -51,6 +51,17 @@ macro_rules! enum_with_u16 {
     };
 }
 
+/// `Type::to_wire`: the message's `to_bytes()` framed as the given type.
+macro_rules! impl_to_wire {
+    ($ty:ty => $msg_type:expr) => {
+        impl $ty {
+            pub fn to_wire(&self) -> WireMessage {
+                WireMessage::new($msg_type, self.to_bytes())
+            }
+        }
+    };
+}
+
 enum_with_u16! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum MessageType {
@@ -89,11 +100,7 @@ enum_with_u16! {
         // Tunnel (0x03xx) — stateless key exchange
         TunnelKeyExchange = 0x0300,
         TunnelKeyResponse = 0x0301,
-        // Channel (0x04xx)
-        ChannelOpen = 0x0400,
-        ChannelData = 0x0401,
-        ChannelAck = 0x0402,
-        ChannelClose = 0x0403,
+        // 0x0400-0x0403 are reserved (tunnel channels); never reassign them.
         // Overlay-routed data (0x05xx)
         Data = 0x0500,
         EncryptedData = 0x0501,
@@ -214,8 +221,7 @@ impl HandshakeHello {
         self.offer.encode(&mut buf);
         buf.extend_from_slice(&self.nonce);
         buf.push(self.kem_algo);
-        crate::codec::write_len(&mut buf, self.eph_kem_pubkey.len());
-        buf.extend_from_slice(&self.eph_kem_pubkey);
+        crate::codec::write_vec(&mut buf, &self.eph_kem_pubkey);
         self.ext.encode(&mut buf);
         buf
     }
@@ -226,8 +232,7 @@ impl HandshakeHello {
         let offer = r.read_offer()?;
         let nonce = r.read_array::<32>()?;
         let kem_algo = r.read_u8()?;
-        let len = r.read_len()?;
-        let eph_kem_pubkey = r.read_bytes(len)?;
+        let eph_kem_pubkey = r.read_vec()?;
         let ext = r.read_ext(&[HELLO_EXT_RETRIED_FROM])?;
         r.finish()?;
         Ok(Self {
@@ -241,10 +246,6 @@ impl HandshakeHello {
         })
     }
 
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::HandshakeHello, self.to_bytes())
-    }
-
     /// The KEM a [`HandshakeRetry`] turned down, if this Hello follows one.
     pub fn retried_from(&self) -> Result<Option<u8>> {
         match self.ext.get(HELLO_EXT_RETRIED_FROM) {
@@ -254,6 +255,7 @@ impl HandshakeHello {
         }
     }
 }
+impl_to_wire!(HandshakeHello => MessageType::HandshakeHello);
 
 /// HandshakeRetry, responder → initiator: `kem(u8) || ext`. It travels
 /// before a link version is agreed, so the extension block is its only room
@@ -287,11 +289,8 @@ impl HandshakeRetry {
         r.finish()?;
         Ok(Self { kem_algo, ext })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::HandshakeRetry, self.to_bytes())
-    }
 }
+impl_to_wire!(HandshakeRetry => MessageType::HandshakeRetry);
 
 /// The responder's HandshakeAuth: `version(u8) || min_version(u8) ||
 /// max_version(u8) || hash(u16) || cipher(u16) || nonce(32) || ct_len(u32) ||
@@ -322,15 +321,13 @@ impl HandshakeResponse {
         buf.extend_from_slice(&self.hash.to_be_bytes());
         buf.extend_from_slice(&self.cipher.to_be_bytes());
         buf.extend_from_slice(&self.nonce);
-        crate::codec::write_len(&mut buf, self.kem_ciphertext.len());
-        buf.extend_from_slice(&self.kem_ciphertext);
+        crate::codec::write_vec(&mut buf, &self.kem_ciphertext);
         buf
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = self.header_bytes();
-        crate::codec::write_len(&mut buf, self.sealed.len());
-        buf.extend_from_slice(&self.sealed);
+        crate::codec::write_vec(&mut buf, &self.sealed);
         buf
     }
 
@@ -340,10 +337,8 @@ impl HandshakeResponse {
         let (min_version, max_version) = (r.read_u8()?, r.read_u8()?);
         let (hash, cipher) = (r.read_u16()?, r.read_u16()?);
         let nonce = r.read_array::<32>()?;
-        let len = r.read_len()?;
-        let kem_ciphertext = r.read_bytes(len)?;
-        let len = r.read_len()?;
-        let sealed = r.read_bytes(len)?;
+        let kem_ciphertext = r.read_vec()?;
+        let sealed = r.read_vec()?;
         r.finish()?;
         Ok(Self {
             version,
@@ -356,11 +351,8 @@ impl HandshakeResponse {
             sealed,
         })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::HandshakeAuth, self.to_bytes())
-    }
 }
+impl_to_wire!(HandshakeResponse => MessageType::HandshakeAuth);
 
 /// HandshakeConfirm: 32 bytes, `hash.mac` under `kdf("tarnet link v4
 /// confirm key", session)` of `"tarnet link v4 confirm responder" || th3`.
@@ -380,11 +372,8 @@ impl HandshakeConfirmMsg {
         r.finish()?;
         Ok(Self { confirm_hash })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::HandshakeConfirm, self.to_bytes())
-    }
 }
+impl_to_wire!(HandshakeConfirmMsg => MessageType::HandshakeConfirm);
 
 /// RekeyMsg: `epoch(u64) || kem_algo(u8) || kem_pk_len(u32) || kem_pubkey ||
 /// kem_ct_len(u32) || kem_ciphertext || ext || sig_len(u32) || signature`.
@@ -427,13 +416,10 @@ impl RekeyMsg {
         );
         buf.extend_from_slice(&self.epoch.to_be_bytes());
         buf.push(self.kem_algo);
-        crate::codec::write_len(&mut buf, self.kem_pubkey.len());
-        buf.extend_from_slice(&self.kem_pubkey);
-        crate::codec::write_len(&mut buf, self.kem_ciphertext.len());
-        buf.extend_from_slice(&self.kem_ciphertext);
+        crate::codec::write_vec(&mut buf, &self.kem_pubkey);
+        crate::codec::write_vec(&mut buf, &self.kem_ciphertext);
         self.ext.encode(&mut buf);
-        crate::codec::write_len(&mut buf, self.signature.len());
-        buf.extend_from_slice(&self.signature);
+        crate::codec::write_vec(&mut buf, &self.signature);
         buf
     }
 
@@ -441,13 +427,10 @@ impl RekeyMsg {
         let mut r = Reader::new(data);
         let epoch = r.read_u64()?;
         let kem_algo = r.read_u8()?;
-        let kem_pk_len = r.read_len()?;
-        let kem_pubkey = r.read_bytes(kem_pk_len)?;
-        let kem_ct_len = r.read_len()?;
-        let kem_ciphertext = r.read_bytes(kem_ct_len)?;
+        let kem_pubkey = r.read_vec()?;
+        let kem_ciphertext = r.read_vec()?;
         let ext = r.read_ext(&[])?;
-        let sig_len = r.read_len()?;
-        let signature = r.read_bytes(sig_len)?;
+        let signature = r.read_vec()?;
         r.finish()?;
         Ok(Self {
             epoch,
@@ -458,11 +441,8 @@ impl RekeyMsg {
             signature,
         })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::Rekey, self.to_bytes())
-    }
 }
+impl_to_wire!(RekeyMsg => MessageType::Rekey);
 
 /// Heartbeat / keepalive. Doubles as cover traffic: the wire format always
 /// carries random padding so size-based traffic analysis can't trivially tell
@@ -471,8 +451,8 @@ impl RekeyMsg {
 /// Format: flags(u8) || [ping_id(u64 BE) if flags & 1]
 ///         || [probe_nonce(16 bytes) if flags & 2] || padding(rest)
 ///   - flags bit 0: 1 = ping (carries a random ping id), 0 = pong
-///   - flags bit 1: a 128-bit challenge follows the optional legacy ping id
-///     on requests, and is echoed on replies. Older peers ignore this extension.
+///   - flags bit 1: a 128-bit challenge follows the optional ping id on
+///     requests, and is echoed on replies.
 ///   - padding: random bytes, ignored on receive
 #[derive(Debug, Clone)]
 pub struct KeepaliveMsg {
@@ -518,7 +498,7 @@ impl KeepaliveMsg {
             None
         };
         let probe_nonce = if flags & 2 != 0 {
-            Some(r.read_bytes(16)?.try_into().unwrap())
+            Some(r.read_array::<16>()?)
         } else {
             None
         };
@@ -528,11 +508,8 @@ impl KeepaliveMsg {
             padding: Vec::new(),
         })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::Keepalive, self.to_bytes())
-    }
 }
+impl_to_wire!(KeepaliveMsg => MessageType::Keepalive);
 
 /// The initiator's HandshakeAuth: `sealed_len(u32) || sealed`, its bundle and
 /// signature encrypted under the handshake key.
@@ -544,23 +521,18 @@ pub struct HandshakeAuth {
 impl HandshakeAuth {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(2 + self.sealed.len());
-        crate::codec::write_len(&mut buf, self.sealed.len());
-        buf.extend_from_slice(&self.sealed);
+        crate::codec::write_vec(&mut buf, &self.sealed);
         buf
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         let mut r = Reader::new(data);
-        let len = r.read_len()?;
-        let sealed = r.read_bytes(len)?;
+        let sealed = r.read_vec()?;
         r.finish()?;
         Ok(Self { sealed })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::HandshakeAuth, self.to_bytes())
-    }
 }
+impl_to_wire!(HandshakeAuth => MessageType::HandshakeAuth);
 
 /// Metric value that retracts a route.
 pub const ROUTE_INFINITY: u16 = 0xFFFF;
@@ -652,11 +624,8 @@ impl RouteUpdateMsg {
             entries,
         })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::RouteUpdate, self.to_bytes())
-    }
 }
+impl_to_wire!(RouteUpdateMsg => MessageType::RouteUpdate);
 
 /// RouteDigest: digest(16) || count(u16).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -708,11 +677,8 @@ impl RouteDigestMsg {
         r.finish()?;
         Ok(msg)
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::RouteDigest, self.to_bytes())
-    }
 }
+impl_to_wire!(RouteDigestMsg => MessageType::RouteDigest);
 
 /// RouteRequest: flags(u8) || [dest(32) || seqno(u16) || hop_count(u8)] iff SEQNO.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -754,11 +720,8 @@ impl RouteRequestMsg {
             seqno,
         })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::RouteRequest, self.to_bytes())
-    }
 }
+impl_to_wire!(RouteRequestMsg => MessageType::RouteRequest);
 
 /// Most path entries a `SampleResult` carries (`PATH_MAX`).
 pub const SAMPLE_PATH_MAX: usize = 8;
@@ -791,11 +754,8 @@ impl SampleWalkMsg {
         r.finish()?;
         Ok(msg)
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::SampleWalk, self.to_bytes())
-    }
 }
+impl_to_wire!(SampleWalkMsg => MessageType::SampleWalk);
 
 /// One sampled relay: who, the walk's last stretch before it (nearest it
 /// first), and its address record if it publishes one.
@@ -830,8 +790,7 @@ impl SampleResultMsg {
                 buf.extend_from_slice(s.peer.as_bytes());
                 write_peers(&mut buf, &s.path);
                 let addr = s.address.as_ref().map(|a| a.to_bytes()).unwrap_or_default();
-                crate::codec::write_len(&mut buf, addr.len());
-                buf.extend_from_slice(&addr);
+                crate::codec::write_vec(&mut buf, &addr);
             }
         }
         self.ext.encode(&mut buf);
@@ -860,11 +819,8 @@ impl SampleResultMsg {
         r.finish()?;
         Ok(Self { token, sample, ext })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::SampleResult, self.to_bytes())
-    }
 }
+impl_to_wire!(SampleResultMsg => MessageType::SampleResult);
 
 // ── Addresses and the directory ──
 
@@ -986,10 +942,8 @@ impl AddressRecord {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = self.body();
         buf.push(self.signer_algo);
-        crate::codec::write_len(&mut buf, self.signer_pubkey.len());
-        buf.extend_from_slice(&self.signer_pubkey);
-        crate::codec::write_len(&mut buf, self.signature.len());
-        buf.extend_from_slice(&self.signature);
+        crate::codec::write_vec(&mut buf, &self.signer_pubkey);
+        crate::codec::write_vec(&mut buf, &self.signature);
         buf
     }
 
@@ -1009,10 +963,8 @@ impl AddressRecord {
         }
         let ext = r.read_ext_lenient()?;
         let signer_algo = r.read_u8()?;
-        let pk_len = r.read_len()?;
-        let signer_pubkey = r.read_bytes(pk_len)?;
-        let sig_len = r.read_len()?;
-        let signature = r.read_bytes(sig_len)?;
+        let signer_pubkey = r.read_vec()?;
+        let signature = r.read_vec()?;
         Ok(Self {
             peer,
             seq,
@@ -1072,11 +1024,8 @@ impl RouteSearchMsg {
         r.finish()?;
         Ok(msg)
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::RouteSearch, self.to_bytes())
-    }
 }
+impl_to_wire!(RouteSearchMsg => MessageType::RouteSearch);
 
 /// RouteSearchFound: nonce(16) || target(32) || count(u8) || count × peer(32) || ext.
 /// `hops` starts with the node that answered (it has a route to `target`, or
@@ -1108,11 +1057,8 @@ impl RouteSearchFoundMsg {
         r.finish()?;
         Ok(Self { nonce, target, hops, ext })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::RouteSearchFound, self.to_bytes())
-    }
 }
+impl_to_wire!(RouteSearchFoundMsg => MessageType::RouteSearchFound);
 
 /// DirPublish: landmark(32) || replica(u8) || rec_len(u32) || address_record
 /// || ext. Routed toward the landmark, which stores the record.
@@ -1130,8 +1076,7 @@ impl DirPublishMsg {
         let mut buf = self.landmark.as_bytes().to_vec();
         buf.push(self.replica);
         let rec = self.record.to_bytes();
-        crate::codec::write_len(&mut buf, rec.len());
-        buf.extend_from_slice(&rec);
+        crate::codec::write_vec(&mut buf, &rec);
         self.ext.encode(&mut buf);
         buf
     }
@@ -1140,8 +1085,7 @@ impl DirPublishMsg {
         let mut r = Reader::new(data);
         let landmark = PeerId(r.read_array::<32>()?);
         let replica = r.read_u8()?;
-        let rec_len = r.read_len()?;
-        let record = AddressRecord::from_bytes(&r.read_bytes(rec_len)?)?;
+        let record = AddressRecord::from_bytes(&r.read_vec()?)?;
         let ext = r.read_ext_lenient()?;
         r.finish()?;
         Ok(Self {
@@ -1151,11 +1095,8 @@ impl DirPublishMsg {
             ext,
         })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::DirPublish, self.to_bytes())
-    }
 }
+impl_to_wire!(DirPublishMsg => MessageType::DirPublish);
 
 /// `DirLookup` flag: still in the random-walk phase.
 pub const DIR_LOOKUP_WALKING: u8 = 0x01;
@@ -1207,11 +1148,8 @@ impl DirLookupMsg {
         r.finish()?;
         Ok(msg)
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::DirLookup, self.to_bytes())
-    }
 }
+impl_to_wire!(DirLookupMsg => MessageType::DirLookup);
 
 /// DirResult: lookup_token(32) || status(u8) || [rec_len(u32) ||
 /// address_record] iff found (status 0; 1 is not found) || ext. Returns
@@ -1231,8 +1169,7 @@ impl DirResultMsg {
             Some(rec) => {
                 buf.push(0);
                 let rec = rec.to_bytes();
-                crate::codec::write_len(&mut buf, rec.len());
-                buf.extend_from_slice(&rec);
+                crate::codec::write_vec(&mut buf, &rec);
             }
             None => buf.push(1),
         }
@@ -1245,8 +1182,7 @@ impl DirResultMsg {
         let token = r.read_array::<32>()?;
         let record = match r.read_u8()? {
             0 => {
-                let rec_len = r.read_len()?;
-                Some(AddressRecord::from_bytes(&r.read_bytes(rec_len)?)?)
+                Some(AddressRecord::from_bytes(&r.read_vec()?)?)
             }
             1 => None,
             s => return Err(Error::Wire(format!("DirResult status {}", s))),
@@ -1255,11 +1191,8 @@ impl DirResultMsg {
         r.finish()?;
         Ok(Self { token, record, ext })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::DirResult, self.to_bytes())
-    }
 }
+impl_to_wire!(DirResultMsg => MessageType::DirResult);
 
 /// PathTrace: token(32) || target(32) || count(u8) || count × peer(32) || ext.
 /// Routed toward `target`; every node appends itself, starting with the
@@ -1296,11 +1229,8 @@ impl PathTraceMsg {
             ext,
         })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::PathTrace, self.to_bytes())
-    }
 }
+impl_to_wire!(PathTraceMsg => MessageType::PathTrace);
 
 /// PathTraceResult: token(32) || count(u8) || count × peer(32) || ext. Returns
 /// along the listed path: each node passes it to the entry before its own.
@@ -1328,11 +1258,8 @@ impl PathTraceResultMsg {
         r.finish()?;
         Ok(Self { token, path, ext })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::PathTraceResult, self.to_bytes())
-    }
 }
+impl_to_wire!(PathTraceResultMsg => MessageType::PathTraceResult);
 
 /// Current DHT protocol version, the first byte of every walk header and of
 /// `DhtNeighbor`. Messages with any other version are dropped.
@@ -1499,15 +1426,17 @@ impl DhtPutMsg {
         buf.extend_from_slice(&self.key);
         write_record_body(
             buf,
-            self.record_type,
-            self.sequence,
-            self.signer.as_bytes(),
-            self.ttl,
-            &self.ext,
-            &self.value,
-            &self.signature,
-            self.signer_algo,
-            &self.signer_pubkey,
+            RecordBody {
+                record_type: self.record_type,
+                sequence: self.sequence,
+                signer: &self.signer,
+                ttl: self.ttl,
+                ext: &self.ext,
+                value: &self.value,
+                signature: &self.signature,
+                signer_algo: self.signer_algo,
+                signer_pubkey: &self.signer_pubkey,
+            },
         );
     }
 
@@ -1528,11 +1457,8 @@ impl DhtPutMsg {
             signer_pubkey: body.signer_pubkey,
         })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::DhtPut, self.to_bytes())
-    }
 }
+impl_to_wire!(DhtPutMsg => MessageType::DhtPut);
 
 /// DhtGet: walk_header || key(64) || query_token(32)
 #[derive(Debug, Clone)]
@@ -1566,11 +1492,8 @@ impl DhtGetMsg {
             query_token,
         })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::DhtGet, self.to_bytes())
-    }
 }
+impl_to_wire!(DhtGetMsg => MessageType::DhtGet);
 
 /// DhtGetCancel: key(64) || query_token(32). Sent by the hop that issued
 /// `query_token` once its search has its answer: each relay forgets the
@@ -1600,11 +1523,8 @@ impl DhtGetCancelMsg {
         r.finish()?;
         Ok(Self { key, query_token, ext })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::DhtGetCancel, self.to_bytes())
-    }
 }
+impl_to_wire!(DhtGetCancelMsg => MessageType::DhtGetCancel);
 
 /// CertRequest: `sid(32) || cert_id(32) || offset(u32) || ext`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1634,14 +1554,8 @@ impl CertRequestMsg {
         r.finish()?;
         Ok(Self { sid, cert_id, offset, ext })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::CertRequest, self.to_bytes())
-    }
 }
-
-/// Largest certificate slice in one CertChunk.
-pub const CERT_CHUNK: usize = 16 * 1024;
+impl_to_wire!(CertRequestMsg => MessageType::CertRequest);
 
 /// CertChunk: `sid(32) || cert_id(32) || total(u32) || offset(u32) || ext ||
 /// data`. `total` 0: the sender doesn't have the certificate.
@@ -1682,7 +1596,8 @@ impl CertChunkMsg {
         let offset = r.read_u32()?;
         let ext = r.read_ext(&[])?;
         // Readers take any chunk a message can hold; writers send at most
-        // `CERT_CHUNK`, so the chunk size can grow without a break.
+        // `SERVE_CHUNK` (`src/node/certs.rs`), so the chunk size can grow
+        // without a break.
         let data = r.read_rest();
         Ok(Self {
             sid,
@@ -1693,11 +1608,8 @@ impl CertChunkMsg {
             data,
         })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::CertChunk, self.to_bytes())
-    }
 }
+impl_to_wire!(CertChunkMsg => MessageType::CertChunk);
 
 /// A single record within a DhtGetResponse.
 #[derive(Debug, Clone)]
@@ -1714,23 +1626,57 @@ pub struct DhtResponseRecord {
     pub signer_pubkey: Vec<u8>,
 }
 
+/// A record body borrowed from either a [`DhtPutMsg`] or a
+/// [`DhtResponseRecord`], so both encode through one writer without copying.
+struct RecordBody<'a> {
+    record_type: RecordType,
+    sequence: u64,
+    signer: &'a PeerId,
+    ttl: u32,
+    ext: &'a Ext,
+    value: &'a [u8],
+    signature: &'a [u8],
+    signer_algo: u8,
+    signer_pubkey: &'a [u8],
+}
+
+fn write_record_body(buf: &mut Vec<u8>, r: RecordBody<'_>) {
+    buf.push(r.record_type.as_u8());
+    buf.extend_from_slice(&r.sequence.to_be_bytes());
+    buf.extend_from_slice(r.signer.as_bytes());
+    buf.extend_from_slice(&r.ttl.to_be_bytes());
+    r.ext.encode(buf);
+    crate::codec::write_vec(buf, r.value);
+    crate::codec::write_vec(buf, r.signature);
+    buf.push(r.signer_algo);
+    crate::codec::write_vec(buf, r.signer_pubkey);
+}
+
 impl DhtResponseRecord {
-    /// Encode: record_type(u8) || sequence(u64 BE) || signer(32) || ttl(u32 BE) || ext || value_len(u16 BE) || value || sig_len(u16 BE) || signature || signer_algo(u8) || signer_pk_len(u16 BE) || signer_pubkey
+    /// Encode: record_type(u8) || sequence(u64 BE) || signer(32) || ttl(u32 BE) || ext || value_len(u32 BE) || value || sig_len(u32 BE) || signature || signer_algo(u8) || signer_pk_len(u32 BE) || signer_pubkey
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::new();
-        write_record_body(
-            &mut buf,
-            self.record_type,
-            self.sequence,
-            self.signer.as_bytes(),
-            self.ttl,
-            &self.ext,
-            &self.value,
-            &self.signature,
-            self.signer_algo,
-            &self.signer_pubkey,
-        );
+        self.write(&mut buf);
         buf
+    }
+
+    /// Write one record body, the one encoding for PUTs (after the key) and
+    /// GET responses alike. Read back by [`Self::read`].
+    fn write(&self, buf: &mut Vec<u8>) {
+        write_record_body(
+            buf,
+            RecordBody {
+                record_type: self.record_type,
+                sequence: self.sequence,
+                signer: &self.signer,
+                ttl: self.ttl,
+                ext: &self.ext,
+                value: &self.value,
+                signature: &self.signature,
+                signer_algo: self.signer_algo,
+                signer_pubkey: &self.signer_pubkey,
+            },
+        );
     }
 
     /// Read one record body (a GET response's record, or a PUT's after
@@ -1741,13 +1687,10 @@ impl DhtResponseRecord {
         let signer = PeerId(r.read_array::<32>()?);
         let ttl = r.read_u32()?;
         let ext = r.read_ext_lenient()?;
-        let value_len = r.read_len()?;
-        let value = r.read_bytes(value_len)?;
-        let sig_len = r.read_len()?;
-        let signature = r.read_bytes(sig_len)?;
+        let value = r.read_vec()?;
+        let signature = r.read_vec()?;
         let signer_algo = r.read_u8()?;
-        let signer_pk_len = r.read_len()?;
-        let signer_pubkey = r.read_bytes(signer_pk_len)?;
+        let signer_pubkey = r.read_vec()?;
         Ok(Self {
             record_type,
             sequence,
@@ -1760,35 +1703,6 @@ impl DhtResponseRecord {
             signer_pubkey,
         })
     }
-}
-
-/// The one encoding of a DHT record's body, for PUTs (after the key) and GET
-/// responses alike. Read back by [`DhtResponseRecord::read`].
-#[allow(clippy::too_many_arguments)]
-fn write_record_body(
-    buf: &mut Vec<u8>,
-    record_type: RecordType,
-    sequence: u64,
-    signer: &[u8; 32],
-    ttl: u32,
-    ext: &Ext,
-    value: &[u8],
-    signature: &[u8],
-    signer_algo: u8,
-    signer_pubkey: &[u8],
-) {
-    buf.push(record_type.as_u8());
-    buf.extend_from_slice(&sequence.to_be_bytes());
-    buf.extend_from_slice(signer);
-    buf.extend_from_slice(&ttl.to_be_bytes());
-    ext.encode(buf);
-    crate::codec::write_len(buf, value.len());
-    buf.extend_from_slice(value);
-    crate::codec::write_len(buf, signature.len());
-    buf.extend_from_slice(signature);
-    buf.push(signer_algo);
-    crate::codec::write_len(buf, signer_pubkey.len());
-    buf.extend_from_slice(signer_pubkey);
 }
 
 /// DhtGetResponse: query_token(32) || key(64) || record_count(u16) || records...
@@ -1845,11 +1759,8 @@ impl DhtGetResponseMsg {
             ext,
         })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::DhtGetResponse, self.to_bytes())
-    }
 }
+impl_to_wire!(DhtGetResponseMsg => MessageType::DhtGetResponse);
 
 /// TunnelKeyExchange: `kem_algo(u8) || offer || pk_len(u32) || ephemeral_pubkey
 /// || initiator_peer_id(32) || nonce(32) || ext || signer_algo(u8) ||
@@ -1875,8 +1786,7 @@ impl TunnelKeyExchangeMsg {
         let mut buf = Vec::new();
         buf.push(self.kem_algo);
         self.offer.encode(&mut buf);
-        crate::codec::write_len(&mut buf, self.ephemeral_pubkey.len());
-        buf.extend_from_slice(&self.ephemeral_pubkey);
+        crate::codec::write_vec(&mut buf, &self.ephemeral_pubkey);
         buf.extend_from_slice(self.initiator_peer_id.as_bytes());
         buf.extend_from_slice(&self.nonce);
         self.ext.encode(&mut buf);
@@ -1899,10 +1809,8 @@ impl TunnelKeyExchangeMsg {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = self.body();
         buf.push(self.signer_algo);
-        crate::codec::write_len(&mut buf, self.signer_pubkey.len());
-        buf.extend_from_slice(&self.signer_pubkey);
-        crate::codec::write_len(&mut buf, self.signature.len());
-        buf.extend_from_slice(&self.signature);
+        crate::codec::write_vec(&mut buf, &self.signer_pubkey);
+        crate::codec::write_vec(&mut buf, &self.signature);
         buf
     }
 
@@ -1910,16 +1818,13 @@ impl TunnelKeyExchangeMsg {
         let mut r = Reader::new(data);
         let kem_algo = r.read_u8()?;
         let offer = r.read_offer()?;
-        let pk_len = r.read_len()?;
-        let ephemeral_pubkey = r.read_bytes(pk_len)?.to_vec();
+        let ephemeral_pubkey = r.read_vec()?;
         let initiator = r.read_array::<32>()?;
         let nonce = r.read_array::<32>()?;
         let ext = r.read_ext(&[])?;
         let signer_algo = r.read_u8()?;
-        let signer_pk_len = r.read_len()?;
-        let signer_pubkey = r.read_bytes(signer_pk_len)?.to_vec();
-        let sig_len = r.read_len()?;
-        let signature = r.read_bytes(sig_len)?.to_vec();
+        let signer_pubkey = r.read_vec()?;
+        let signature = r.read_vec()?;
         r.finish()?;
         Ok(Self {
             kem_algo,
@@ -1933,11 +1838,8 @@ impl TunnelKeyExchangeMsg {
             signature,
         })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::TunnelKeyExchange, self.to_bytes())
-    }
 }
+impl_to_wire!(TunnelKeyExchangeMsg => MessageType::TunnelKeyExchange);
 
 /// TunnelKeyResponse: `kem_algo(u8) || hash(u16) || cipher(u16) ||
 /// ct_len(u32) || ciphertext || responder_peer_id(32) || nonce(32) ||
@@ -1970,8 +1872,7 @@ impl TunnelKeyResponseMsg {
         buf.push(self.kem_algo);
         buf.extend_from_slice(&self.hash.to_be_bytes());
         buf.extend_from_slice(&self.cipher.to_be_bytes());
-        crate::codec::write_len(&mut buf, self.ciphertext.len());
-        buf.extend_from_slice(&self.ciphertext);
+        crate::codec::write_vec(&mut buf, &self.ciphertext);
         buf.extend_from_slice(self.responder_peer_id.as_bytes());
         buf.extend_from_slice(&self.nonce);
         buf.extend_from_slice(&self.initiator_nonce);
@@ -1997,10 +1898,8 @@ impl TunnelKeyResponseMsg {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = self.body();
         buf.push(self.signer_algo);
-        crate::codec::write_len(&mut buf, self.signer_pubkey.len());
-        buf.extend_from_slice(&self.signer_pubkey);
-        crate::codec::write_len(&mut buf, self.signature.len());
-        buf.extend_from_slice(&self.signature);
+        crate::codec::write_vec(&mut buf, &self.signer_pubkey);
+        crate::codec::write_vec(&mut buf, &self.signature);
         buf
     }
 
@@ -2008,17 +1907,14 @@ impl TunnelKeyResponseMsg {
         let mut r = Reader::new(data);
         let kem_algo = r.read_u8()?;
         let (hash, cipher) = (r.read_u16()?, r.read_u16()?);
-        let ct_len = r.read_len()?;
-        let ciphertext = r.read_bytes(ct_len)?.to_vec();
+        let ciphertext = r.read_vec()?;
         let responder = r.read_array::<32>()?;
         let nonce = r.read_array::<32>()?;
         let initiator_nonce = r.read_array::<32>()?;
         let ext = r.read_ext(&[])?;
         let signer_algo = r.read_u8()?;
-        let signer_pk_len = r.read_len()?;
-        let signer_pubkey = r.read_bytes(signer_pk_len)?.to_vec();
-        let sig_len = r.read_len()?;
-        let signature = r.read_bytes(sig_len)?.to_vec();
+        let signer_pubkey = r.read_vec()?;
+        let signature = r.read_vec()?;
         r.finish()?;
         Ok(Self {
             kem_algo,
@@ -2034,11 +1930,8 @@ impl TunnelKeyResponseMsg {
             signature,
         })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::TunnelKeyResponse, self.to_bytes())
-    }
 }
+impl_to_wire!(TunnelKeyResponseMsg => MessageType::TunnelKeyResponse);
 
 /// Data / EncryptedData: overlay-routed message.
 /// origin(32) || destination(32) || ttl(u8) || count(u8) || hints(32×count)
@@ -2106,10 +1999,6 @@ impl DataMsg {
         })
     }
 
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::Data, self.to_bytes())
-    }
-
     pub fn to_wire_encrypted(&self) -> WireMessage {
         WireMessage::new(MessageType::EncryptedData, self.to_bytes())
     }
@@ -2118,106 +2007,7 @@ impl DataMsg {
         WireMessage::new(msg_type, self.to_bytes())
     }
 }
-
-/// ChannelOpen: channel_id(u32) || port(32) || flags(u8) || ext
-/// Flags: bit 0 = reliable, bit 1 = ordered; bits 2-3 must be zero (a flag
-/// the receiver must not miss), bits 4-7 are ignored.
-#[derive(Debug, Clone)]
-pub struct ChannelOpenMsg {
-    pub channel_id: u32,
-    pub port: [u8; 32],
-    pub reliable: bool,
-    pub ordered: bool,
-    pub ext: Ext,
-}
-
-impl ChannelOpenMsg {
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(37);
-        buf.extend_from_slice(&self.channel_id.to_be_bytes());
-        buf.extend_from_slice(&self.port);
-        let mut flags: u8 = 0;
-        if self.reliable {
-            flags |= 0x01;
-        }
-        if self.ordered {
-            flags |= 0x02;
-        }
-        buf.push(flags);
-        self.ext.encode(&mut buf);
-        buf
-    }
-
-    pub fn from_bytes(data: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(data);
-        let channel_id = r.read_u32()?;
-        let port = r.read_array::<32>()?;
-        let flags = r.read_u8()?;
-        if flags & 0x0c != 0 {
-            return Err(Error::Wire("ChannelOpen: unknown required flag".into()));
-        }
-        let reliable = flags & 0x01 != 0;
-        let ordered = flags & 0x02 != 0;
-        let ext = r.read_ext(&[])?;
-        r.finish()?;
-        Ok(Self {
-            channel_id,
-            port,
-            reliable,
-            ordered,
-            ext,
-        })
-    }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::ChannelOpen, self.to_bytes())
-    }
-}
-
-/// ChannelData: channel_id(u32) || seq(u32) || data
-#[derive(Debug, Clone)]
-pub struct ChannelDataMsg {
-    pub channel_id: u32,
-    pub sequence: u32,
-    pub data: Vec<u8>,
-}
-
-impl ChannelDataMsg {
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(8 + self.data.len());
-        buf.extend_from_slice(&self.channel_id.to_be_bytes());
-        buf.extend_from_slice(&self.sequence.to_be_bytes());
-        buf.extend_from_slice(&self.data);
-        buf
-    }
-
-    pub fn from_bytes(data: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(data);
-        let channel_id = r.read_u32()?;
-        let sequence = r.read_u32()?;
-        let rest = r.read_rest();
-        r.finish()?;
-        Ok(Self {
-            channel_id,
-            sequence,
-            data: rest,
-        })
-    }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::ChannelData, self.to_bytes())
-    }
-}
-
-/// ChannelAck: channel_id(u32) || ack_seq(u32) || selective_count(u16) ||
-/// selective_seqs(u32 each) || ext
-#[derive(Debug, Clone)]
-pub struct ChannelAckMsg {
-    pub channel_id: u32,
-    pub ack_seq: u32,
-    pub selective_acks: Vec<u32>,
-    pub ext: Ext,
-}
+impl_to_wire!(DataMsg => MessageType::Data);
 
 fn write_acks(buf: &mut Vec<u8>, a: u32, b: u32, sacks: &[u32]) {
     buf.extend_from_slice(&a.to_be_bytes());
@@ -2243,32 +2033,6 @@ fn read_acks(r: &mut Reader, what: &str) -> Result<(u32, u32, Vec<u32>)> {
         sacks.push(r.read_u32()?);
     }
     Ok((a, b, sacks))
-}
-
-impl ChannelAckMsg {
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(11 + self.selective_acks.len() * 4);
-        write_acks(&mut buf, self.channel_id, self.ack_seq, &self.selective_acks);
-        self.ext.encode(&mut buf);
-        buf
-    }
-
-    pub fn from_bytes(data: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(data);
-        let (channel_id, ack_seq, selective_acks) = read_acks(&mut r, "ChannelAck")?;
-        let ext = r.read_ext(&[])?;
-        r.finish()?;
-        Ok(Self {
-            channel_id,
-            ack_seq,
-            selective_acks,
-            ext,
-        })
-    }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::ChannelAck, self.to_bytes())
-    }
 }
 
 /// StreamAck (wire v9): receive_limit(u32) || ack_seq(u32) ||
@@ -2325,46 +2089,6 @@ impl StreamAckMsg {
             selective_acks,
             echo,
         })
-    }
-}
-
-/// ChannelClose: `channel_id(u32) || reason(u8) || ext`. `reason` is
-/// advisory: 0 = unspecified (the only value defined); unknown values read
-/// as 0.
-#[derive(Debug, Clone)]
-pub struct ChannelCloseMsg {
-    pub channel_id: u32,
-    pub reason: u8,
-    pub ext: Ext,
-}
-
-impl ChannelCloseMsg {
-    pub fn new(channel_id: u32) -> Self {
-        Self {
-            channel_id,
-            reason: 0,
-            ext: Ext::new(),
-        }
-    }
-
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = self.channel_id.to_be_bytes().to_vec();
-        buf.push(self.reason);
-        self.ext.encode(&mut buf);
-        buf
-    }
-
-    pub fn from_bytes(data: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(data);
-        let channel_id = r.read_u32()?;
-        let reason = r.read_u8()?;
-        let ext = r.read_ext(&[])?;
-        r.finish()?;
-        Ok(Self { channel_id, reason, ext })
-    }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::ChannelClose, self.to_bytes())
     }
 }
 
@@ -2565,11 +2289,8 @@ impl DhtWatchMsg {
             expiration_secs,
         })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::DhtWatch, self.to_bytes())
-    }
 }
+impl_to_wire!(DhtWatchMsg => MessageType::DhtWatch);
 
 /// DhtWatchNotify: query_token(32) || record (DhtPut without the walk header)
 /// The query_token routes the notification back to the watcher hop-by-hop.
@@ -2595,11 +2316,8 @@ impl DhtWatchNotifyMsg {
         let put = DhtPutMsg::from_record_bytes(&data[r.pos..])?;
         Ok(Self { query_token, put })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::DhtWatchNotify, self.to_bytes())
-    }
 }
+impl_to_wire!(DhtWatchNotifyMsg => MessageType::DhtWatchNotify);
 
 /// Flag bits of [`DhtNeighborMsg`].
 pub mod dht_neighbor_flags {
@@ -2647,11 +2365,8 @@ impl DhtNeighborMsg {
         r.finish()?;
         Ok(Self { flags })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::DhtNeighbor, self.to_bytes())
-    }
 }
+impl_to_wire!(DhtNeighborMsg => MessageType::DhtNeighbor);
 
 // ── Circuit messages (0x07xx) ──
 
@@ -2681,11 +2396,8 @@ impl CircuitRelayMsg {
             data: rest,
         })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::CircuitRelay, self.to_bytes())
-    }
 }
+impl_to_wire!(CircuitRelayMsg => MessageType::CircuitRelay);
 
 /// Encode a CircuitRelay wire message in one allocation.
 ///
@@ -2729,11 +2441,8 @@ impl CircuitCreateMsg {
             encrypted_payload,
         })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::CircuitCreate, self.to_bytes())
-    }
 }
+impl_to_wire!(CircuitCreateMsg => MessageType::CircuitCreate);
 
 /// CircuitCreated: circuit_id(u32 BE) || encrypted_reply
 /// Sent back to confirm circuit creation.
@@ -2761,11 +2470,8 @@ impl CircuitCreatedMsg {
             encrypted_reply,
         })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::CircuitCreated, self.to_bytes())
-    }
 }
+impl_to_wire!(CircuitCreatedMsg => MessageType::CircuitCreated);
 
 /// CircuitDestroy: `circuit_id(u32) || reason(u8) || ext`.
 /// Teardown a circuit. Propagates hop-by-hop. `reason` is advisory: 0 =
@@ -2804,11 +2510,8 @@ impl CircuitDestroyMsg {
         r.finish()?;
         Ok(Self { circuit_id, reason, ext })
     }
-
-    pub fn to_wire(&self) -> WireMessage {
-        WireMessage::new(MessageType::CircuitDestroy, self.to_bytes())
-    }
 }
+impl_to_wire!(CircuitDestroyMsg => MessageType::CircuitDestroy);
 
 /// Hash a port name string to a 32-byte port identifier.
 pub fn hash_port_name(name: &str) -> [u8; 32] {
@@ -3166,29 +2869,12 @@ mod tests {
     }
 
     #[test]
-    fn destroy_and_close_carry_reason_and_ext() {
+    fn destroy_carries_reason_and_ext() {
         let mut d = CircuitDestroyMsg::new(9);
         d.reason = 0x42;
         d.ext.set(7, b"why".to_vec());
         let back = CircuitDestroyMsg::from_bytes(&d.to_bytes()).unwrap();
         assert_eq!((back.circuit_id, back.reason, back.ext.get(7)), (9, 0x42, Some(&b"why"[..])));
-        let c = ChannelCloseMsg::new(3);
-        assert_eq!(ChannelCloseMsg::from_bytes(&c.to_bytes()).unwrap().channel_id, 3);
-    }
-
-    #[test]
-    fn channel_ack_roundtrip() {
-        let ack = ChannelAckMsg {
-            channel_id: 5,
-            ack_seq: 100,
-            selective_acks: vec![102, 105],
-            ext: Ext::new(),
-        };
-        let bytes = ack.to_bytes();
-        let decoded = ChannelAckMsg::from_bytes(&bytes).unwrap();
-        assert_eq!(decoded.channel_id, 5);
-        assert_eq!(decoded.ack_seq, 100);
-        assert_eq!(decoded.selective_acks, vec![102, 105]);
     }
 
     #[test]
@@ -3866,50 +3552,6 @@ mod tests {
     }
 
 
-    #[test]
-    fn channel_open_flags_roundtrip() {
-        // reliable + ordered (flags = 0x03)
-        let open = ChannelOpenMsg {
-            ext: Default::default(),
-            channel_id: 7,
-            port: [0xAA; 32],
-            reliable: true,
-            ordered: true,
-        };
-        let bytes = open.to_bytes();
-        let decoded = ChannelOpenMsg::from_bytes(&bytes).unwrap();
-        assert_eq!(decoded.channel_id, 7);
-        assert!(decoded.reliable);
-        assert!(decoded.ordered);
-
-        // reliable only (flags = 0x01) — wire-compatible with old reliable=true
-        let open2 = ChannelOpenMsg {
-            ext: Default::default(),
-            channel_id: 8,
-            port: [0xBB; 32],
-            reliable: true,
-            ordered: false,
-        };
-        let bytes2 = open2.to_bytes();
-        assert_eq!(bytes2[36], 0x01);
-        let decoded2 = ChannelOpenMsg::from_bytes(&bytes2).unwrap();
-        assert!(decoded2.reliable);
-        assert!(!decoded2.ordered);
-
-        // neither (flags = 0x00)
-        let open3 = ChannelOpenMsg {
-            ext: Default::default(),
-            channel_id: 9,
-            port: [0xCC; 32],
-            reliable: false,
-            ordered: false,
-        };
-        let bytes3 = open3.to_bytes();
-        assert_eq!(bytes3[36], 0x00);
-        let decoded3 = ChannelOpenMsg::from_bytes(&bytes3).unwrap();
-        assert!(!decoded3.reliable);
-        assert!(!decoded3.ordered);
-    }
     #[test]
     fn address_ttl_is_mutable_but_previous_wire_version_is_rejected() {
         let kp = crate::identity::Keypair::generate();

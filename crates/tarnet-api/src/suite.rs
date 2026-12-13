@@ -141,12 +141,6 @@ impl Offer {
         buf.extend_from_slice(&self.kems);
     }
 
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(self.encoded_len());
-        self.encode(&mut buf);
-        buf
-    }
-
     /// Decode an offer from the front of `buf`, returning it and the rest.
     pub fn decode(buf: &[u8]) -> Result<(Offer, &[u8]), OfferError> {
         let (hashes, rest) = Self::decode_list(buf)?;
@@ -263,7 +257,8 @@ mod tests {
     #[test]
     fn offer_round_trips_and_keeps_unknown_ids() {
         let offer = Offer { hashes: vec![2, 0x7777, 1], ciphers: vec![3, 1], kems: vec![4, 0x77] };
-        let mut bytes = offer.to_bytes();
+        let mut bytes = Vec::new();
+        offer.encode(&mut bytes);
         assert_eq!(bytes, [3, 0, 2, 0x77, 0x77, 0, 1, 2, 0, 3, 0, 1, 2, 4, 0x77]);
         assert_eq!(bytes.len(), offer.encoded_len());
         bytes.push(0xEE);

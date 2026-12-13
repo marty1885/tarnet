@@ -248,7 +248,7 @@ impl WsConnector {
 #[async_trait]
 impl Discovery for WsConnector {
     fn supports_address(&self, addr: &str) -> bool {
-        addr.starts_with("ws://") || addr.starts_with("wss://")
+        is_ws_url(addr)
     }
 
     async fn accept(&self) -> Result<Box<dyn Transport>> {
@@ -264,7 +264,7 @@ impl Discovery for WsConnector {
 #[async_trait]
 impl Discovery for WsDiscovery {
     fn supports_address(&self, addr: &str) -> bool {
-        addr.starts_with("ws://") || addr.starts_with("wss://")
+        is_ws_url(addr)
     }
 
     async fn accept(&self) -> Result<Box<dyn Transport>> {
@@ -279,8 +279,12 @@ impl Discovery for WsDiscovery {
     }
 }
 
+fn is_ws_url(addr: &str) -> bool {
+    addr.starts_with("ws://") || addr.starts_with("wss://")
+}
+
 async fn ws_connect(addr: &str) -> Result<Box<dyn Transport>> {
-    if !addr.starts_with("ws://") && !addr.starts_with("wss://") {
+    if !is_ws_url(addr) {
         return Err(Error::Wire("not a WebSocket URL".into()));
     }
     let (ws, _) = tokio_tungstenite::connect_async_with_config(addr, Some(ws_config()), false)

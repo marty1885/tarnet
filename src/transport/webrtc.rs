@@ -10,7 +10,6 @@ use webrtc::api::APIBuilder;
 use webrtc::api::API;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::RTCDataChannel;
-use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
@@ -21,6 +20,8 @@ use crate::types::{Error, PeerId, Result};
 
 /// Maximum message size for WebRTC data channel transport.
 const WEBRTC_MTU: usize = 16384;
+/// Longest wait for ICE candidate gathering before the SDP is sent anyway.
+const GATHER_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// WebRTC data channel transport — implements the same `Transport` trait as TCP.
 /// Uses a reliable, ordered data channel so PeerLink handshake works unchanged.
@@ -89,13 +90,15 @@ impl Transport for WebRtcTransport {
     }
 }
 
+type Pending =
+    Arc<Mutex<HashMap<PeerId, (Arc<RTCPeerConnection>, oneshot::Sender<WebRtcTransport>)>>>;
+
 /// Manages pending WebRTC connection establishments.
 pub struct WebRtcConnector {
     api: API,
     config: RTCConfiguration,
     /// Pending connections: peer_id → (RTCPeerConnection, completion sender)
-    pending:
-        Arc<Mutex<HashMap<PeerId, (Arc<RTCPeerConnection>, oneshot::Sender<WebRtcTransport>)>>>,
+    pending: Pending,
 }
 
 impl WebRtcConnector {
@@ -139,23 +142,69 @@ impl WebRtcConnector {
         })
     }
 
-    /// Initiate a WebRTC connection to a remote peer.
-    /// Returns the SDP offer string, a receiver that yields the transport once the
-    /// data channel opens, and a receiver for trickled ICE candidates.
-    pub async fn initiate(
-        &self,
-        peer_id: PeerId,
-    ) -> Result<(
-        String,
-        oneshot::Receiver<WebRtcTransport>,
-        mpsc::UnboundedReceiver<String>,
-    )> {
-        let pc = Arc::new(
+    async fn new_pc(&self) -> Result<Arc<RTCPeerConnection>> {
+        Ok(Arc::new(
             self.api
                 .new_peer_connection(self.config.clone())
                 .await
                 .map_err(|e| Error::Protocol(format!("WebRTC new_peer_connection: {}", e)))?,
-        );
+        ))
+    }
+
+    /// Wait (bounded) for ICE gathering, then return the local description,
+    /// which now lists every gathered candidate. Signaling sends this one SDP
+    /// rather than trickling candidates, so a lost or reordered message is
+    /// repaired by resending the whole offer or answer.
+    async fn gathered_sdp(pc: &RTCPeerConnection) -> Result<String> {
+        let mut done = pc.gathering_complete_promise().await;
+        // A STUN server that never answers must not stall signaling: send
+        // what has been gathered by then (host candidates at least).
+        let _ = tokio::time::timeout(GATHER_TIMEOUT, done.recv()).await;
+        pc.local_description()
+            .await
+            .map(|d| d.sdp)
+            .ok_or_else(|| Error::Protocol("WebRTC: no local description".into()))
+    }
+
+    /// Bridge data channel messages to an mpsc, and when the channel opens
+    /// resolve the pending entry for `peer_id` with a `WebRtcTransport`.
+    fn wire_channel(
+        pending: Pending,
+        peer_id: PeerId,
+        pc: Arc<RTCPeerConnection>,
+        dc: Arc<RTCDataChannel>,
+    ) {
+        let (msg_tx, msg_rx) = mpsc::channel(256);
+        dc.on_message(Box::new(move |raw| {
+            let tx = msg_tx.clone();
+            Box::pin(async move {
+                let _ = tx.send(raw.data.to_vec()).await;
+            })
+        }));
+
+        let dc_for_open = dc.clone();
+        dc.on_open(Box::new(move || {
+            let pending = pending.clone();
+            let pc = pc.clone();
+            let dc_for_open = dc_for_open.clone();
+            Box::pin(async move {
+                let mut p = pending.lock().await;
+                if let Some((_, tx)) = p.remove(&peer_id) {
+                    let transport = WebRtcTransport::new(dc_for_open, msg_rx, pc);
+                    let _ = tx.send(transport);
+                }
+            })
+        }));
+    }
+
+    /// Initiate a WebRTC connection to a remote peer.
+    /// Returns the SDP offer (with every gathered ICE candidate) and a receiver
+    /// that yields the transport once the data channel opens.
+    pub async fn initiate(
+        &self,
+        peer_id: PeerId,
+    ) -> Result<(String, oneshot::Receiver<WebRtcTransport>)> {
+        let pc = self.new_pc().await?;
 
         // Create a reliable, ordered data channel
         let dc = pc
@@ -170,137 +219,46 @@ impl WebRtcConnector {
             .map_err(|e| Error::Protocol(format!("WebRTC create_data_channel: {}", e)))?;
 
         let (tx, rx) = oneshot::channel();
-
-        // Set up ICE candidate trickle — send candidates to a channel
-        let (ice_tx, ice_rx) = mpsc::unbounded_channel();
-        pc.on_ice_candidate(Box::new(move |candidate| {
-            let ice_tx = ice_tx.clone();
-            Box::pin(async move {
-                if let Some(c) = candidate {
-                    let json = match c.to_json() {
-                        Ok(j) => j,
-                        Err(_) => return,
-                    };
-                    let candidate_str = serde_json::to_string(&json).unwrap_or_default();
-                    let _ = ice_tx.send(candidate_str);
-                }
-            })
-        }));
-
-        // Bridge data channel messages to mpsc
-        let (msg_tx, msg_rx) = mpsc::channel(256);
-        dc.on_message(Box::new(move |raw| {
-            let tx = msg_tx.clone();
-            Box::pin(async move {
-                let _ = tx.send(raw.data.to_vec()).await;
-            })
-        }));
-
-        // When data channel opens, resolve the oneshot with the transport
-        let dc_for_open = dc.clone();
-        let pc_for_transport = pc.clone();
-        let pending = self.pending.clone();
-        let pid2 = peer_id;
-        dc.on_open(Box::new(move || {
-            let pending = pending.clone();
-            let pc_for_transport = pc_for_transport.clone();
-            let dc_for_open = dc_for_open.clone();
-            Box::pin(async move {
-                let mut p = pending.lock().await;
-                if let Some((_, tx)) = p.remove(&pid2) {
-                    let transport = WebRtcTransport::new(dc_for_open, msg_rx, pc_for_transport);
-                    let _ = tx.send(transport);
-                }
-            })
-        }));
+        Self::wire_channel(self.pending.clone(), peer_id, pc.clone(), dc);
 
         // Generate offer
         let offer = pc
             .create_offer(None)
             .await
             .map_err(|e| Error::Protocol(format!("WebRTC create_offer: {}", e)))?;
-        pc.set_local_description(offer.clone())
+        pc.set_local_description(offer)
             .await
             .map_err(|e| Error::Protocol(format!("WebRTC set_local_description: {}", e)))?;
 
-        let sdp = offer.sdp;
+        let sdp = Self::gathered_sdp(&pc).await?;
         self.pending.lock().await.insert(peer_id, (pc, tx));
 
-        Ok((sdp, rx, ice_rx))
+        Ok((sdp, rx))
     }
 
     /// Handle an incoming SDP offer from a remote peer.
-    /// Returns the SDP answer string, a receiver that yields the transport once the
-    /// data channel opens, and a receiver for trickled ICE candidates.
+    /// Returns the SDP answer (with every gathered ICE candidate) and a
+    /// receiver that yields the transport once the data channel opens.
     pub async fn handle_offer(
         &self,
         peer_id: PeerId,
         sdp_offer: &str,
-    ) -> Result<(
-        String,
-        oneshot::Receiver<WebRtcTransport>,
-        mpsc::UnboundedReceiver<String>,
-    )> {
-        let pc = Arc::new(
-            self.api
-                .new_peer_connection(self.config.clone())
-                .await
-                .map_err(|e| Error::Protocol(format!("WebRTC new_peer_connection: {}", e)))?,
-        );
+    ) -> Result<(String, oneshot::Receiver<WebRtcTransport>)> {
+        let pc = self.new_pc().await?;
 
         let (tx, rx) = oneshot::channel();
 
-        // Set up ICE candidate trickle — send candidates to a channel
-        let (ice_tx, ice_rx) = mpsc::unbounded_channel();
-        pc.on_ice_candidate(Box::new(move |candidate| {
-            let ice_tx = ice_tx.clone();
-            Box::pin(async move {
-                if let Some(c) = candidate {
-                    let json = match c.to_json() {
-                        Ok(j) => j,
-                        Err(_) => return,
-                    };
-                    let candidate_str = serde_json::to_string(&json).unwrap_or_default();
-                    let _ = ice_tx.send(candidate_str);
-                }
-            })
-        }));
-
         // Handle incoming data channel (responder side)
         let pending = self.pending.clone();
-        let pid2 = peer_id;
         let pc_clone = pc.clone();
         pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
             let pending = pending.clone();
             let pc_clone = pc_clone.clone();
             Box::pin(async move {
-                let (msg_tx, msg_rx) = mpsc::channel(256);
-                let dc_for_transport = dc.clone();
-
-                dc.on_message(Box::new(move |raw| {
-                    let tx = msg_tx.clone();
-                    Box::pin(async move {
-                        let _ = tx.send(raw.data.to_vec()).await;
-                    })
-                }));
-
-                let dc_for_open = dc_for_transport.clone();
-                dc_for_transport.on_open(Box::new(move || {
-                    let pending = pending.clone();
-                    let pc_clone = pc_clone.clone();
-                    let dc_for_open = dc_for_open.clone();
-                    Box::pin(async move {
-                        let mut p = pending.lock().await;
-                        if let Some((_, tx)) = p.remove(&pid2) {
-                            let transport = WebRtcTransport::new(dc_for_open, msg_rx, pc_clone);
-                            let _ = tx.send(transport);
-                        }
-                    })
-                }));
+                Self::wire_channel(pending, peer_id, pc_clone, dc);
             })
         }));
 
-        // Set remote description (the offer)
         let offer = RTCSessionDescription::offer(sdp_offer.to_string())
             .map_err(|e| Error::Protocol(format!("WebRTC parse offer: {}", e)))?;
         pc.set_remote_description(offer)
@@ -312,14 +270,22 @@ impl WebRtcConnector {
             .create_answer(None)
             .await
             .map_err(|e| Error::Protocol(format!("WebRTC create_answer: {}", e)))?;
-        pc.set_local_description(answer.clone())
+        pc.set_local_description(answer)
             .await
             .map_err(|e| Error::Protocol(format!("WebRTC set_local_description: {}", e)))?;
 
-        let sdp = answer.sdp;
+        let sdp = Self::gathered_sdp(&pc).await?;
         self.pending.lock().await.insert(peer_id, (pc, tx));
 
-        Ok((sdp, rx, ice_rx))
+        Ok((sdp, rx))
+    }
+
+    /// Drop and close a pending connection that will not complete.
+    pub async fn cancel(&self, peer_id: PeerId) {
+        let entry = self.pending.lock().await.remove(&peer_id);
+        if let Some((pc, _)) = entry {
+            let _ = pc.close().await;
+        }
     }
 
     /// Handle an incoming SDP answer for a pending outbound connection.
@@ -334,186 +300,6 @@ impl WebRtcConnector {
         pc.set_remote_description(answer)
             .await
             .map_err(|e| Error::Protocol(format!("WebRTC set_remote_description: {}", e)))?;
-
-        Ok(())
-    }
-
-    /// Initiate a WebRTC connection with full ICE gathering (no trickle).
-    /// Waits for all ICE candidates to be gathered before returning the SDP.
-    /// Used for out-of-band signaling (e.g., mainline DHT) where trickle isn't possible.
-    pub async fn initiate_full_ice(
-        &self,
-        peer_id: PeerId,
-    ) -> Result<(String, oneshot::Receiver<WebRtcTransport>)> {
-        let pc = Arc::new(
-            self.api
-                .new_peer_connection(self.config.clone())
-                .await
-                .map_err(|e| Error::Protocol(format!("WebRTC new_peer_connection: {}", e)))?,
-        );
-
-        let dc = pc
-            .create_data_channel(
-                "tarnet",
-                Some(RTCDataChannelInit {
-                    ordered: Some(true),
-                    ..Default::default()
-                }),
-            )
-            .await
-            .map_err(|e| Error::Protocol(format!("WebRTC create_data_channel: {}", e)))?;
-
-        let (tx, rx) = oneshot::channel();
-
-        // No trickle callback — we gather everything before returning.
-
-        let (msg_tx, msg_rx) = mpsc::channel(256);
-        dc.on_message(Box::new(move |raw| {
-            let tx = msg_tx.clone();
-            Box::pin(async move {
-                let _ = tx.send(raw.data.to_vec()).await;
-            })
-        }));
-
-        let dc_for_open = dc.clone();
-        let pc_for_transport = pc.clone();
-        let pending = self.pending.clone();
-        let pid2 = peer_id;
-        dc.on_open(Box::new(move || {
-            let pending = pending.clone();
-            let pc_for_transport = pc_for_transport.clone();
-            let dc_for_open = dc_for_open.clone();
-            Box::pin(async move {
-                let mut p = pending.lock().await;
-                if let Some((_, tx)) = p.remove(&pid2) {
-                    let transport = WebRtcTransport::new(dc_for_open, msg_rx, pc_for_transport);
-                    let _ = tx.send(transport);
-                }
-            })
-        }));
-
-        // Create offer and wait for ICE gathering to complete
-        let mut gathering_done = pc.gathering_complete_promise().await;
-        let offer = pc
-            .create_offer(None)
-            .await
-            .map_err(|e| Error::Protocol(format!("WebRTC create_offer: {}", e)))?;
-        pc.set_local_description(offer)
-            .await
-            .map_err(|e| Error::Protocol(format!("WebRTC set_local_description: {}", e)))?;
-
-        // Wait for gathering (with timeout)
-        let _ =
-            tokio::time::timeout(std::time::Duration::from_secs(10), gathering_done.recv()).await;
-
-        // Read back the local description which now includes all candidates
-        let local_desc = pc
-            .local_description()
-            .await
-            .ok_or_else(|| Error::Protocol("no local description after gathering".into()))?;
-
-        self.pending.lock().await.insert(peer_id, (pc, tx));
-        Ok((local_desc.sdp, rx))
-    }
-
-    /// Handle an incoming SDP offer with full ICE gathering (no trickle).
-    /// Used for out-of-band signaling where trickle isn't possible.
-    pub async fn handle_offer_full_ice(
-        &self,
-        peer_id: PeerId,
-        sdp_offer: &str,
-    ) -> Result<(String, oneshot::Receiver<WebRtcTransport>)> {
-        let pc = Arc::new(
-            self.api
-                .new_peer_connection(self.config.clone())
-                .await
-                .map_err(|e| Error::Protocol(format!("WebRTC new_peer_connection: {}", e)))?,
-        );
-
-        let (tx, rx) = oneshot::channel();
-
-        // No trickle callback.
-
-        let pending = self.pending.clone();
-        let pid2 = peer_id;
-        let pc_clone = pc.clone();
-        pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
-            let pending = pending.clone();
-            let pc_clone = pc_clone.clone();
-            Box::pin(async move {
-                let (msg_tx, msg_rx) = mpsc::channel(256);
-                let dc_for_transport = dc.clone();
-
-                dc.on_message(Box::new(move |raw| {
-                    let tx = msg_tx.clone();
-                    Box::pin(async move {
-                        let _ = tx.send(raw.data.to_vec()).await;
-                    })
-                }));
-
-                let dc_for_open = dc_for_transport.clone();
-                dc_for_transport.on_open(Box::new(move || {
-                    let pending = pending.clone();
-                    let pc_clone = pc_clone.clone();
-                    let dc_for_open = dc_for_open.clone();
-                    Box::pin(async move {
-                        let mut p = pending.lock().await;
-                        if let Some((_, tx)) = p.remove(&pid2) {
-                            let transport = WebRtcTransport::new(dc_for_open, msg_rx, pc_clone);
-                            let _ = tx.send(transport);
-                        }
-                    })
-                }));
-            })
-        }));
-
-        let offer = RTCSessionDescription::offer(sdp_offer.to_string())
-            .map_err(|e| Error::Protocol(format!("WebRTC parse offer: {}", e)))?;
-        pc.set_remote_description(offer)
-            .await
-            .map_err(|e| Error::Protocol(format!("WebRTC set_remote_description: {}", e)))?;
-
-        let mut gathering_done = pc.gathering_complete_promise().await;
-        let answer = pc
-            .create_answer(None)
-            .await
-            .map_err(|e| Error::Protocol(format!("WebRTC create_answer: {}", e)))?;
-        pc.set_local_description(answer)
-            .await
-            .map_err(|e| Error::Protocol(format!("WebRTC set_local_description: {}", e)))?;
-
-        let _ =
-            tokio::time::timeout(std::time::Duration::from_secs(10), gathering_done.recv()).await;
-
-        let local_desc = pc
-            .local_description()
-            .await
-            .ok_or_else(|| Error::Protocol("no local description after gathering".into()))?;
-
-        self.pending.lock().await.insert(peer_id, (pc, tx));
-        Ok((local_desc.sdp, rx))
-    }
-
-    /// Handle a trickled ICE candidate from a remote peer.
-    /// Returns Ok(()) silently if there's no pending connection (benign race).
-    pub async fn handle_ice_candidate(&self, peer_id: PeerId, candidate_json: &str) -> Result<()> {
-        let pending = self.pending.lock().await;
-        let (pc, _) = match pending.get(&peer_id) {
-            Some(entry) => entry,
-            None => {
-                log::debug!(
-                    "Ignoring stale ICE candidate from {:?} (no pending connection)",
-                    peer_id
-                );
-                return Ok(());
-            }
-        };
-
-        let candidate: RTCIceCandidateInit = serde_json::from_str(candidate_json)
-            .map_err(|e| Error::Wire(format!("invalid ICE candidate JSON: {}", e)))?;
-        pc.add_ice_candidate(candidate)
-            .await
-            .map_err(|e| Error::Protocol(format!("WebRTC add_ice_candidate: {}", e)))?;
 
         Ok(())
     }

@@ -392,17 +392,19 @@ impl Node {
         )
     }
 
-    /// Verify a PUT's record off the async workers (see [`crate::cpu`]),
-    /// charging the time it took to `charge`'s CPU budget.
-    async fn verify_put(
+    /// Run `check` (a record verification) off the async workers (see
+    /// [`crate::cpu`]), charging the time it took to `charge`'s CPU budget.
+    async fn verify_charged(
         &self,
-        put: &DhtPutMsg,
         charge: Option<PeerId>,
+        check: impl FnOnce(&crate::identity::CertStore) -> std::result::Result<VerifiedRecord, crate::dht::Rejected>
+            + Send
+            + 'static,
     ) -> std::result::Result<VerifiedRecord, crate::dht::Rejected> {
-        let (put, certs) = (put.clone(), self.certs.clone());
+        let certs = self.certs.clone();
         let (verdict, spent) = crate::cpu::offload(move || {
             let started = Instant::now();
-            (VerifiedRecord::from_put_msg(&put, &certs), started.elapsed())
+            (check(&certs), started.elapsed())
         })
         .await;
         if let Some(peer) = charge {
@@ -411,21 +413,64 @@ impl Node {
         verdict
     }
 
-    /// Verify a GET response record off the async workers, charging `charge`.
+    /// Verify a PUT's record, charging `charge`.
+    async fn verify_put(
+        &self,
+        put: &DhtPutMsg,
+        charge: Option<PeerId>,
+    ) -> std::result::Result<VerifiedRecord, crate::dht::Rejected> {
+        let put = put.clone();
+        self.verify_charged(charge, move |certs| VerifiedRecord::from_put_msg(&put, certs)).await
+    }
+
+    /// Verify a GET response record, charging `charge`.
     async fn verify_response(
         &self,
         key: DhtId,
         rec: &DhtResponseRecord,
         charge: PeerId,
     ) -> std::result::Result<VerifiedRecord, crate::dht::Rejected> {
-        let (rec, certs) = (rec.clone(), self.certs.clone());
-        let (verdict, spent) = crate::cpu::offload(move || {
-            let started = Instant::now();
-            (VerifiedRecord::from_response_record(key, &rec, &certs), started.elapsed())
-        })
-        .await;
-        self.dht_verify.charge(charge, spent);
-        verdict
+        let rec = rec.clone();
+        self.verify_charged(Some(charge), move |certs| VerifiedRecord::from_response_record(key, &rec, certs))
+            .await
+    }
+
+    /// Verify through `verify` and hand the record to `consume`. A record
+    /// whose signer's certificate we lack (`Rejected::NeedCert`) is retried
+    /// after fetching the certificate from `from`, off this task and holding
+    /// a certificate slot rather than a check slot meanwhile; the same
+    /// `verify` runs again. Any other rejection goes to `on_reject`.
+    async fn verify_fetching_cert<V, VFut, C, CFut>(
+        self: &Arc<Self>,
+        from: PeerId,
+        verify: V,
+        consume: C,
+        on_reject: impl FnOnce(crate::dht::Rejected),
+    ) where
+        V: Fn(Arc<Node>) -> VFut + Send + 'static,
+        VFut: std::future::Future<Output = std::result::Result<VerifiedRecord, crate::dht::Rejected>> + Send + 'static,
+        C: FnOnce(Arc<Node>, VerifiedRecord) -> CFut + Send + 'static,
+        CFut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        match verify(self.clone()).await {
+            Ok(record) => consume(self.clone(), record).await,
+            Err(crate::dht::Rejected::NeedCert(r)) => {
+                if let Some(permit) = self.reserve_cert_verification(from) {
+                    let node = self.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if !node.fetch_cert(r, Some(from)).await {
+                            log::debug!("DHT record from {:?}: signer's certificate not found, dropping", from);
+                            return;
+                        }
+                        if let Ok(record) = verify(node.clone()).await {
+                            consume(node, record).await;
+                        }
+                    });
+                }
+            }
+            Err(reason) => on_reject(reason),
+        }
     }
 
     /// Run `job`, which checks records `from` sent, off `from`'s control
@@ -436,7 +481,7 @@ impl Node {
         F: FnOnce(Arc<Node>) -> Fut,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
-        let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) else {
+        let Some(node) = self.upgrade_self() else {
             log::debug!("DHT records from {:?} not checked: node not running", from);
             return;
         };
@@ -454,36 +499,21 @@ impl Node {
     /// The end of a PUT walk: verify the record (fetching its signer's
     /// certificate from `from` if needed), store it, and tell watchers.
     async fn ingest_put(self: Arc<Self>, put: DhtPutMsg, from: PeerId) {
-        let record = match self.verify_put(&put, Some(from)).await {
-            Ok(verified) => verified,
-            Err(crate::dht::Rejected::NeedCert(r)) => {
-                // Fetch the certificate from the sender, holding a
-                // certificate slot rather than a check slot meanwhile.
-                if let Some(permit) = self.reserve_cert_verification(from) {
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        if !self.fetch_cert(r, Some(from)).await {
-                            log::debug!("DHT PUT from {:?}: signer's certificate not found, dropping", from);
-                            return;
-                        }
-                        if let Ok(record) = self.verify_put(&put, Some(from)).await {
-                            self.dht_store.lock().await.put_record(record.clone(), RecordSource::Peer(from));
-                            self.dht_put_seen(&put, Some(record), Some(&from)).await;
-                        }
-                    });
-                }
-                return;
-            }
-            Err(reason) => {
-                log::warn!("DHT PUT from {:?}: {}, dropping", from, reason);
-                return;
-            }
-        };
-        self.dht_store
-            .lock()
-            .await
-            .put_record(record.clone(), RecordSource::Peer(from));
-        self.dht_put_seen(&put, Some(record), Some(&from)).await;
+        let put = Arc::new(put);
+        let (verify_put, consume_put) = (put.clone(), put);
+        self.verify_fetching_cert(
+            from,
+            move |node| {
+                let put = verify_put.clone();
+                async move { node.verify_put(&put, Some(from)).await }
+            },
+            move |node, record| async move {
+                node.dht_store.lock().await.put_record(record.clone(), RecordSource::Peer(from));
+                node.dht_put_seen(&consume_put, Some(record), Some(&from)).await;
+            },
+            |reason| log::warn!("DHT PUT from {:?}: {}, dropping", from, reason),
+        )
+        .await;
     }
 
     // ── Walk handlers ──
@@ -678,29 +708,21 @@ impl Node {
         };
         let resp_key = DhtId(resp.key);
         self.spawn_dht_verification(from, move |node| async move {
-            for rec in &resp.records {
-                match node.verify_response(resp_key, rec, from).await {
-                    Ok(verified) => {
+            for rec in resp.records {
+                let rec = Arc::new(rec);
+                let tx = tx.clone();
+                node.verify_fetching_cert(
+                    from,
+                    move |node| {
+                        let rec = rec.clone();
+                        async move { node.verify_response(resp_key, &rec, from).await }
+                    },
+                    move |_, verified| async move {
                         let _ = tx.try_send(verified);
-                    }
-                    Err(crate::dht::Rejected::NeedCert(r)) => {
-                        let (rec, tx) = (rec.clone(), tx.clone());
-                        if let Some(permit) = node.reserve_cert_verification(from) {
-                            let node = node.clone();
-                            tokio::spawn(async move {
-                                let _permit = permit;
-                                if node.fetch_cert(r, Some(from)).await {
-                                    if let Ok(verified) = node.verify_response(resp_key, &rec, from).await {
-                                        let _ = tx.try_send(verified);
-                                    }
-                                }
-                            });
-                        }
-                    }
-                    Err(reason) => {
-                        log::warn!("DhtGetResponse from {:?}: {}, dropping record", from, reason);
-                    }
-                }
+                    },
+                    |reason| log::warn!("DhtGetResponse from {:?}: {}, dropping record", from, reason),
+                )
+                .await;
             }
         });
         Ok(())
@@ -774,25 +796,18 @@ impl Node {
             .get(&notify.put.key)
             .is_some_and(|w| w.live() && w.owns(&notify.query_token, &from));
         if ours {
-            let put = notify.put;
+            let put = Arc::new(notify.put);
             self.spawn_dht_verification(from, move |node| async move {
-                match node.verify_put(&put, Some(from)).await {
-                    Ok(record) => node.tell_app(record).await,
-                    Err(crate::dht::Rejected::NeedCert(r)) => {
-                        if let Some(permit) = node.reserve_cert_verification(from) {
-                            let node = node.clone();
-                            tokio::spawn(async move {
-                                let _permit = permit;
-                                if node.fetch_cert(r, Some(from)).await {
-                                    if let Ok(record) = node.verify_put(&put, Some(from)).await {
-                                        node.tell_app(record).await;
-                                    }
-                                }
-                            });
-                        }
-                    }
-                    Err(reason) => log::warn!("DhtWatchNotify from {:?}: {}, dropping", from, reason),
-                }
+                node.verify_fetching_cert(
+                    from,
+                    move |node| {
+                        let put = put.clone();
+                        async move { node.verify_put(&put, Some(from)).await }
+                    },
+                    |node, record| async move { node.tell_app(record).await },
+                    |reason| log::warn!("DhtWatchNotify from {:?}: {}, dropping", from, reason),
+                )
+                .await;
             });
             return Ok(());
         }
@@ -954,12 +969,6 @@ impl Node {
             .collect()
     }
 
-    /// Next monotonic sequence for signed-content / signed-at-key records,
-    /// persisted so it survives restart.
-    async fn next_signed_content_sequence(&self) -> u64 {
-        self.next_signed_content_sequence_above(0).await
-    }
-
     /// Next publication sequence for records owned by identity `owner`,
     /// above `floor`: the persisted node-wide counter, except for a
     /// throwaway identity, whose counter lives in memory.
@@ -973,7 +982,8 @@ impl Node {
         self.next_signed_content_sequence_above(floor).await
     }
 
-    /// Next signed-content sequence, and above `floor` (persisted like any).
+    /// Next signed-content / signed-at-key sequence above `floor`, persisted
+    /// so it survives restart.
     async fn next_signed_content_sequence_above(&self, floor: u64) -> u64 {
         let mut seq = self.signed_content_sequence.lock().await;
         // Never below wall-clock seconds (see `next_hello_sequence`).
@@ -1081,7 +1091,7 @@ impl Node {
     /// TNS/pool self-authenticating bundle signs over it) take it here and pass
     /// it back into [`dht_put_signed_at_key`], so both layers agree on it.
     pub async fn next_dht_sequence(&self) -> u64 {
-        self.next_signed_content_sequence().await
+        self.next_signed_content_sequence_above(0).await
     }
 
     /// Store signed content at an arbitrary DHT key (not content-addressed).
@@ -1195,11 +1205,7 @@ impl Node {
         records: Option<Vec<u8>>,
     ) -> Option<Option<Vec<u8>>> {
         let mut map = self.zone_published.lock().await;
-        if !map.contains_key(zone_sid) {
-            let loaded = self.published_labels(zone_sid).await;
-            map.insert(*zone_sid, loaded);
-        }
-        let entry = map.get_mut(zone_sid).expect("loaded above");
+        let entry = self.zone_working_set(&mut map, zone_sid).await;
         let previous = match records {
             Some(blob) => entry.insert(label.to_string(), blob),
             None => {
@@ -1274,23 +1280,8 @@ impl Node {
         zone_sid: &tarnet_api::types::ServiceId,
     ) -> (std::collections::BTreeMap<String, Vec<u8>>, u64) {
         let mut map = self.zone_published.lock().await;
-        if !map.contains_key(zone_sid) {
-            let loaded = self.published_labels(zone_sid).await;
-            map.insert(*zone_sid, loaded);
-        }
-        let snapshot = map[zone_sid].clone();
-        let held = self
-            .dht_held(&crate::dht::zone_key(zone_sid))
-            .await
-            .iter()
-            .filter(|r| {
-                r.record_type == RecordType::ZoneKey
-                    && tarnet_api::types::ServiceId::from_signing_pubkey(&r.signer_pubkey) == *zone_sid
-            })
-            .map(|r| r.sequence)
-            .max()
-            .unwrap_or(0);
-        let sequence = self.sequence_for(zone_sid, held).await;
+        let snapshot = self.zone_working_set(&mut map, zone_sid).await.clone();
+        let sequence = self.sequence_for(zone_sid, self.held_zone_sequence(zone_sid).await).await;
         (snapshot, sequence)
     }
 
@@ -1301,11 +1292,7 @@ impl Node {
         label: &str,
     ) -> Option<Vec<u8>> {
         let mut map = self.zone_published.lock().await;
-        if !map.contains_key(zone_sid) {
-            let loaded = self.published_labels(zone_sid).await;
-            map.insert(*zone_sid, loaded);
-        }
-        map[zone_sid].get(label).cloned()
+        self.zone_working_set(&mut map, zone_sid).await.get(label).cloned()
     }
 
     /// Snapshot one label and allocate its publication sequence under the same lock.
@@ -1315,25 +1302,37 @@ impl Node {
         label: &str,
     ) -> (Option<Vec<u8>>, u64) {
         let mut map = self.zone_published.lock().await;
+        let snapshot = self.zone_working_set(&mut map, zone_sid).await.get(label).cloned();
+        let sequence = self.sequence_for(zone_sid, self.held_zone_sequence(zone_sid).await).await;
+        (snapshot, sequence)
+    }
+
+    /// `zone_sid`'s working set in `map` (the locked `zone_published`),
+    /// loaded from the published local labels if not yet held.
+    async fn zone_working_set<'a>(
+        &self,
+        map: &'a mut HashMap<tarnet_api::types::ServiceId, std::collections::BTreeMap<String, Vec<u8>>>,
+        zone_sid: &tarnet_api::types::ServiceId,
+    ) -> &'a mut std::collections::BTreeMap<String, Vec<u8>> {
         if !map.contains_key(zone_sid) {
             let loaded = self.published_labels(zone_sid).await;
             map.insert(*zone_sid, loaded);
         }
-        let snapshot = map[zone_sid].get(label).cloned();
-        let held = self
-            .dht_held(&crate::dht::zone_key(zone_sid))
+        map.get_mut(zone_sid).expect("loaded above")
+    }
+
+    /// The highest sequence of the zone's key descriptor held here, 0 if none.
+    async fn held_zone_sequence(&self, zone_sid: &tarnet_api::types::ServiceId) -> u64 {
+        self.dht_held(&crate::dht::zone_key(zone_sid))
             .await
             .iter()
             .filter(|r| {
                 r.record_type == RecordType::ZoneKey
-                    && tarnet_api::types::ServiceId::from_signing_pubkey(&r.signer_pubkey)
-                        == *zone_sid
+                    && tarnet_api::types::ServiceId::from_signing_pubkey(&r.signer_pubkey) == *zone_sid
             })
             .map(|r| r.sequence)
             .max()
-            .unwrap_or(0);
-        let sequence = self.sequence_for(zone_sid, held).await;
-        (snapshot, sequence)
+            .unwrap_or(0)
     }
 
     /// The zone's local labels marked published, as a working set.
@@ -1582,9 +1581,7 @@ impl Node {
     /// Whether the link to any of `hops` is slowly receiving a large
     /// message.
     pub(crate) async fn dht_receiving_slowly(&self, hops: &[PeerId]) -> bool {
-        let links = self.links.lock().await;
-        hops.iter()
-            .any(|hop| links.receiving_slowly(hop, SLOW_REPLY_MIN_AGE, SLOW_REPLY_WINDOW))
+        self.dht_walker.receiving_slowly(hops).await
     }
 
     /// The records held here at `key` (placed here by walks, or our own),

@@ -3,42 +3,21 @@ use crate::types::{Error, PeerId, Result};
 /// Prefix for mainline DHT bootstrap addresses.
 pub const MAINLINE_PREFIX: &str = "mainline:";
 
-/// Decode a hex string into a fixed-size byte array.
-fn decode_hex<const N: usize>(hex_str: &str) -> Result<[u8; N]> {
-    if hex_str.len() != N * 2 {
-        return Err(Error::Wire(format!(
-            "expected {} hex chars, got {}",
-            N * 2,
-            hex_str.len()
-        )));
-    }
-    let mut bytes = [0u8; N];
-    for i in 0..N {
-        bytes[i] = u8::from_str_radix(&hex_str[i * 2..i * 2 + 2], 16)
-            .map_err(|e| Error::Wire(format!("invalid hex: {}", e)))?;
-    }
-    Ok(bytes)
-}
-
 /// Parse a `mainline:<hex-peer-id>` bootstrap address.
 /// Returns the target PeerId.
 pub fn parse_mainline_addr(addr: &str) -> Result<PeerId> {
     let hex_str = addr
         .strip_prefix(MAINLINE_PREFIX)
         .ok_or_else(|| Error::Wire("not a mainline address".into()))?;
-    let bytes = decode_hex::<32>(hex_str)
-        .map_err(|_| Error::Wire(format!("invalid hex in mainline address")))?;
+    let bytes: [u8; 32] = tarnet_api::hex_decode(hex_str)
+        .and_then(|v| v.try_into().ok())
+        .ok_or_else(|| Error::Wire("invalid hex in mainline address".into()))?;
     Ok(PeerId(bytes))
 }
 
 /// Format a mainline bootstrap address string for a given PeerId.
 pub fn format_mainline_addr(peer_id: &PeerId) -> String {
-    let hex: String = peer_id
-        .as_bytes()
-        .iter()
-        .map(|b| format!("{:02x}", b))
-        .collect();
-    format!("{}{}", MAINLINE_PREFIX, hex)
+    format!("{}{}", MAINLINE_PREFIX, tarnet_api::hex(peer_id.as_bytes()))
 }
 
 /// Derive a 20-byte mainline DHT info_hash from a tarnet PeerId.

@@ -61,13 +61,11 @@ pub(crate) fn classify(msg: &[u8]) -> (Class, Option<u64>) {
         HandshakeHello | HandshakeAuth | HandshakeConfirm | HandshakeRetry | Rekey | Keepalive
         | RouteUpdate | RouteDigest | RouteRequest => (Class::Control, None),
         CircuitCreate | CircuitCreated | CircuitDestroy | TunnelKeyExchange
-        | TunnelKeyResponse | ChannelOpen | ChannelClose => (Class::CircuitControl, None),
+        | TunnelKeyResponse => (Class::CircuitControl, None),
         // Someone is waiting on a first contact.
         DirLookup | DirResult | RouteSearch | RouteSearchFound => (Class::CircuitControl, None),
         // Keyed by circuit id.
         CircuitRelay => (Class::Data, flow_of(4)),
-        // Keyed by channel id.
-        ChannelData | ChannelAck => (Class::Data, flow_of(4)),
         // Keyed by the origin's first bytes.
         Data | EncryptedData => (Class::Data, flow_of(6)),
         // Interactive lookups share the bounded, fair data queue. Keep one

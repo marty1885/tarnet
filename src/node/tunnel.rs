@@ -291,10 +291,9 @@ impl Node {
                 drop(tt);
 
                 match plaintext.split_first() {
-                    Some((&crate::tunnel::PAYLOAD_CHANNEL, body)) => match WireMessage::decode(body) {
-                        Ok(inner_msg) => self.handle_channel_message(remote, inner_msg).await?,
-                        Err(e) => log::debug!("Undecodable channel message from {:?}: {}", remote, e),
-                    },
+                    Some((&crate::tunnel::PAYLOAD_SIGNAL, body)) => {
+                        self.handle_webrtc_signal(remote, body).await;
+                    }
                     Some((&crate::tunnel::PAYLOAD_APP, body)) => {
                         let _ = self.app_tx.send((remote, body.to_vec())).await;
                     }
@@ -330,104 +329,6 @@ impl Node {
             .ok_or(Error::NotFound)?;
         self.send_to_peer(&next_hop, &msg.to_wire_encrypted().encode())
             .await
-    }
-
-    async fn handle_channel_message(&self, from: PeerId, msg: WireMessage) -> Result<()> {
-        let mut channels = self.channel_state.channels.lock().await;
-        match msg.msg_type {
-            MessageType::ChannelOpen => {
-                let open = ChannelOpenMsg::from_bytes(&msg.payload)?;
-                let handle = match channels.accept(from, open.channel_id, open.port, open.reliable, open.ordered) {
-                    Ok(h) => h,
-                    // The opener resends until it hears from us.
-                    Err(crate::channel::ChannelRefused::Duplicate) => return Ok(()),
-                    Err(crate::channel::ChannelRefused::Full) => {
-                        log::debug!("Refusing channel {} from {:?}: too many open", open.channel_id, from);
-                        return Ok(());
-                    }
-                };
-                drop(channels);
-                log::debug!("Channel {} opened from {:?}", open.channel_id, from);
-
-                // Check if a port listener is registered for this port
-                let listeners = self.channel_state.port_listeners.lock().await;
-                if let Some(listener_tx) = listeners.get(&open.port) {
-                    let (data_tx, data_rx) = mpsc::unbounded_channel();
-                    self.channel_state
-                        .data_handlers
-                        .lock()
-                        .await
-                        .insert(handle, data_tx);
-                    let _ = listener_tx.send((from, handle, data_rx));
-                }
-            }
-            MessageType::ChannelData => {
-                let data = ChannelDataMsg::from_bytes(&msg.payload)?;
-                let Some(handle) = channels.resolve(&from, data.channel_id) else {
-                    return Ok(());
-                };
-                let Some((_, ch)) = channels.get_mut(handle) else {
-                    return Ok(());
-                };
-                ch.confirm_open();
-                let delivered = ch.receive_data(data.sequence, data.data);
-                let ack_bytes = ch.generate_ack().map(|(ack_seq, selective)| {
-                    ChannelAckMsg {
-                        channel_id: data.channel_id,
-                        ack_seq,
-                        selective_acks: selective,
-                        ext: Default::default(),
-                    }
-                    .to_wire()
-                    .encode()
-                });
-                drop(channels);
-                // A channel with a data handler delivers there, else to the app.
-                let handler = self.channel_state.data_handlers.lock().await.get(&handle).cloned();
-                match handler {
-                    Some(handler_tx) => {
-                        for payload in delivered {
-                            let _ = handler_tx.send(payload);
-                        }
-                    }
-                    None => {
-                        for payload in delivered {
-                            let _ = self.app_tx.send((from, payload)).await;
-                        }
-                    }
-                }
-                if let Some(inner) = ack_bytes {
-                    let _ = self.send_tunnel_channel(&from, &inner).await;
-                }
-            }
-            MessageType::ChannelAck => {
-                let ack = ChannelAckMsg::from_bytes(&msg.payload)?;
-                let Some(handle) = channels.resolve(&from, ack.channel_id) else {
-                    return Ok(());
-                };
-                if let Some((_, ch)) = channels.get_mut(handle) {
-                    ch.confirm_open();
-                    ch.process_ack(ack.ack_seq, &ack.selective_acks);
-                    // A SACK-revealed hole is due now; wake the retransmit task
-                    // rather than letting it sleep to the old deadline.
-                    if ch.has_fast_retransmit() {
-                        self.channel_state.retransmit_notify.notify_one();
-                    }
-                }
-            }
-            MessageType::ChannelClose => {
-                let close = ChannelCloseMsg::from_bytes(&msg.payload)?;
-                let Some(handle) = channels.resolve(&from, close.channel_id) else {
-                    return Ok(());
-                };
-                channels.remove(handle);
-                drop(channels);
-                self.channel_state.data_handlers.lock().await.remove(&handle);
-                log::debug!("Channel {} closed by {:?}", close.channel_id, from);
-            }
-            _ => {}
-        }
-        Ok(())
     }
 
     pub(super) async fn handle_data(&self, from: PeerId, payload: &[u8]) -> Result<()> {
@@ -695,12 +596,7 @@ impl Node {
         self.send_tunnel_payload(dest, crate::tunnel::PAYLOAD_APP, data).await
     }
 
-    /// Send a wire-framed channel message over the tunnel to `dest`.
-    async fn send_tunnel_channel(&self, dest: &PeerId, msg: &[u8]) -> Result<()> {
-        self.send_tunnel_payload(dest, crate::tunnel::PAYLOAD_CHANNEL, msg).await
-    }
-
-    async fn send_tunnel_payload(&self, dest: &PeerId, kind: u8, body: &[u8]) -> Result<()> {
+    pub(super) async fn send_tunnel_payload(&self, dest: &PeerId, kind: u8, body: &[u8]) -> Result<()> {
         let mut tt = self.tunnel_table.lock().await;
         let tunnel = tt
             .get_mut(dest)
@@ -719,121 +615,5 @@ impl Node {
         };
         self.route_message(dest, &hints, &msg.to_wire_encrypted().encode())
             .await
-    }
-
-    // ── Channel-based reliable data exchange ──
-
-    /// Open a reliable channel to a peer over an established tunnel.
-    /// Returns the channel_id for use with `channel_send`.
-    /// The remote side will receive data via `take_app_receiver`.
-    pub async fn channel_open(
-        &self,
-        dest: &PeerId,
-        port_name: &str,
-        reliable: bool,
-        ordered: bool,
-    ) -> Result<u32> {
-        self.channel_open_port(dest, crate::wire::hash_port_name(port_name), reliable, ordered)
-            .await
-    }
-
-    /// Open a channel using a pre-computed 32-byte port hash.
-    pub async fn channel_open_port(
-        &self,
-        dest: &PeerId,
-        port: [u8; 32],
-        reliable: bool,
-        ordered: bool,
-    ) -> Result<u32> {
-        let channel_id = self
-            .channel_state
-            .channels
-            .lock()
-            .await
-            .open_local(*dest, port, reliable, ordered);
-        let open = ChannelOpenMsg {
-            ext: Default::default(),
-            channel_id,
-            port,
-            reliable,
-            ordered,
-        };
-        self.send_tunnel_channel(dest, &open.to_wire().encode()).await?;
-        Ok(channel_id)
-    }
-
-    /// Open a reliable channel and return a receiver for incoming data on it.
-    /// Used for internal protocols (e.g., WebRTC signaling) that need bidirectional
-    /// communication on a channel without going through app_tx.
-    pub async fn channel_open_with_handler(
-        &self,
-        dest: &PeerId,
-        port_name: &str,
-        reliable: bool,
-        ordered: bool,
-    ) -> Result<(u32, mpsc::UnboundedReceiver<Vec<u8>>)> {
-        let channel_id = self
-            .channel_open(dest, port_name, reliable, ordered)
-            .await?;
-        let (data_tx, data_rx) = mpsc::unbounded_channel();
-        self.channel_state
-            .data_handlers
-            .lock()
-            .await
-            .insert(channel_id, data_tx);
-        Ok((channel_id, data_rx))
-    }
-
-    /// Like `channel_open_with_handler` but takes a pre-computed port hash.
-    pub async fn channel_open_with_handler_port(
-        &self,
-        dest: &PeerId,
-        port: [u8; 32],
-        reliable: bool,
-        ordered: bool,
-    ) -> Result<(u32, mpsc::UnboundedReceiver<Vec<u8>>)> {
-        let channel_id = self
-            .channel_open_port(dest, port, reliable, ordered)
-            .await?;
-        let (data_tx, data_rx) = mpsc::unbounded_channel();
-        self.channel_state
-            .data_handlers
-            .lock()
-            .await
-            .insert(channel_id, data_tx);
-        Ok((channel_id, data_rx))
-    }
-
-    /// Send data through a reliable channel.  The channel handles
-    /// sequencing, ACKs, and retransmission automatically.
-    pub async fn channel_send(&self, channel_id: u32, data: &[u8]) -> Result<()> {
-        let (dest, reliable, msgs) = self
-            .channel_state
-            .channels
-            .lock()
-            .await
-            .prepare_send(channel_id, data)
-            .ok_or_else(|| Error::Protocol(format!("no channel {}", channel_id)))?;
-        if reliable {
-            self.channel_state.retransmit_notify.notify_one();
-        }
-        for inner in msgs {
-            self.send_tunnel_channel(&dest, &inner).await?;
-        }
-        Ok(())
-    }
-
-    /// Close a channel.
-    pub async fn channel_close(&self, channel_id: u32) -> Result<()> {
-        let (dest, ch) = self
-            .channel_state
-            .channels
-            .lock()
-            .await
-            .remove(channel_id)
-            .ok_or_else(|| Error::Protocol(format!("no channel {}", channel_id)))?;
-        self.channel_state.data_handlers.lock().await.remove(&channel_id);
-        let close = ChannelCloseMsg::new(ch.channel_id);
-        self.send_tunnel_channel(&dest, &close.to_wire().encode()).await
     }
 }

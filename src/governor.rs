@@ -106,8 +106,6 @@ pub fn message_cost(mt: MessageType, payload: &[u8]) -> Cost {
             bytes: payload.len(),
         },
         M::TunnelKeyExchange | M::TunnelKeyResponse => Cost::Charge(&[R::TunnelKex]),
-        // Only valid inside tunnels; dropped if they arrive on a link.
-        M::ChannelOpen | M::ChannelData | M::ChannelAck | M::ChannelClose => Cost::Free,
         // Forwarding, bounded by link bandwidth. A key exchange carried
         // inside a Data message is re-evaluated as one by its handler.
         M::Data | M::EncryptedData => Cost::Free,
@@ -234,10 +232,6 @@ impl Pressure {
             (circuit_count as f64 / circuit_capacity as f64).min(1.0)
         };
         Self { level }
-    }
-
-    pub fn is_critical(&self) -> bool {
-        self.level >= 0.95
     }
 }
 
@@ -627,10 +621,9 @@ mod tests {
     fn pressure_computation() {
         let p = Pressure::compute(7500, 10_000);
         assert!((p.level - 0.75).abs() < 0.001);
-        assert!(!p.is_critical());
 
         let p = Pressure::compute(9600, 10_000);
-        assert!(p.is_critical());
+        assert!(p.level > 0.95);
 
         let p = Pressure::compute(0, 0);
         assert!((p.level - 0.0).abs() < 0.001);

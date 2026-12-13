@@ -103,10 +103,7 @@ impl Node {
                 (first_hop, cid, cells, circuit.layers.len())
             };
             let bytes = cells.len() * CELL_SIZE;
-            for cell in &cells {
-                self.send_to_peer_critical(&first_hop, &encode_circuit_relay_cell(cid, cell))
-                    .await?;
-            }
+            self.send_circuit_cells(&first_hop, cid, &cells, sender::Queue::Critical).await?;
             // The answer is about as large as the request.
             let wait = self.extend_step_timeout(first_hop, layers, 2 * bytes).await;
             let Ok(Ok(answer)) = tokio::time::timeout(wait, rx).await else {
@@ -228,10 +225,6 @@ impl Node {
                 data: answer,
             })?
         };
-        for cell in &cells {
-            self.send_to_peer_critical(&first_hop, &encode_circuit_relay_cell(cid, cell))
-                .await?;
-        }
-        Ok(())
+        self.send_circuit_cells(&first_hop, cid, &cells, sender::Queue::Critical).await
     }
 }

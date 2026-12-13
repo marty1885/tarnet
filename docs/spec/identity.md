@@ -633,12 +633,13 @@ The structure is unchanged ([routing](routing.md), "Onion circuits").
 
     | Kind | Name | Body |
     |---|---|---|
-    | 0 | channel | a wire-framed channel message (`ChannelOpen`, `ChannelData`, `ChannelAck`, `ChannelClose`, see [routing](routing.md), "Message type registry") |
+    | 0 | reserved | carried tunnel channels before v13; never reassigned |
     | 1 | app | raw application data |
     | 2 | confirm | empty: the initiator's first frame after a key exchange, proving it holds the new keys |
+    | 3 | signal | WebRTC signaling, see [routing](routing.md), "WebRTC signaling" |
 
-    A kind a node doesn't know is dropped, so app data can't be read as a
-    channel message, nor a later channel message as app data. The frame
+    A kind a node doesn't know is dropped, so app data can't be read as
+    signaling, nor a later kind as app data. The frame
     travels as the `data` of an `EncryptedData` message ([routing](routing.md),
     "Wire format").
 

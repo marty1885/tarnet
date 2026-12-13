@@ -306,14 +306,20 @@ fn xor8(a: &mut [u8; 8], b: &[u8; 8]) {
 
 // ── Policy ──────────────────────────────────────────────────────────────────
 
-/// Ranking of every hash this build trusts, best first (wire v13).
-pub const DEFAULT_HASHES: &[HashId] = &[HashId::Blake3, HashId::Shake256];
-/// Ranking of every cipher this build trusts, best first (wire v13).
-pub const DEFAULT_CIPHERS: &[CipherId] = &[CipherId::ChaCha, CipherId::Aes, CipherId::Serpent];
-/// Ranking of every KEM this build trusts, best first (wire v13).
-/// HQC is accepted, not preferred: a lattice break is then a `refuse`
-/// setting, not new code.
-pub const DEFAULT_KEMS: &[KemAlgo] = &[KemAlgo::MlKem1024P521, KemAlgo::Hqc256P521];
+/// A ranking must be non-empty, at most [`MAX_OFFER`] long, and without
+/// repeats.
+fn check_ranking<T: PartialEq>(list: &[T], what: &str, plural: &str) -> Result<(), String> {
+    if list.is_empty() {
+        return Err(format!("no {what} left to use"));
+    }
+    if list.len() > MAX_OFFER {
+        return Err(format!("more than {MAX_OFFER} {plural}"));
+    }
+    if list.iter().enumerate().any(|(i, x)| list[..i].contains(x)) {
+        return Err(format!("a {what} is listed twice"));
+    }
+    Ok(())
+}
 
 /// The local policy: the entries this node trusts, best first. The first of
 /// each list is preferred, the rest accepted; anything absent is refused.
@@ -324,12 +330,15 @@ pub struct SuitePolicy {
     kems: Vec<KemAlgo>,
 }
 
+/// Every registry entry this build trusts, in the registry's order (best
+/// first). HQC is accepted, not preferred: a lattice break is then a
+/// `refuse` setting, not new code.
 impl Default for SuitePolicy {
     fn default() -> Self {
         Self {
-            hashes: DEFAULT_HASHES.to_vec(),
-            ciphers: DEFAULT_CIPHERS.to_vec(),
-            kems: DEFAULT_KEMS.to_vec(),
+            hashes: HashId::ALL.to_vec(),
+            ciphers: CipherId::ALL.to_vec(),
+            kems: KemAlgo::ALL.to_vec(),
         }
     }
 }
@@ -338,31 +347,14 @@ impl SuitePolicy {
     /// A policy with its own ranking. Lists must be non-empty, without
     /// repeats, and at most [`MAX_OFFER`] long.
     pub fn ranked(hashes: Vec<HashId>, ciphers: Vec<CipherId>) -> Result<Self, String> {
-        fn check<T: PartialEq>(list: &[T], what: &str) -> Result<(), String> {
-            if list.is_empty() {
-                return Err(format!("no {what} left to use"));
-            }
-            if list.len() > MAX_OFFER {
-                return Err(format!("more than {MAX_OFFER} {what}es"));
-            }
-            if list.iter().enumerate().any(|(i, x)| list[..i].contains(x)) {
-                return Err(format!("a {what} is listed twice"));
-            }
-            Ok(())
-        }
-        check(&hashes, "hash")?;
-        check(&ciphers, "cipher")?;
-        Ok(Self { hashes, ciphers, kems: DEFAULT_KEMS.to_vec() })
+        check_ranking(&hashes, "hash", "hashes")?;
+        check_ranking(&ciphers, "cipher", "ciphers")?;
+        Ok(Self { hashes, ciphers, kems: KemAlgo::ALL.to_vec() })
     }
 
     /// This policy with its own KEM ranking (same rules as [`Self::ranked`]).
     pub fn with_kems(mut self, kems: Vec<KemAlgo>) -> Result<Self, String> {
-        if kems.is_empty() {
-            return Err("no KEM left to use".into());
-        }
-        if kems.len() > MAX_OFFER || kems.iter().enumerate().any(|(i, x)| kems[..i].contains(x)) {
-            return Err("KEM list too long or repeating".into());
-        }
+        check_ranking(&kems, "KEM", "KEMs")?;
         self.kems = kems;
         Ok(self)
     }
@@ -450,12 +442,6 @@ impl SuitePolicy {
         let hash = HashId::from_u16(hash).filter(|h| self.hashes.contains(h))?;
         let cipher = CipherId::from_u16(cipher).filter(|c| self.ciphers.contains(c))?;
         Some(Choice { hash, cipher })
-    }
-
-    /// Whether a choice an offerer received is one it may accept: within its
-    /// own offer (so not refused).
-    pub fn accepts(&self, choice: &Choice) -> bool {
-        self.hashes.contains(&choice.hash) && self.ciphers.contains(&choice.cipher)
     }
 }
 

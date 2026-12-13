@@ -95,22 +95,6 @@ impl Node {
             .map_or(1, |id| id.outbound_hops.max(1) as usize)
     }
 
-    /// Seal a relay message to a circuit's last hop and send it.
-    async fn send_on_circuit(&self, circuit_id: u32, message: &RelayCell) -> Result<()> {
-        let (first_hop, cid, cells) = {
-            let mut circuits = self.circuits.outbound.lock().await;
-            let circuit = circuits
-                .get_mut(&circuit_id)
-                .ok_or_else(|| Error::Protocol("circuit disappeared".into()))?;
-            circuit.send_relay_message(message)?
-        };
-        for cell in &cells {
-            self.send_to_peer_critical(&first_hop, &encode_circuit_relay_cell(cid, cell))
-                .await?;
-        }
-        Ok(())
-    }
-
     /// Connect to a hidden service through one of its intro points. `hops` is
     /// the client's hop count to the intro and rendezvous points. A
     /// rendezvous point that doesn't work out (for instance the service's own
@@ -221,6 +205,7 @@ impl Node {
                 stream_id: 0,
                 data: build_rendezvous_establish_payload(&cookie),
             },
+            sender::Queue::Critical,
         )
         .await?;
 
@@ -292,6 +277,7 @@ impl Node {
                         stream_id: 0,
                         data: build_introduce_cell(&service_id, &tarnet_api::ext::Ext::new(), suite, &sealed),
                     },
+                    sender::Queue::Critical,
                 )
                 .await?;
                 tokio::time::timeout(Duration::from_secs(10), ack_rx)
@@ -739,7 +725,7 @@ impl Node {
             .lock()
             .await
             .insert(circuit_id, tx);
-        self.send_on_circuit(circuit_id, &register).await?;
+        self.send_on_circuit(circuit_id, &register, sender::Queue::Critical).await?;
         tokio::time::timeout(Duration::from_secs(10), rx)
             .await
             .map_err(|_| Error::Protocol("IntroRegister timeout".into()))?
@@ -1183,14 +1169,9 @@ impl Node {
         };
         let (mode, port) = (intro.mode, intro.port);
         let (fh, cid, cells) = sealed_join;
-        for cell in &cells {
-            if let Err(e) = self
-                .send_to_peer_critical(&fh, &encode_circuit_relay_cell(cid, cell))
-                .await
-            {
-                log::debug!("Failed to send RendezvousJoin: {}", e);
-                return;
-            }
+        if let Err(e) = self.send_circuit_cells(&fh, cid, &cells, sender::Queue::Critical).await {
+            log::debug!("Failed to send RendezvousJoin: {}", e);
+            return;
         }
 
         // Do not expose the backend until the client has installed e2e keys

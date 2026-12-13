@@ -95,7 +95,7 @@ impl Node {
             return Ok(());
         }
         let me = self.peer_id();
-        let links: Vec<PeerId> = self.links.lock().await.keys().copied().collect();
+        let links = self.connected_peers().await;
         let knows = msg.target == me
             || links.contains(&msg.target)
             || self.routing_table.lock().await.lookup(&msg.target).is_some();
@@ -147,7 +147,7 @@ impl Node {
             // wire hops into application-ready hints before consuming the
             // request.  A bad first response therefore cannot discard a later
             // usable one.
-            let linked: HashSet<PeerId> = self.links.lock().await.keys().copied().collect();
+            let linked: HashSet<PeerId> = self.connected_peers().await.into_iter().collect();
             let hints = {
                 let rt = self.routing_table.lock().await;
                 hints_from_hops(&msg.hops, |p| linked.contains(p) || rt.lookup(p).is_some())
@@ -199,7 +199,7 @@ impl Node {
         let me = self.peer_id();
         for ttl in RINGS {
             let deadline = Instant::now() + ring_wait(ttl);
-            let links: Vec<PeerId> = self.links.lock().await.keys().copied().collect();
+            let links = self.connected_peers().await;
             if links.is_empty() {
                 return None;
             }

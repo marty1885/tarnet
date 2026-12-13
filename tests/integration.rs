@@ -1,6 +1,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+mod common;
+use common::*;
+
 use tarnet::dht::BloomFilter;
 use tarnet::identity::{self, Keypair};
 use tarnet::link::PeerLink;
@@ -8,55 +11,20 @@ use tarnet::node::Node;
 use tarnet::routing::RoutingTable;
 use tarnet::state::{StateDb, StorageLimits};
 use tarnet::transport::tcp::{TcpDiscovery, TcpTransport};
-use tarnet::types::{PeerId, RecordType};
+use tarnet::types::PeerId;
 use tarnet::wire::*;
 use tarnet_api::service::{ListenerOptions, PortMode};
 use tarnet_api::types::ServiceId;
 use tokio::net::{TcpListener, TcpStream};
 
-fn hash_64(input: &[u8]) -> [u8; 64] {
-    let mut out = [0u8; 64];
-    blake3::Hasher::new()
-        .update(input)
-        .finalize_xof()
-        .fill(&mut out);
-    out
-}
-
-const TEST_MODE: PortMode = PortMode::ReliableOrdered;
-
 async fn lossy_circuit_transfer(mode: PortMode) {
     use tarnet::firewall::{Action, Firewall, Match};
-    let server = Arc::new(Node::new(Keypair::generate()));
-    let client = Arc::new(Node::new(Keypair::generate()));
-    let discovery = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let address = discovery.local_addrs()[0].to_string();
+    let (server, client) = spawn_pair().await;
+    let (server, client) = (server.node, client.node);
     let listener = server
         .circuit_listen(ServiceId::ALL, mode, "loss", ListenerOptions::default())
         .await
         .unwrap();
-    let task_server = server.clone();
-    tokio::spawn(async move {
-        task_server
-            .run(Box::new(discovery), vec![], vec![])
-            .await
-            .ok();
-    });
-    let discovery = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let task_client = client.clone();
-    tokio::spawn(async move {
-        task_client
-            .run(Box::new(discovery), vec![address], vec![])
-            .await
-            .ok();
-    });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !client.connected_peers().await.contains(&server.peer_id()) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
     let client_conn = client
         .circuit_connect(
             server.default_service_id().await,
@@ -203,17 +171,17 @@ async fn peer_link_encrypted_messages() {
 
     // A sends to B
     let msg = b"hello from A to B";
-    let wire = WireMessage::new(MessageType::ChannelData, msg.to_vec());
+    let wire = WireMessage::new(MessageType::Data, msg.to_vec());
     link_a.send_message(&wire.encode()).await.unwrap();
 
     let received = link_b.recv_message().await.unwrap();
     let decoded = WireMessage::decode(&received).unwrap();
-    assert_eq!(decoded.msg_type, MessageType::ChannelData);
+    assert_eq!(decoded.msg_type, MessageType::Data);
     assert_eq!(decoded.payload, msg);
 
     // B sends to A
     let reply = b"reply from B to A";
-    let wire = WireMessage::new(MessageType::ChannelData, reply.to_vec());
+    let wire = WireMessage::new(MessageType::Data, reply.to_vec());
     link_b.send_message(&wire.encode()).await.unwrap();
 
     let received = link_a.recv_message().await.unwrap();
@@ -358,90 +326,22 @@ async fn reliable_channel_full() {
     assert_eq!(sender.pending_retransmit().len(), 0);
 }
 
-/// Integration test: two nodes connect over TCP, exchange routed data.
-#[tokio::test]
-async fn two_node_link_and_routing() {
-    let _ = env_logger::builder().is_test(true).try_init();
-
-    let node_a = Arc::new(Node::new(Keypair::generate()));
-    let node_b = Arc::new(Node::new(Keypair::generate()));
-
-    let disc_b = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let addr_b = disc_b.local_addrs()[0].to_string();
-
-    // Start node B's event loop (no bootstrap)
-    let nb = node_b.clone();
-    tokio::spawn(async move {
-        nb.run(Box::new(disc_b), vec![], vec![]).await.ok();
-    });
-
-    // Give B time to start listening
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    // Start node A, bootstrapping to B
-    let disc_a = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let na = node_a.clone();
-    tokio::spawn(async move {
-        na.run(Box::new(disc_a), vec![addr_b], vec![]).await.ok();
-    });
-
-    // Wait for link establishment and initial route exchange
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    // Both should see each other as connected
-    let a_peers = node_a.connected_peers().await;
-    assert!(a_peers.contains(&node_b.peer_id()));
-
-    let b_peers = node_b.connected_peers().await;
-    assert!(b_peers.contains(&node_a.peer_id()));
-}
-
 /// Integration test: 3 nodes, client sends data to server through relay.
 #[tokio::test]
 async fn three_node_routed_data() {
-    let _ = env_logger::builder().is_test(true).try_init();
+    init_log();
 
-    let server = Arc::new(Node::new(Keypair::generate()));
-    let relay = Arc::new(Node::new(Keypair::generate()));
-    let client = Arc::new(Node::new(Keypair::generate()));
-
+    // Server -- relay -- client; the client is NOT linked to the server.
+    let nodes = spawn_chain(3).await;
+    let (server, client) = (&nodes[0].node, &nodes[2].node);
     let server_pid = server.peer_id();
-
-    // Start server
-    let disc_s = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let addr_s = disc_s.local_addrs()[0].to_string();
     let mut server_rx = server.take_app_receiver().await.unwrap();
-    let s = server.clone();
-    tokio::spawn(async move {
-        s.run(Box::new(disc_s), vec![], vec![]).await.ok();
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    // Start relay, connected to server
-    let disc_r = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let addr_r = disc_r.local_addrs()[0].to_string();
-    let r = relay.clone();
-    tokio::spawn(async move {
-        r.run(Box::new(disc_r), vec![addr_s], vec![]).await.ok();
-    });
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    // Start client, connected to relay (NOT directly to server)
-    let disc_c = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let c = client.clone();
-    tokio::spawn(async move {
-        c.run(Box::new(disc_c), vec![addr_r], vec![]).await.ok();
-    });
-
-    // Wait for routes to propagate through relay
-    tokio::time::sleep(Duration::from_millis(1000)).await;
 
     // Client should have a route to server through relay
-    let routes = client.routing_entries().await;
     assert!(
-        routes.iter().any(|(d, _, _)| *d == server_pid),
+        wait_route(client, server_pid, Duration::from_secs(5)).await,
         "client has no route to server. routes: {:?}",
-        routes
+        client.routing_entries().await
     );
 
     // Client sends data to server through overlay
@@ -458,61 +358,6 @@ async fn three_node_routed_data() {
 
     assert_eq!(from, client.peer_id());
     assert_eq!(data, b"hello from client");
-}
-
-/// Integration test: DHT watch notification.
-/// Node A watches a key, Node B puts a record at that key, Node A receives notification.
-#[tokio::test]
-async fn dht_watch_notification() {
-    let _ = env_logger::builder().is_test(true).try_init();
-
-    let node_a = Arc::new(Node::new(Keypair::generate()));
-    let node_b = Arc::new(Node::new(Keypair::generate()));
-
-    let mut watch_rx = node_a.take_dht_watch_receiver().await.unwrap();
-
-    // Start node A
-    let disc_a = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let addr_a = disc_a.local_addrs()[0].to_string();
-    let na = node_a.clone();
-    tokio::spawn(async move {
-        na.run(Box::new(disc_a), vec![], vec![]).await.ok();
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    // Start node B, bootstrap to A
-    let disc_b = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let nb = node_b.clone();
-    tokio::spawn(async move {
-        nb.run(Box::new(disc_b), vec![addr_a], vec![]).await.ok();
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    // Both should be connected
-    assert!(node_a.connected_peers().await.contains(&node_b.peer_id()));
-
-    // Node A watches node B's hello key
-    let key = tarnet::dht::identity_address_key(&node_b.peer_id());
-    node_a.dht_watch(&key, 300).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // Node B publishes its hello
-    node_b
-        .set_global_addrs(vec![tarnet::types::ScopedAddress::from_string(
-            "127.0.0.1:9999",
-        )
-        .unwrap()])
-        .await;
-    node_b.publish_hello().await;
-
-    // Node A should receive a watch notification
-    let (notified_key, record) = tokio::time::timeout(Duration::from_secs(2), watch_rx.recv())
-        .await
-        .expect("timeout waiting for watch notification")
-        .expect("channel closed");
-
-    assert_eq!(notified_key, key);
-    assert_eq!(record.record_type, tarnet::types::RecordType::Hello);
 }
 
 /// Test bloom filter insert and contains.
@@ -565,7 +410,7 @@ async fn handshake_anti_replay() {
 
     // Links should work after the hardened handshake
     let msg = b"post-hardened-handshake data";
-    let wire = WireMessage::new(MessageType::ChannelData, msg.to_vec());
+    let wire = WireMessage::new(MessageType::Data, msg.to_vec());
     link_a.send_message(&wire.encode()).await.unwrap();
 
     let received = link_b.recv_message().await.unwrap();
@@ -608,39 +453,11 @@ async fn link_sequence_anti_replay() {
 /// A PUT walk from one end of a line and GET walks from the other meet.
 #[tokio::test]
 async fn dht_put_and_get_walks_meet_across_a_line() {
-    let _ = env_logger::builder().is_test(true).try_init();
+    init_log();
 
-    let node_a = Arc::new(Node::new(Keypair::generate()));
-    let node_b = Arc::new(Node::new(Keypair::generate()));
-    let node_c = Arc::new(Node::new(Keypair::generate()));
-
-    // Start nodes: A -- B -- C
-    let disc_a = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let addr_a = disc_a.local_addrs()[0].to_string();
-    let na = node_a.clone();
-    tokio::spawn(async move {
-        na.run(Box::new(disc_a), vec![], vec![]).await.ok();
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    let disc_b = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let addr_b = disc_b.local_addrs()[0].to_string();
-    let nb = node_b.clone();
-    tokio::spawn(async move {
-        nb.run(Box::new(disc_b), vec![addr_a], vec![]).await.ok();
-    });
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    let disc_c = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let nc = node_c.clone();
-    tokio::spawn(async move {
-        nc.run(Box::new(disc_c), vec![addr_b], vec![]).await.ok();
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    // All should be connected through B
-    assert!(node_a.connected_peers().await.contains(&node_b.peer_id()));
-    assert!(node_b.connected_peers().await.contains(&node_c.peer_id()));
+    // A -- B -- C
+    let nodes = spawn_chain(3).await;
+    let (node_a, node_c) = (&nodes[0].node, &nodes[2].node);
 
     // Node A puts content; its walks end at some storing local minimum.
     let data = b"walk test data";
@@ -650,61 +467,6 @@ async fn dht_put_and_get_walks_meet_across_a_line() {
     // Node C's GET walks find it.
     let result_c = node_c.dht_get_content(&inner_hash, Duration::from_secs(6)).await;
     assert_eq!(result_c.as_deref(), Some(&data[..]), "C's GET walks should reach a node holding A's PUT");
-}
-
-/// Test signature rejection on DHT GET response.
-#[test]
-fn signature_validation_on_get_response() {
-    // Create a DhtPutMsg with an invalid signature
-    let kp = Keypair::generate();
-    let pubkey = kp.identity.signing.signing_pubkey_bytes();
-    let put = DhtPutMsg {
-        ext: Default::default(),
-        key: [0xAA; 64],
-        record_type: RecordType::Hello,
-        sequence: 1,
-        signer: kp.peer_id(),
-        ttl: 600,
-        value: b"hello".to_vec(),
-        signature: vec![0xFF; 64], // invalid signature
-        signer_algo: 1,
-        signer_pubkey: pubkey.clone(),
-        walk: Default::default(),
-    };
-
-    // Verify that signature check fails
-    let valid = identity::verify_peer(
-            identity::SignedBy::AnyPeer,
-        Some(kp.identity.signing_algo() as u8),
-        &pubkey,
-        &put.signable_bytes(),
-        &put.signature,
-    );
-    assert!(!valid, "Invalid signature should not verify");
-
-    // Create one with a valid signature
-    let mut put_valid = DhtPutMsg {
-        ext: Default::default(),
-        key: [0xBB; 64],
-        record_type: RecordType::Hello,
-        sequence: 1,
-        signer: kp.peer_id(),
-        ttl: 600,
-        value: b"valid hello".to_vec(),
-        signature: vec![0u8; 64],
-        signer_algo: 1,
-        signer_pubkey: pubkey.clone(),
-        walk: Default::default(),
-    };
-    put_valid.signature = kp.sign(&put_valid.signable_bytes());
-    let valid = identity::verify_peer(
-            identity::SignedBy::AnyPeer,
-        Some(kp.identity.signing_algo() as u8),
-        &pubkey,
-        &put_valid.signable_bytes(),
-        &put_valid.signature,
-    );
-    assert!(valid, "Valid signature should verify");
 }
 
 /// Test DhtGetMsg walk header roundtrip.
@@ -733,22 +495,6 @@ fn dht_get_msg_new_fields_roundtrip() {
 
     let bloom_decoded = BloomFilter::from_bytes(decoded.walk.bloom);
     assert!(bloom_decoded.contains(decoded.walk.bloom_salt, &PeerId([0x11; 32])));
-}
-
-/// Test DhtGetResponseMsg with query_token roundtrip.
-#[test]
-fn dht_get_response_with_query_token_roundtrip() {
-    let resp = DhtGetResponseMsg {
-        ext: Default::default(),
-        query_token: [0xAA; 32],
-        key: [0xDD; 64],
-        records: vec![],
-    };
-    let bytes = resp.to_bytes();
-    let decoded = DhtGetResponseMsg::from_bytes(&bytes).unwrap();
-    assert_eq!(decoded.query_token, [0xAA; 32]);
-    assert_eq!(decoded.key, [0xDD; 64]);
-    assert!(decoded.records.is_empty());
 }
 
 /// Test HandshakeConfirmMsg roundtrip.
@@ -805,43 +551,15 @@ fn rekey_msg_roundtrip() {
 /// A client retrieves both records and gets both signer PeerIds.
 #[tokio::test]
 async fn signed_content_multi_publisher() {
-    let _ = env_logger::builder().is_test(true).try_init();
+    init_log();
 
-    let provider_a = Arc::new(Node::new(Keypair::generate()));
-    let provider_b = Arc::new(Node::new(Keypair::generate()));
-    let client = Arc::new(Node::new(Keypair::generate()));
+    // A -- B -- C: both providers, then the client.
+    let nodes = spawn_chain(3).await;
+    let (provider_a, provider_b, client) = (&nodes[0].node, &nodes[1].node, &nodes[2].node);
 
     // Signed content is signed by each provider's default identity.
-    let pid_a = default_signer(&provider_a).await;
-    let pid_b = default_signer(&provider_b).await;
-
-    // Start provider A
-    let disc_a = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let addr_a = disc_a.local_addrs()[0].to_string();
-    let pa = provider_a.clone();
-    tokio::spawn(async move {
-        pa.run(Box::new(disc_a), vec![], vec![]).await.ok();
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    // Start provider B, bootstrap to A
-    let disc_b = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let addr_b = disc_b.local_addrs()[0].to_string();
-    let pb = provider_b.clone();
-    tokio::spawn(async move {
-        pb.run(Box::new(disc_b), vec![addr_a.clone()], vec![])
-            .await
-            .ok();
-    });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-
-    // Start client, bootstrap to B
-    let disc_c = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let c = client.clone();
-    tokio::spawn(async move {
-        c.run(Box::new(disc_c), vec![addr_b], vec![]).await.ok();
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let pid_a = default_identity(provider_a).await.peer_id();
+    let pid_b = default_identity(provider_b).await.peer_id();
 
     // The shared "topic" — in real use this would include a group secret
     let topic = b"my-group-secret||llama-70b";
@@ -898,16 +616,9 @@ async fn signed_content_multi_publisher() {
 /// Integration test: garbage records at a signed content key are silently rejected.
 #[tokio::test]
 async fn signed_content_garbage_rejected() {
-    let _ = env_logger::builder().is_test(true).try_init();
+    init_log();
 
-    let node = Arc::new(Node::new(Keypair::generate()));
-
-    let disc = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let n = node.clone();
-    tokio::spawn(async move {
-        n.run(Box::new(disc), vec![], vec![]).await.ok();
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let node = spawn_node(vec![]).await.node;
 
     // Publish real signed content
     let topic = b"secret||model-x";
@@ -916,11 +627,11 @@ async fn signed_content_garbage_rejected() {
     // Retrieve with correct inner hash — should find the record
     let results = node.dht_get_signed_content(&inner_hash, Duration::ZERO).await;
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0].0, default_signer(&node).await);
+    assert_eq!(results[0].0, default_identity(&node).await.peer_id());
     assert_eq!(results[0].1, topic);
 
     // Retrieve with wrong inner hash — should find nothing (self-authentication)
-    let wrong_hash = tarnet::types::ContentHandle(hash_64(b"wrong-secret||model-x"));
+    let wrong_hash = tarnet::types::ContentHandle([0xAA; 64]);
     let wrong_results = node.dht_get_signed_content(&wrong_hash, Duration::ZERO).await;
     assert!(wrong_results.is_empty());
 }
@@ -961,72 +672,6 @@ async fn node_db_restores_sequences_and_records() {
     let _ = std::fs::remove_file(format!("{}-shm", path.display()));
 }
 
-/// Test building a 2-hop circuit A → B → C and sending data through it.
-#[tokio::test]
-async fn circuit_build_two_hop() {
-    let _ = env_logger::builder().is_test(true).try_init();
-
-    let node_a = Arc::new(Node::new(Keypair::generate()));
-    let node_b = Arc::new(Node::new(Keypair::generate()));
-    let node_c = Arc::new(Node::new(Keypair::generate()));
-
-    let pid_b = node_b.peer_id();
-    let pid_c = node_c.peer_id();
-
-    // Start node C
-    let disc_c = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let addr_c = disc_c.local_addrs()[0].to_string();
-    let nc = node_c.clone();
-    tokio::spawn(async move {
-        nc.run(Box::new(disc_c), vec![], vec![]).await.ok();
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    // Start node B, connected to C
-    let disc_b = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let addr_b = disc_b.local_addrs()[0].to_string();
-    let nb = node_b.clone();
-    tokio::spawn(async move {
-        nb.run(Box::new(disc_b), vec![addr_c], vec![]).await.ok();
-    });
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    // Start node A, connected to B
-    let disc_a = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let na = node_a.clone();
-    tokio::spawn(async move {
-        na.run(Box::new(disc_a), vec![addr_b], vec![]).await.ok();
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    // Verify connectivity
-    assert!(node_a.connected_peers().await.contains(&pid_b));
-    assert!(node_b.connected_peers().await.contains(&pid_c));
-
-    // Build a 2-hop circuit: A → B → C
-    let circuit_id = tokio::time::timeout(
-        Duration::from_secs(5),
-        node_a.build_circuit(pid_b, vec![pid_c]),
-    )
-    .await
-    .expect("circuit build timed out")
-    .expect("circuit build failed");
-
-    assert!(circuit_id > 0);
-
-    // Bare circuits cannot bypass channel delivery semantics.
-    assert!(node_a
-        .send_circuit_data(circuit_id, b"no stream")
-        .await
-        .is_err());
-
-    // Destroy the circuit
-    node_a
-        .destroy_circuit(circuit_id)
-        .await
-        .expect("destroy_circuit failed");
-}
-
 /// A lost CREATE on the far side of a relay makes the EXTEND time out. The
 /// initiator truncates back to the built hop and retries the step instead of
 /// failing the whole circuit.
@@ -1034,30 +679,13 @@ async fn circuit_build_two_hop() {
 async fn circuit_extend_recovers_by_truncate() {
     use tarnet::firewall::{Action, Firewall, Match};
     use tarnet::wire::MessageType;
-    let _ = env_logger::builder().is_test(true).try_init();
+    init_log();
 
-    let node_a = Arc::new(Node::new(Keypair::generate()));
-    let node_b = Arc::new(Node::new(Keypair::generate()));
-    let node_c = Arc::new(Node::new(Keypair::generate()));
+    // Chain C -- B -- A.
+    let nodes = spawn_chain(3).await;
+    let (node_c, node_b, node_a) = (&nodes[0].node, &nodes[1].node, &nodes[2].node);
     let pid_b = node_b.peer_id();
     let pid_c = node_c.peer_id();
-
-    let disc_c = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let addr_c = disc_c.local_addrs()[0].to_string();
-    let nc = node_c.clone();
-    tokio::spawn(async move { nc.run(Box::new(disc_c), vec![], vec![]).await.ok() });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let disc_b = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let addr_b = disc_b.local_addrs()[0].to_string();
-    let nb = node_b.clone();
-    tokio::spawn(async move { nb.run(Box::new(disc_b), vec![addr_c], vec![]).await.ok() });
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let disc_a = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let na = node_a.clone();
-    tokio::spawn(async move { na.run(Box::new(disc_a), vec![addr_b], vec![]).await.ok() });
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(node_a.connected_peers().await.contains(&pid_b));
-    assert!(node_b.connected_peers().await.contains(&pid_c));
 
     // C ignores CREATE for the first second: B's CREATE for A's EXTEND is
     // lost. B is a waypoint, so reaching C takes an EXTEND step.
@@ -1088,29 +716,11 @@ async fn circuit_extend_recovers_by_truncate() {
 /// Test building a 1-hop circuit (direct endpoint).
 #[tokio::test]
 async fn circuit_build_one_hop() {
-    let _ = env_logger::builder().is_test(true).try_init();
+    init_log();
 
-    let node_a = Arc::new(Node::new(Keypair::generate()));
-    let node_b = Arc::new(Node::new(Keypair::generate()));
-
+    let (node_b, node_a) = spawn_pair().await;
+    let (node_a, node_b) = (node_a.node, node_b.node);
     let pid_b = node_b.peer_id();
-
-    let disc_b = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let addr_b = disc_b.local_addrs()[0].to_string();
-    let nb = node_b.clone();
-    tokio::spawn(async move {
-        nb.run(Box::new(disc_b), vec![], vec![]).await.ok();
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    let disc_a = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let na = node_a.clone();
-    tokio::spawn(async move {
-        na.run(Box::new(disc_a), vec![addr_b], vec![]).await.ok();
-    });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-
-    assert!(node_a.connected_peers().await.contains(&pid_b));
 
     let circuit_id = tokio::time::timeout(
         Duration::from_secs(5),
@@ -1163,22 +773,13 @@ async fn circuit_loopback_connect_accept_bidi() {
 /// Test connect() + accept() with bidirectional data exchange.
 #[tokio::test]
 async fn circuit_connect_accept_bidi() {
-    let _ = env_logger::builder().is_test(true).try_init();
+    init_log();
 
-    let node_a = Arc::new(Node::new(Keypair::generate()));
-    let node_b = Arc::new(Node::new(Keypair::generate()));
+    let (node_b, node_a) = spawn_pair().await;
+    let (node_a, node_b) = (node_a.node, node_b.node);
 
     let pid_b = node_b.peer_id();
     let service_id_b = node_b.default_service_id().await;
-
-    // Start B
-    let disc_b = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let addr_b = disc_b.local_addrs()[0].to_string();
-    let nb = node_b.clone();
-    tokio::spawn(async move {
-        nb.run(Box::new(disc_b), vec![], vec![]).await.ok();
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Register B as a listener
     let listener_b = node_b
@@ -1193,14 +794,6 @@ async fn circuit_connect_accept_bidi() {
         conn.send(b"server greeting").await.unwrap();
         conn
     });
-
-    // Start A, connected to B
-    let disc_a = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let na = node_a.clone();
-    tokio::spawn(async move {
-        na.run(Box::new(disc_a), vec![addr_b], vec![]).await.ok();
-    });
-    tokio::time::sleep(Duration::from_millis(300)).await;
 
     // A connects to B (passing PeerId hint from B's address)
     let conn_a = tokio::time::timeout(
@@ -1261,7 +854,7 @@ async fn circuit_connect_accept_bidi() {
 /// Data flows from A to C through the rendezvous.
 #[tokio::test]
 async fn hidden_service_rendezvous() {
-    let _ = env_logger::builder().is_test(true).try_init();
+    init_log();
 
     let node_a = Arc::new(Node::new(Keypair::generate()));
     let node_b = Arc::new(Node::new(Keypair::generate()));
@@ -1469,7 +1062,7 @@ async fn hidden_service_rendezvous() {
 /// A connects to the non-default one.
 #[tokio::test]
 async fn hidden_service_multi_non_default_reachable() {
-    let _ = env_logger::builder().is_test(true).try_init();
+    init_log();
 
     let node_a = Arc::new(Node::new(Keypair::generate()));
     let node_b = Arc::new(Node::new(Keypair::generate()));
@@ -1601,52 +1194,9 @@ async fn hidden_service_multi_non_default_reachable() {
 /// sender would stall after 4 cells and the recv side would time out.
 #[tokio::test]
 async fn flow_control_bulk_transfer() {
-    let _ = env_logger::builder().is_test(true).try_init();
+    init_log();
 
-    let node_a = Arc::new(Node::new(Keypair::generate()));
-    let node_b = Arc::new(Node::new(Keypair::generate()));
-
-    let pid_b = node_b.peer_id();
-    let service_id_b = node_b.default_service_id().await;
-
-    // Start B
-    let disc_b = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let addr_b = disc_b.local_addrs()[0].to_string();
-    let nb = node_b.clone();
-    tokio::spawn(async move {
-        nb.run(Box::new(disc_b), vec![], vec![]).await.ok();
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    let listener_b = node_b
-        .circuit_listen(ServiceId::ALL, TEST_MODE, "80", ListenerOptions::default())
-        .await
-        .unwrap();
-
-    let nb2 = node_b.clone();
-    let accept_handle =
-        tokio::spawn(async move { nb2.circuit_accept(listener_b.id).await.unwrap() });
-
-    // Start A, connected to B
-    let disc_a = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let na = node_a.clone();
-    tokio::spawn(async move {
-        na.run(Box::new(disc_a), vec![addr_b], vec![]).await.ok();
-    });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-
-    let conn_a = tokio::time::timeout(
-        Duration::from_secs(5),
-        node_a.circuit_connect(service_id_b, TEST_MODE, "80", Some(pid_b), None),
-    )
-    .await
-    .expect("connect timed out")
-    .expect("connect failed");
-
-    let conn_b = tokio::time::timeout(Duration::from_secs(5), accept_handle)
-        .await
-        .expect("accept timed out")
-        .expect("accept task failed");
+    let (_a, _b, conn_a, conn_b) = circuit_pair().await;
 
     // Send 200 cells worth of data, far past the stream's initial window:
     // the sender must block at the window and resume on acks.
@@ -1696,7 +1246,7 @@ async fn flow_control_bulk_transfer() {
 /// drops. We verify: (1) send_message never blocks, (2) some cells are lost.
 #[tokio::test]
 async fn link_backpressure_drops_cells() {
-    let _ = env_logger::builder().is_test(true).try_init();
+    init_log();
 
     let kp_a = Keypair::generate();
     let kp_b = Keypair::generate();
@@ -1822,10 +1372,4 @@ async fn pool_register_resolve_roundtrip() {
 async fn pool_resolve_unknown_pool_errors() {
     let node = Arc::new(Node::new(Keypair::generate()));
     assert!(node.pool_resolve("nope", "svc", 1).await.is_err());
-}
-
-/// The DHT signer of a node's default identity (who signs its signed content).
-async fn default_signer(node: &Node) -> PeerId {
-    let sid = node.default_service_id().await;
-    node.keypair_for_service(&sid).await.unwrap().peer_id()
 }

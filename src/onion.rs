@@ -536,10 +536,6 @@ impl OnionLayers {
         self.hops.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.hops.is_empty()
-    }
-
     pub fn push(&mut self, hop: HopKey) {
         self.hops.push(hop);
     }

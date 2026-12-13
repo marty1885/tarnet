@@ -327,7 +327,7 @@ impl fmt::Display for ScopedAddress {
                 "{}:{:?}:{}",
                 scope_str,
                 self.transport_type,
-                hex(&self.address)
+                tarnet_api::hex(&self.address)
             ),
         }
     }
@@ -544,13 +544,9 @@ impl fmt::Display for TransportAddress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.to_connect_string() {
             Some(s) => write!(f, "{}", s),
-            None => write!(f, "{:?}:{}", self.transport_type, hex(&self.address)),
+            None => write!(f, "{:?}:{}", self.transport_type, tarnet_api::hex(&self.address)),
         }
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
 #[derive(Debug, thiserror::Error)]

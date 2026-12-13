@@ -424,7 +424,7 @@ impl Node {
                 _ => true,
             });
         }
-        if let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) {
+        if let Some(node) = self.upgrade_self() {
             for l in to_check {
                 let node = node.clone();
                 tokio::spawn(async move { node.verify_landmark(l).await });
@@ -641,7 +641,7 @@ impl Node {
             record.entries.len(),
             slots.len() + self.routing_table.lock().await.is_landmark() as usize
         );
-        if let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) {
+        if let Some(node) = self.upgrade_self() {
             tokio::spawn(async move { node.check_published(record, slots).await });
         }
     }

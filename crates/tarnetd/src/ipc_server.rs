@@ -11,7 +11,7 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 use tarnet_api::error::ApiResult;
 use tarnet_api::ipc::*;
-use tarnet_api::service::{Connection, Listener, ListenerOptions, NodeEvent, PortMode, ServiceApi};
+use tarnet_api::service::{Connection, Listener, NodeEvent, PortMode, ServiceApi};
 use tarnet_api::types::{ContentHandle, DhtId, IdentityScheme, PeerId, PrivacyLevel, ServiceId};
 
 /// Shared across all IPC sessions belonging to one local process.
@@ -363,10 +363,7 @@ async fn handle_client(
                         let response = {
                             let guard = conns.lock().await;
                             if let Some(entry) = guard.get(&req.conn_id) {
-                                match entry.conn.send(&req.data).await {
-                                    Ok(()) => ok_response(request_id, &[]),
-                                    Err(e) => err_response(request_id, &e.to_string()),
-                                }
+                                reply_unit(request_id, entry.conn.send(&req.data).await)
                             } else {
                                 err_response(request_id, "unknown connection id")
                             }
@@ -434,10 +431,7 @@ async fn handle_client(
                         };
                         let listener = listeners.lock().await.remove(&client_listener_id);
                         let response = match listener {
-                            Some(listener) => match api.close_listener(&listener).await {
-                                Ok(()) => ok_response(request_id, &[]),
-                                Err(e) => err_response(request_id, &e.to_string()),
-                            },
+                            Some(listener) => reply_unit(request_id, api.close_listener(&listener).await),
                             None => err_response(request_id, "unknown listener id"),
                         };
                         let mut w = writer.lock().await;
@@ -578,6 +572,15 @@ async fn dispatch_request(
     shared: &Shared,
     quota: &Arc<Semaphore>,
 ) -> IpcFrame {
+    // Decode the request payload, or answer with the decode error.
+    macro_rules! decode {
+        () => {
+            match decode_payload(payload) {
+                Ok(v) => v,
+                Err(e) => return err_response(request_id, &e.to_string()),
+            }
+        };
+    }
     // Another client's throwaway identity can't be used here.
     macro_rules! owned_or_refuse {
         ($sid:expr) => {
@@ -621,54 +624,27 @@ async fn dispatch_request(
         }
 
         METHOD_SEND_DATA => {
-            let req: SendDataReq = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
-            match api.send_data(&req.dest, &req.data).await {
-                Ok(()) => ok_response(request_id, &[]),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+            let req: SendDataReq = decode!();
+            reply_unit(request_id, api.send_data(&req.dest, &req.data).await)
         }
 
         METHOD_CREATE_TUNNEL => {
-            let dest: PeerId = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
-            match api.create_tunnel(dest).await {
-                Ok(peer) => ok_response(request_id, &encode_payload(&peer)),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+            let dest: PeerId = decode!();
+            reply(request_id, api.create_tunnel(dest).await)
         }
 
         METHOD_SEND_TUNNEL_DATA => {
-            let req: SendDataReq = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
-            match api.send_tunnel_data(&req.dest, &req.data).await {
-                Ok(()) => ok_response(request_id, &[]),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+            let req: SendDataReq = decode!();
+            reply_unit(request_id, api.send_tunnel_data(&req.dest, &req.data).await)
         }
 
         METHOD_DHT_PUT_CONTENT => {
-            let value: serde_bytes::ByteBuf = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
-            match api.dht_put(&value).await {
-                Ok(hash) => ok_response(request_id, &encode_payload(&hash)),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+            let value: serde_bytes::ByteBuf = decode!();
+            reply(request_id, api.dht_put(&value).await)
         }
 
         METHOD_DHT_GET_CONTENT => {
-            let (hash, timeout_secs): (ContentHandle, u32) = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            let (hash, timeout_secs): (ContentHandle, u32) = decode!();
             match api.dht_get(&hash, timeout_secs).await {
                 Some(data) => ok_response(
                     request_id,
@@ -679,21 +655,12 @@ async fn dispatch_request(
         }
 
         METHOD_DHT_PUT_SIGNED => {
-            let req: DhtPutSignedReq = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
-            match api.dht_put_signed(&req.value, req.ttl_secs).await {
-                Ok(hash) => ok_response(request_id, &encode_payload(&hash)),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+            let req: DhtPutSignedReq = decode!();
+            reply(request_id, api.dht_put_signed(&req.value, req.ttl_secs).await)
         }
 
         METHOD_DHT_GET_SIGNED => {
-            let (hash, timeout_secs): (ContentHandle, u32) = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            let (hash, timeout_secs): (ContentHandle, u32) = decode!();
             let results = api.dht_get_signed(&hash, timeout_secs).await;
             let entries: Vec<SignedContentEntry> = results
                 .into_iter()
@@ -706,10 +673,7 @@ async fn dispatch_request(
         }
 
         METHOD_LOOKUP_HELLO => {
-            let (pid, timeout_secs): (PeerId, u32) = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            let (pid, timeout_secs): (PeerId, u32) = decode!();
             match api.lookup_hello(&pid, timeout_secs).await {
                 Some(info) => ok_response(request_id, &encode_payload(&info)),
                 None => not_found_response(request_id),
@@ -717,10 +681,7 @@ async fn dispatch_request(
         }
 
         METHOD_DHT_WATCH => {
-            let (key, expiry): (DhtId, u32) = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            let (key, expiry): (DhtId, u32) = decode!();
             if client.watched.lock().unwrap().insert(key) {
                 *shared.watch_counts.lock().unwrap().entry(key).or_insert(0) += 1;
             }
@@ -729,10 +690,7 @@ async fn dispatch_request(
         }
 
         METHOD_DHT_UNWATCH => {
-            let key: DhtId = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            let key: DhtId = decode!();
             // Only this client's interest goes; others watching keep theirs.
             if client.watched.lock().unwrap().remove(&key) && release_watch(shared, &key) {
                 api.dht_unwatch(&key).await;
@@ -746,10 +704,7 @@ async fn dispatch_request(
         }
 
         METHOD_CONNECT_AS => {
-            let req: ConnectAsReq = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            let req: ConnectAsReq = decode!();
             owned_or_refuse!(req.source);
             match api
                 .connect_as(req.service_id, req.mode, &req.port, Some(req.source))
@@ -766,10 +721,7 @@ async fn dispatch_request(
         }
 
         METHOD_CONNECT_TO_AS => {
-            let req: ConnectToAsReq = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            let req: ConnectToAsReq = decode!();
             owned_or_refuse!(req.source);
             match api
                 .connect_to_as(&req.target, req.mode, &req.port, Some(req.source))
@@ -786,39 +738,24 @@ async fn dispatch_request(
         }
 
         METHOD_IDENTITY_SIGN => {
-            let req: IdentitySignReq = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            let req: IdentitySignReq = decode!();
             owned_or_refuse!(req.identity);
-            match api
+            reply(request_id, api
                 .identity_sign(req.identity, &req.context, &req.msg)
                 .await
-            {
-                Ok(sig) => ok_response(request_id, &encode_payload(&sig)),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+           )
         }
 
         METHOD_IDENTITY_VERIFY => {
-            let req: IdentityVerifyReq = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
-            match api
+            let req: IdentityVerifyReq = decode!();
+            reply(request_id, api
                 .identity_verify(req.identity, &req.context, &req.msg, &req.signature)
                 .await
-            {
-                Ok(valid) => ok_response(request_id, &encode_payload(&valid)),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+           )
         }
 
         METHOD_IDENTITY_CERTIFICATE => {
-            let req: IdentityCertificateReq = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            let req: IdentityCertificateReq = decode!();
             match api.identity_certificate(req.identity, req.cert_id).await {
                 Ok(Some(bytes)) => ok_response(request_id, &encode_payload(&serde_bytes::ByteBuf::from(bytes))),
                 Ok(None) => not_found_response(request_id),
@@ -827,21 +764,12 @@ async fn dispatch_request(
         }
 
         METHOD_IMPORT_CERTIFICATE => {
-            let bytes: serde_bytes::ByteBuf = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
-            match api.import_certificate(&bytes).await {
-                Ok(sid) => ok_response(request_id, &encode_payload(&sid)),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+            let bytes: serde_bytes::ByteBuf = decode!();
+            reply(request_id, api.import_certificate(&bytes).await)
         }
 
         METHOD_IDENTITY_KEM_DECAP => {
-            let req: IdentityKemDecapReq = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            let req: IdentityKemDecapReq = decode!();
             owned_or_refuse!(req.identity);
             let Some(hash) = tarnet_api::suite::HashId::from_u16(req.hash) else {
                 return err_response(request_id, &format!("unknown hash {:#06x}", req.hash));
@@ -849,20 +777,14 @@ async fn dispatch_request(
             let Ok(kem) = tarnet_api::types::KemAlgo::from_u8(req.kem) else {
                 return err_response(request_id, &format!("unknown KEM {:#04x}", req.kem));
             };
-            match api
+            reply(request_id, api
                 .identity_kem_decap(req.identity, kem, hash, &req.context, &req.ciphertext)
                 .await
-            {
-                Ok(secret) => ok_response(request_id, &encode_payload(&secret)),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+           )
         }
 
         METHOD_IDENTITY_KEM_PUBKEY => {
-            let req: IdentityKemPubkeyReq = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            let req: IdentityKemPubkeyReq = decode!();
             owned_or_refuse!(req.identity);
             let Ok(kem) = tarnet_api::types::KemAlgo::from_u8(req.kem) else {
                 return err_response(request_id, &format!("unknown KEM {:#04x}", req.kem));
@@ -874,25 +796,16 @@ async fn dispatch_request(
         }
 
         METHOD_DHT_PUT_SIGNED_AS => {
-            let req: DhtPutSignedAsReq = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            let req: DhtPutSignedAsReq = decode!();
             owned_or_refuse!(req.identity);
-            match api
+            reply(request_id, api
                 .dht_put_signed_as(req.identity, &req.value, req.ttl_secs)
                 .await
-            {
-                Ok(handle) => ok_response(request_id, &encode_payload(&handle)),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+           )
         }
 
         METHOD_CREATE_EPHEMERAL => {
-            let options: tarnet_api::service::EphemeralOptions = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            let options: tarnet_api::service::EphemeralOptions = decode!();
             match api.create_ephemeral_identity(options).await {
                 Ok(sid) => {
                     shared
@@ -908,18 +821,12 @@ async fn dispatch_request(
         }
 
         METHOD_DROP_EPHEMERAL => {
-            let sid: ServiceId = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            let sid: ServiceId = decode!();
             if !client.ephemerals.lock().unwrap().remove(&sid) {
                 return err_response(request_id, "not a throwaway identity of this client");
             }
             shared.ephemeral_owner.lock().unwrap().remove(&sid);
-            match api.drop_ephemeral_identity(sid).await {
-                Ok(()) => ok_response(request_id, &[]),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+            reply_unit(request_id, api.drop_ephemeral_identity(sid).await)
         }
 
         METHOD_CONNECTED_PEERS => {
@@ -942,10 +849,7 @@ async fn dispatch_request(
                 Option<String>,
                 String,
                 Vec<tarnet_api::service::TnsRecord>,
-            ) = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            ) = decode!();
             label_owned_or_refuse!(identity.as_deref());
             match api.tns_publish(identity.as_deref(), &label, records).await {
                 Ok(()) => {
@@ -961,14 +865,8 @@ async fn dispatch_request(
         }
 
         METHOD_TNS_RESOLVE => {
-            let (zone, name): (ServiceId, String) = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
-            match api.tns_resolve(zone, &name).await {
-                Ok(result) => ok_response(request_id, &encode_payload(&result)),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+            let (zone, name): (ServiceId, String) = decode!();
+            reply(request_id, api.tns_resolve(zone, &name).await)
         }
 
         METHOD_TNS_SET_LABEL => {
@@ -977,25 +875,16 @@ async fn dispatch_request(
                 String,
                 Vec<tarnet_api::service::TnsRecord>,
                 bool,
-            ) = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            ) = decode!();
             label_owned_or_refuse!(identity.as_deref());
-            match api
+            reply_unit(request_id, api
                 .tns_set_label(identity.as_deref(), &label, records, publish)
                 .await
-            {
-                Ok(()) => ok_response(request_id, &[]),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+           )
         }
 
         METHOD_TNS_GET_LABEL => {
-            let (identity, label): (Option<String>, String) = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            let (identity, label): (Option<String>, String) = decode!();
             label_owned_or_refuse!(identity.as_deref());
             match api.tns_get_label(identity.as_deref(), &label).await {
                 Ok(Some((records, publish))) => {
@@ -1007,49 +896,25 @@ async fn dispatch_request(
         }
 
         METHOD_TNS_REMOVE_LABEL => {
-            let (identity, label): (Option<String>, String) = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            let (identity, label): (Option<String>, String) = decode!();
             label_owned_or_refuse!(identity.as_deref());
-            match api.tns_remove_label(identity.as_deref(), &label).await {
-                Ok(()) => ok_response(request_id, &[]),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+            reply_unit(request_id, api.tns_remove_label(identity.as_deref(), &label).await)
         }
 
         METHOD_TNS_LIST_LABELS => {
-            let identity: Option<String> = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            let identity: Option<String> = decode!();
             label_owned_or_refuse!(identity.as_deref());
-            match api.tns_list_labels(identity.as_deref()).await {
-                Ok(entries) => ok_response(request_id, &encode_payload(&entries)),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+            reply(request_id, api.tns_list_labels(identity.as_deref()).await)
         }
 
         METHOD_TNS_LOOKUP_LABEL => {
-            let (zone, name): (ServiceId, String) = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
-            match api.tns_lookup_label(zone, &name).await {
-                Ok(result) => ok_response(request_id, &encode_payload(&result)),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+            let (zone, name): (ServiceId, String) = decode!();
+            reply(request_id, api.tns_lookup_label(zone, &name).await)
         }
 
         METHOD_TNS_RESOLVE_NAME => {
-            let name: String = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
-            match api.tns_resolve_name(&name).await {
-                Ok(result) => ok_response(request_id, &encode_payload(&result)),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+            let name: String = decode!();
+            reply(request_id, api.tns_resolve_name(&name).await)
         }
 
         METHOD_DEFAULT_SERVICE_ID => {
@@ -1058,10 +923,7 @@ async fn dispatch_request(
         }
 
         METHOD_LISTEN => {
-            let req: ListenReq = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            let req: ListenReq = decode!();
             owned_or_refuse!(req.service_id);
             match api
                 .listen(req.service_id, req.mode, &req.port, req.options)
@@ -1076,10 +938,7 @@ async fn dispatch_request(
         }
 
         METHOD_CONNECT => {
-            let (sid, mode, port): (ServiceId, PortMode, String) = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            let (sid, mode, port): (ServiceId, PortMode, String) = decode!();
             match api.connect(sid, mode, &port).await {
                 Ok(conn) => {
                     let resp = encode_payload(
@@ -1092,10 +951,7 @@ async fn dispatch_request(
         }
 
         METHOD_ACCEPT => {
-            let req: AcceptReq = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            let req: AcceptReq = decode!();
             let listener = {
                 let guard = listeners.lock().await;
                 guard.get(&req.listener_id).cloned()
@@ -1115,30 +971,8 @@ async fn dispatch_request(
             }
         }
 
-        METHOD_PUBLISH_HIDDEN_SERVICE => {
-            let (sid, mode, port, count): (ServiceId, PortMode, String, u16) =
-                match decode_payload(payload) {
-                    Ok(v) => v,
-                    Err(e) => return err_response(request_id, &e.to_string()),
-                };
-            owned_or_refuse!(sid);
-            match api
-                .listen_hidden(sid, mode, &port, count as usize, ListenerOptions::default())
-                .await
-            {
-                Ok(listener) => {
-                    let _ = register_listener(listeners, listener).await;
-                    ok_response(request_id, &[])
-                }
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
-        }
-
         METHOD_LISTEN_HIDDEN => {
-            let req: ListenHiddenReq = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            let req: ListenHiddenReq = decode!();
             owned_or_refuse!(req.service_id);
             match api
                 .listen_hidden(
@@ -1159,46 +993,28 @@ async fn dispatch_request(
         }
 
         METHOD_RESOLVE_IDENTITY => {
-            let name: String = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
-            match api.resolve_identity(&name).await {
-                Ok(sid) => ok_response(request_id, &encode_payload(&sid)),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+            let name: String = decode!();
+            reply(request_id, api.resolve_identity(&name).await)
         }
 
         METHOD_CREATE_IDENTITY => {
-            let (label, privacy, outbound_hops, scheme): (String, PrivacyLevel, u8, u8) = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            let (label, privacy, outbound_hops, scheme): (String, PrivacyLevel, u8, u8) = decode!();
             let Ok(scheme) = IdentityScheme::from_u8(scheme) else {
                 return err_response(request_id, &format!("unknown identity scheme {scheme:#04x}"));
             };
-            match api
+            reply(request_id, api
                 .create_identity(&label, privacy, outbound_hops, scheme)
                 .await
-            {
-                Ok(sid) => ok_response(request_id, &encode_payload(&sid)),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+           )
         }
 
         METHOD_CREATE_IDENTITY_WITH_KEYS => {
             let (label, privacy, outbound_hops, roots, signing): (String, PrivacyLevel, u8, Vec<u32>, Vec<u32>) =
-                match decode_payload(payload) {
-                    Ok(v) => v,
-                    Err(e) => return err_response(request_id, &e.to_string()),
-                };
-            match api
+                decode!();
+            reply(request_id, api
                 .create_identity_with_keys(&label, privacy, outbound_hops, &roots, &signing)
                 .await
-            {
-                Ok(sid) => ok_response(request_id, &encode_payload(&sid)),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+           )
         }
 
         METHOD_LIST_IDENTITIES => match api.list_identities().await {
@@ -1233,22 +1049,13 @@ async fn dispatch_request(
         },
 
         METHOD_DELETE_IDENTITY => {
-            let label: String = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
-            match api.delete_identity(&label).await {
-                Ok(()) => ok_response(request_id, &[]),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+            let label: String = decode!();
+            reply_unit(request_id, api.delete_identity(&label).await)
         }
 
         METHOD_UPDATE_IDENTITY => {
             let (label, privacy, outbound_hops): (String, PrivacyLevel, u8) =
-                match decode_payload(payload) {
-                    Ok(v) => v,
-                    Err(e) => return err_response(request_id, &e.to_string()),
-                };
+                decode!();
             match api.update_identity(&label, privacy, outbound_hops).await {
                 Ok((old_privacy, old_hops)) => {
                     ok_response(request_id, &encode_payload(&(old_privacy, old_hops)))
@@ -1257,16 +1064,10 @@ async fn dispatch_request(
             }
         }
 
-        METHOD_SOCKS_ADDR => match api.socks_addr().await {
-            Ok(addrs) => ok_response(request_id, &encode_payload(&addrs)),
-            Err(e) => err_response(request_id, &e.to_string()),
-        },
+        METHOD_SOCKS_ADDR => reply(request_id, api.socks_addr().await),
 
         METHOD_CONNECT_TO => {
-            let (target, mode, port): (String, PortMode, String) = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            let (target, mode, port): (String, PortMode, String) = decode!();
             match api.connect_to(&target, mode, &port).await {
                 Ok(conn) => {
                     let resp = encode_payload(
@@ -1280,31 +1081,16 @@ async fn dispatch_request(
 
         METHOD_POOL_JOIN => {
             let (name, kind): (String, tarnet_api::service::PoolKind) =
-                match decode_payload(payload) {
-                    Ok(v) => v,
-                    Err(e) => return err_response(request_id, &e.to_string()),
-                };
-            match api.pool_join(&name, kind).await {
-                Ok(root) => ok_response(request_id, &encode_payload(&root)),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+                decode!();
+            reply(request_id, api.pool_join(&name, kind).await)
         }
 
         METHOD_POOL_LEAVE => {
-            let name: String = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
-            match api.pool_leave(&name).await {
-                Ok(()) => ok_response(request_id, &[]),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+            let name: String = decode!();
+            reply_unit(request_id, api.pool_leave(&name).await)
         }
 
-        METHOD_POOL_LIST => match api.pool_list().await {
-            Ok(list) => ok_response(request_id, &encode_payload(&list)),
-            Err(e) => err_response(request_id, &e.to_string()),
-        },
+        METHOD_POOL_LIST => reply(request_id, api.pool_list().await),
 
         METHOD_POOL_REGISTER => {
             let (pool, service, identity, port, opts): (
@@ -1313,51 +1099,27 @@ async fn dispatch_request(
                 Option<String>,
                 String,
                 tarnet_api::service::PoolRegisterOptions,
-            ) = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
+            ) = decode!();
             label_owned_or_refuse!(identity.as_deref());
-            match api
+            reply(request_id, api
                 .pool_register(&pool, &service, identity.as_deref(), &port, opts)
                 .await
-            {
-                Ok(claim) => ok_response(request_id, &encode_payload(&claim)),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+           )
         }
 
         METHOD_POOL_WITHDRAW => {
-            let claim: tarnet_api::service::PoolClaim = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
-            match api.pool_withdraw(claim).await {
-                Ok(()) => ok_response(request_id, &[]),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+            let claim: tarnet_api::service::PoolClaim = decode!();
+            reply_unit(request_id, api.pool_withdraw(claim).await)
         }
 
         METHOD_POOL_RESOLVE => {
-            let (pool, service, timeout): (String, String, u32) = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
-            match api.pool_resolve(&pool, &service, timeout).await {
-                Ok(endpoints) => ok_response(request_id, &encode_payload(&endpoints)),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+            let (pool, service, timeout): (String, String, u32) = decode!();
+            reply(request_id, api.pool_resolve(&pool, &service, timeout).await)
         }
 
         METHOD_POOL_CATALOG => {
-            let (pool, timeout): (String, u32) = match decode_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return err_response(request_id, &e.to_string()),
-            };
-            match api.pool_catalog(&pool, timeout).await {
-                Ok(names) => ok_response(request_id, &encode_payload(&names)),
-                Err(e) => err_response(request_id, &e.to_string()),
-            }
+            let (pool, timeout): (String, u32) = decode!();
+            reply(request_id, api.pool_catalog(&pool, timeout).await)
         }
 
         _ => err_response(request_id, &format!("unknown method: 0x{:04x}", method)),
@@ -1369,6 +1131,22 @@ fn ok_response(request_id: u32, payload: &[u8]) -> IpcFrame {
         request_id,
         status: STATUS_OK,
         payload: payload.to_vec(),
+    }
+}
+
+/// Answer with the encoded value, or the error text.
+fn reply<T: serde::Serialize>(request_id: u32, result: ApiResult<T>) -> IpcFrame {
+    match result {
+        Ok(v) => ok_response(request_id, &encode_payload(&v)),
+        Err(e) => err_response(request_id, &e.to_string()),
+    }
+}
+
+/// Answer with an empty OK, or the error text.
+fn reply_unit(request_id: u32, result: ApiResult<()>) -> IpcFrame {
+    match result {
+        Ok(()) => ok_response(request_id, &[]),
+        Err(e) => err_response(request_id, &e.to_string()),
     }
 }
 
@@ -1391,6 +1169,7 @@ fn err_response(request_id: u32, msg: &str) -> IpcFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tarnet_api::service::ListenerOptions;
 
     fn client(id: u64) -> ClientState {
         ClientState {

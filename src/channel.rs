@@ -65,21 +65,7 @@ pub struct Channel {
     pub reliable: bool,
     pub ordered: bool,
     state: ChannelState,
-    /// Opener side: `ChannelOpen` is one message that may be lost, so it is
-    /// resent until the peer shows it has the channel (sends ACK or data).
-    open_retry: Option<OpenRetry>,
 }
-
-struct OpenRetry {
-    next_at: Instant,
-    interval: Duration,
-    give_up_at: Instant,
-}
-
-/// First `ChannelOpen` resend, doubling up to the max, for at most the window.
-const OPEN_RETRY_INITIAL: Duration = Duration::from_millis(500);
-const OPEN_RETRY_MAX: Duration = Duration::from_secs(4);
-const OPEN_RETRY_WINDOW: Duration = Duration::from_secs(30);
 
 enum ChannelState {
     /// !reliable, !ordered — raw datagram, no state
@@ -315,50 +301,6 @@ impl Channel {
             reliable,
             ordered,
             state,
-            open_retry: None,
-        }
-    }
-
-    /// We sent `ChannelOpen` for this channel: keep resending it until the
-    /// peer confirms (see [`confirm_open`]).
-    pub fn mark_opened_locally(&mut self) {
-        let now = Instant::now();
-        self.open_retry = Some(OpenRetry {
-            next_at: now + OPEN_RETRY_INITIAL,
-            interval: OPEN_RETRY_INITIAL,
-            give_up_at: now + OPEN_RETRY_WINDOW,
-        });
-    }
-
-    /// The peer sent something on this channel, so it received the open.
-    pub fn confirm_open(&mut self) {
-        self.open_retry = None;
-    }
-
-    /// True when `ChannelOpen` should be resent now; schedules the next one.
-    pub fn open_resend_due(&mut self, now: Instant) -> bool {
-        let Some(r) = self.open_retry.as_mut() else {
-            return false;
-        };
-        if now >= r.give_up_at {
-            self.open_retry = None;
-            return false;
-        }
-        if now < r.next_at {
-            return false;
-        }
-        r.interval = (r.interval * 2).min(OPEN_RETRY_MAX);
-        r.next_at = now + r.interval;
-        true
-    }
-
-    /// Earliest instant this channel needs the retransmit task: a data
-    /// retransmit or a `ChannelOpen` resend.
-    pub fn next_wakeup(&self) -> Option<Instant> {
-        let open = self.open_retry.as_ref().map(|r| r.next_at);
-        match (self.next_retransmit_at(), open) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
         }
     }
 
@@ -784,216 +726,11 @@ impl Channel {
         let state = self.state.reliable_state()?;
         Some(*state.send_times.get(&sequence)? + Duration::from_millis(*state.send_rtos.get(&sequence)?))
     }
-
-    /// Drain ready data (for application consumption).
-    pub fn drain_ready(&mut self) -> Vec<Vec<u8>> {
-        match self.state.reliable_state_mut() {
-            Some(state) => state.recv_ready.drain(..).collect(),
-            None => vec![],
-        }
-    }
-}
-
-/// Inbound channels one peer may hold open at once, and all peers together.
-pub const MAX_CHANNELS_PER_PEER: usize = 256;
-pub const MAX_CHANNELS: usize = 16 * 1024;
-
-/// Every channel this node has, by local handle.
-///
-/// A channel's id on the wire is chosen by whichever side opened it, so ids
-/// are only unique per peer. The table keys channels by `(peer, wire id)`
-/// and hands out local handles: a channel we open uses its wire id as its
-/// handle; one a peer opens gets a fresh handle. A peer therefore can't
-/// claim ids another peer's channels need, and inbound channels are capped
-/// per peer and in total.
-#[derive(Default)]
-pub struct ChannelTable {
-    entries: std::collections::HashMap<u32, (crate::types::PeerId, Channel)>,
-    by_wire: std::collections::HashMap<(crate::types::PeerId, u32), u32>,
-    inbound_per_peer: std::collections::HashMap<crate::types::PeerId, usize>,
-    inbound: usize,
-}
-
-/// Why a peer's channel was not accepted.
-#[derive(Debug, PartialEq, Eq)]
-pub enum ChannelRefused {
-    /// The peer already has a channel with this id.
-    Duplicate,
-    /// The peer, or the node, has as many inbound channels as allowed.
-    Full,
-}
-
-impl ChannelTable {
-    fn free_handle(&self, peer: &crate::types::PeerId) -> u32 {
-        loop {
-            let h: u32 = rand::thread_rng().gen();
-            if !self.entries.contains_key(&h) && !self.by_wire.contains_key(&(*peer, h)) {
-                return h;
-            }
-        }
-    }
-
-    /// A channel we open to `peer`; its handle is its wire id.
-    pub fn open_local(&mut self, peer: crate::types::PeerId, port: [u8; 32], reliable: bool, ordered: bool) -> u32 {
-        let handle = self.free_handle(&peer);
-        let mut ch = Channel::new(handle, port, reliable, ordered);
-        ch.mark_opened_locally();
-        self.entries.insert(handle, (peer, ch));
-        self.by_wire.insert((peer, handle), handle);
-        handle
-    }
-
-    /// A channel `peer` opened with `wire_id`.
-    pub fn accept(
-        &mut self,
-        peer: crate::types::PeerId,
-        wire_id: u32,
-        port: [u8; 32],
-        reliable: bool,
-        ordered: bool,
-    ) -> Result<u32, ChannelRefused> {
-        if self.by_wire.contains_key(&(peer, wire_id)) {
-            return Err(ChannelRefused::Duplicate);
-        }
-        let per_peer = self.inbound_per_peer.get(&peer).copied().unwrap_or(0);
-        if per_peer >= MAX_CHANNELS_PER_PEER || self.inbound >= MAX_CHANNELS {
-            return Err(ChannelRefused::Full);
-        }
-        let handle = self.free_handle(&peer);
-        self.entries
-            .insert(handle, (peer, Channel::new(wire_id, port, reliable, ordered)));
-        self.by_wire.insert((peer, wire_id), handle);
-        *self.inbound_per_peer.entry(peer).or_insert(0) += 1;
-        self.inbound += 1;
-        Ok(handle)
-    }
-
-    /// The handle of `peer`'s channel `wire_id` (ours or theirs).
-    pub fn resolve(&self, peer: &crate::types::PeerId, wire_id: u32) -> Option<u32> {
-        self.by_wire.get(&(*peer, wire_id)).copied()
-    }
-
-    pub fn get(&self, handle: u32) -> Option<&(crate::types::PeerId, Channel)> {
-        self.entries.get(&handle)
-    }
-
-    pub fn get_mut(&mut self, handle: u32) -> Option<&mut (crate::types::PeerId, Channel)> {
-        self.entries.get_mut(&handle)
-    }
-
-    pub fn remove(&mut self, handle: u32) -> Option<(crate::types::PeerId, Channel)> {
-        let (peer, ch) = self.entries.remove(&handle)?;
-        self.by_wire.remove(&(peer, ch.channel_id));
-        if ch.channel_id != handle {
-            // Inbound.
-            self.inbound = self.inbound.saturating_sub(1);
-            if let Some(n) = self.inbound_per_peer.get_mut(&peer) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    self.inbound_per_peer.remove(&peer);
-                }
-            }
-        }
-        Some((peer, ch))
-    }
-
-    /// Queue `data` on channel `handle`: the peer, whether the channel is
-    /// reliable, and the encoded messages to send (with the channel's wire
-    /// id, which for a peer's channel is not its handle).
-    pub fn prepare_send(
-        &mut self,
-        handle: u32,
-        data: &[u8],
-    ) -> Option<(crate::types::PeerId, bool, Vec<Vec<u8>>)> {
-        let (peer, ch) = self.entries.get_mut(&handle)?;
-        let msgs = ch
-            .prepare_send(data.to_vec())
-            .into_iter()
-            .map(|(sequence, data)| {
-                wire::ChannelDataMsg {
-                    channel_id: ch.channel_id,
-                    sequence,
-                    data,
-                }
-                .to_wire()
-                .encode()
-            })
-            .collect();
-        Some((*peer, ch.reliable, msgs))
-    }
-
-    /// Every channel, by handle.
-    pub fn iter(&self) -> impl Iterator<Item = (u32, &crate::types::PeerId, &Channel)> {
-        self.entries.iter().map(|(h, (p, c))| (*h, p, c))
-    }
-
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (u32, &crate::types::PeerId, &mut Channel)> {
-        self.entries.iter_mut().map(|(h, (p, c))| (*h, &*p, c))
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-}
-
-#[cfg(test)]
-mod table_tests {
-    use super::*;
-    use crate::types::PeerId;
-
-    #[test]
-    fn peers_have_their_own_ids_and_caps() {
-        let mut t = ChannelTable::default();
-        let (a, b) = (PeerId([1; 32]), PeerId([2; 32]));
-        let ha = t.accept(a, 7, [0; 32], true, true).unwrap();
-        // Another peer may use the same wire id.
-        let hb = t.accept(b, 7, [0; 32], true, true).unwrap();
-        assert_ne!(ha, hb);
-        assert_eq!(t.resolve(&a, 7), Some(ha));
-        assert_eq!(t.resolve(&b, 7), Some(hb));
-        assert_eq!(t.accept(a, 7, [0; 32], true, true), Err(ChannelRefused::Duplicate));
-        for i in 0..MAX_CHANNELS_PER_PEER as u32 - 1 {
-            t.accept(a, 100 + i, [0; 32], true, true).unwrap();
-        }
-        assert_eq!(t.accept(a, 99, [0; 32], true, true), Err(ChannelRefused::Full));
-        // Closing one makes room.
-        t.remove(ha);
-        assert!(t.accept(a, 99, [0; 32], true, true).is_ok());
-        // Our own channel to `a` is addressable by its wire id too.
-        let ours = t.open_local(a, [0; 32], true, true);
-        assert_eq!(t.resolve(&a, ours), Some(ours));
-    }
 }
 
 #[cfg(test)]
 mod reliability_tests {
     use super::*;
-
-    #[test]
-    fn open_is_resent_with_backoff_until_confirmed() {
-        let mut ch = Channel::new(1, [0; 32], true, true);
-        assert!(!ch.open_resend_due(Instant::now())); // never opened locally
-        ch.mark_opened_locally();
-        let t0 = Instant::now();
-        assert!(!ch.open_resend_due(t0));
-        assert!(ch.next_wakeup().is_some());
-        assert!(ch.open_resend_due(t0 + OPEN_RETRY_INITIAL));
-        // Next one is twice as far out.
-        assert!(!ch.open_resend_due(t0 + OPEN_RETRY_INITIAL * 2));
-        assert!(ch.open_resend_due(t0 + OPEN_RETRY_INITIAL * 3));
-        ch.confirm_open();
-        assert!(!ch.open_resend_due(t0 + OPEN_RETRY_WINDOW / 2));
-        assert!(ch.next_wakeup().is_none());
-
-        // Gives up after the window.
-        ch.mark_opened_locally();
-        assert!(!ch.open_resend_due(Instant::now() + OPEN_RETRY_WINDOW));
-        assert!(ch.next_wakeup().is_none());
-    }
 
     #[test]
     fn lost_data_and_ack_recover_without_duplicate_delivery() {
@@ -1442,13 +1179,17 @@ mod reliability_tests {
         let mut ticks = 0;
         while delivered.len() < 20 {
             ticks += 1;
-            assert!(ticks < 3000, "only {} of 20 delivered after 30 s", delivered.len());
+            // A packet still lost once nothing else is in flight backs off
+            // to 8 s between tries; 60 s leaves a fair-coin path ~10 tries.
+            assert!(ticks < 6000, "only {} of 20 delivered after 60 s", delivered.len());
             for (seq, data) in wire.drain(..) {
                 if rng.gen_bool(0.5) {
                     delivered.extend(receiver.receive_data(seq, data));
                     if rng.gen_bool(0.5) {
+                        // Like a stream ACK, echo the packet's timestamp: it
+                        // went out at the end of the previous tick.
                         let (ack, sel) = receiver.generate_ack().unwrap();
-                        sender.process_ack(ack, &sel);
+                        sender.process_ack_timed(ack, &sel, Some(tick));
                     }
                 }
             }

@@ -297,11 +297,6 @@ impl RoutingTable {
         self.decide()
     }
 
-    /// Our table budget `B_MIN` (before landmarks raise it).
-    pub fn budget(&self) -> usize {
-        self.budget
-    }
-
     /// Whether we are a landmark.
     pub fn is_landmark(&self) -> bool {
         self.landmark
@@ -366,6 +361,7 @@ impl RoutingTable {
     }
 
     /// Number of destinations we have a route to.
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.selected.len()
     }
@@ -500,6 +496,7 @@ impl RoutingTable {
         }
     }
 
+    #[cfg(test)]
     pub fn is_neighbour(&self, n: &PeerId) -> bool {
         self.neighbours.contains_key(n)
     }

@@ -3,8 +3,9 @@ use std::fmt;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// What kind of identity to create. The byte values are identity v3's
-/// (wire v12); v2 values are rejected.
+use crate::hex;
+
+/// What kind of identity to create.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum IdentityScheme {
@@ -23,7 +24,7 @@ impl IdentityScheme {
         match v {
             0x32 => Ok(Self::Throwaway),
             0x33 => Ok(Self::Rooted),
-            _ => Err("unknown identity scheme (identities from before wire v12 must be recreated)"),
+            _ => Err("unknown identity scheme"),
         }
     }
 
@@ -444,10 +445,6 @@ pub mod serde_byte_array_64 {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
-}
-
 // ---------------------------------------------------------------------------
 // Crockford Base32 encoding
 // ---------------------------------------------------------------------------
@@ -568,7 +565,7 @@ pub struct WindowedStats {
 }
 
 /// Global traffic summary.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TrafficStatus {
     pub bytes_up: WindowedStats,
     pub bytes_down: WindowedStats,
@@ -578,7 +575,7 @@ pub struct TrafficStatus {
 }
 
 /// DHT subsystem status.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DhtStatus {
     pub stored_keys: usize,
     pub stored_records: usize,
@@ -589,7 +586,7 @@ pub struct DhtStatus {
 }
 
 /// Circuit subsystem status.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CircuitStatus {
     pub relay_forwards: usize,
     pub relay_endpoints: usize,
@@ -608,6 +605,21 @@ pub struct NodeStatus {
     pub dht: DhtStatus,
     pub circuits: CircuitStatus,
     pub traffic: TrafficStatus,
+}
+
+/// An empty snapshot, for when the daemon can't report status.
+impl Default for NodeStatus {
+    fn default() -> Self {
+        Self {
+            peer_id: PeerId([0; 32]),
+            uptime_secs: 0,
+            peers: Vec::new(),
+            routes: Vec::new(),
+            dht: DhtStatus::default(),
+            circuits: CircuitStatus::default(),
+            traffic: TrafficStatus::default(),
+        }
+    }
 }
 
 #[cfg(test)]

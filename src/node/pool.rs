@@ -37,7 +37,6 @@ impl Node {
             Some(l) if !l.is_empty() && l != "default" => store.resolve_label_or_sid(l)?,
             _ => store.default_identity(),
         };
-        // Keypair is not Clone (holds secret material); reconstruct from bytes.
         Some(id.keypair.clone())
     }
 
@@ -72,6 +71,13 @@ impl Node {
         self.pool_store.lock().await.get(name).map(|e| e.root)
     }
 
+    /// The pool root for a joined pool, or a "not a member" error.
+    async fn require_pool_root(&self, name: &str) -> Result<ServiceId> {
+        self.pool_root_for(name)
+            .await
+            .ok_or_else(|| Error::Protocol(format!("not a member of pool '{}'", name)))
+    }
+
     /// Advertise an endpoint claim for `service` into the pool and track it for
     /// lease refresh. Returns a handle for later withdrawal.
     pub async fn pool_register(
@@ -82,10 +88,7 @@ impl Node {
         port: &str,
         opts: PoolRegisterOptions,
     ) -> Result<PoolClaim> {
-        let root = self
-            .pool_root_for(pool_name)
-            .await
-            .ok_or_else(|| Error::Protocol(format!("not a member of pool '{}'", pool_name)))?;
+        let root = self.require_pool_root(pool_name).await?;
         let keypair = self
             .pool_keypair(identity)
             .await
@@ -128,10 +131,7 @@ impl Node {
 
     /// Withdraw a claim: publish a tombstone and stop refreshing it.
     pub async fn pool_withdraw(&self, claim: &PoolClaim) -> Result<()> {
-        let root = self
-            .pool_root_for(&claim.pool)
-            .await
-            .ok_or_else(|| Error::Protocol(format!("not a member of pool '{}'", claim.pool)))?;
+        let root = self.require_pool_root(&claim.pool).await?;
         let key = (claim.pool.clone(), claim.service.clone());
         let identity_label = self
             .pool_claims
@@ -157,10 +157,7 @@ impl Node {
         service: &str,
         timeout_secs: u32,
     ) -> Result<Vec<PoolEndpoint>> {
-        let root = self
-            .pool_root_for(pool_name)
-            .await
-            .ok_or_else(|| Error::Protocol(format!("not a member of pool '{}'", pool_name)))?;
+        let root = self.require_pool_root(pool_name).await?;
         Ok(pool::resolve_endpoints(
             self,
             &root,
@@ -172,10 +169,7 @@ impl Node {
 
     /// Browse the pool catalog: union of service names members advertise.
     pub async fn pool_catalog(&self, pool_name: &str, timeout_secs: u32) -> Result<Vec<String>> {
-        let root = self
-            .pool_root_for(pool_name)
-            .await
-            .ok_or_else(|| Error::Protocol(format!("not a member of pool '{}'", pool_name)))?;
+        let root = self.require_pool_root(pool_name).await?;
         Ok(pool::resolve_catalog(self, &root, Duration::from_secs(timeout_secs.max(1) as u64)).await)
     }
 
@@ -184,6 +178,9 @@ impl Node {
         let claims: Vec<ActiveClaim> =
             self.pool_claims.lock().await.values().cloned().collect();
         let mut refreshed = 0;
+        // The catalog record outlives only `CATALOG_TTL_SECS`, so it is
+        // re-published with the claims, once per pool.
+        let mut catalogs: Vec<(String, ServiceId, Keypair)> = Vec::new();
         for c in claims {
             let Some(root) = self.pool_root_for(&c.pool).await else {
                 continue;
@@ -199,6 +196,12 @@ impl Node {
             {
                 refreshed += 1;
             }
+            if !catalogs.iter().any(|(name, _, _)| *name == c.pool) {
+                catalogs.push((c.pool, root, kp));
+            }
+        }
+        for (name, root, kp) in catalogs {
+            self.republish_pool_catalog(&name, &root, &kp).await;
         }
         refreshed
     }

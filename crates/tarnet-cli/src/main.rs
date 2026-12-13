@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use tarnet_api::service::{
-    vhost_wire_port, DataStream, ListenerOptions, PoolClaim, PoolKind, PoolRegisterOptions,
+    vhost_wire_port, ListenerOptions, PoolClaim, PoolKind, PoolRegisterOptions,
     PortMode, ServiceApi, TnsRecord, TnsResolution,
 };
 use tarnet_api::types::{PeerId, ServiceId};
@@ -11,6 +11,43 @@ use tarnet_client::IpcServiceApi;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 mod tui;
+
+/// Delivery mode as typed on the command line.
+#[derive(Clone, Copy, ValueEnum)]
+enum ModeArg {
+    #[value(name = "reliable-ordered", alias = "ro")]
+    ReliableOrdered,
+    #[value(name = "reliable-unordered", alias = "ru")]
+    ReliableUnordered,
+    #[value(name = "unreliable-unordered", alias = "uu")]
+    UnreliableUnordered,
+}
+
+impl From<ModeArg> for PortMode {
+    fn from(mode: ModeArg) -> Self {
+        match mode {
+            ModeArg::ReliableOrdered => PortMode::ReliableOrdered,
+            ModeArg::ReliableUnordered => PortMode::ReliableUnordered,
+            ModeArg::UnreliableUnordered => PortMode::UnreliableUnordered,
+        }
+    }
+}
+
+/// Transport protocol of an exposed local service.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Protocol {
+    Tcp,
+    Udp,
+}
+
+impl Protocol {
+    fn as_str(self) -> &'static str {
+        match self {
+            Protocol::Tcp => "tcp",
+            Protocol::Udp => "udp",
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -63,8 +100,8 @@ enum Command {
         /// Target: ServiceId (base32), PeerId (hex), or TNS name
         target: String,
         /// Delivery mode: reliable-ordered, reliable-unordered, or unreliable-unordered
-        #[arg(long, default_value = "reliable-ordered")]
-        mode: String,
+        #[arg(long, value_enum, default_value = "reliable-ordered")]
+        mode: ModeArg,
         /// Port name to connect to
         #[arg(long, default_value = "80")]
         port: String,
@@ -79,8 +116,8 @@ enum Command {
         #[arg(conflicts_with = "ephemeral")]
         identity: Option<String>,
         /// Delivery mode: reliable-ordered, reliable-unordered, or unreliable-unordered
-        #[arg(long, default_value = "reliable-ordered")]
-        mode: String,
+        #[arg(long, value_enum, default_value = "reliable-ordered")]
+        mode: ModeArg,
         /// Port name to listen on
         #[arg(long, default_value = "80")]
         port: String,
@@ -103,8 +140,8 @@ enum Command {
     #[command(arg_required_else_help = true)]
     Tunnel {
         /// Protocol: tcp or udp
-        #[arg(value_parser = ["tcp", "udp"])]
-        protocol: String,
+        #[arg(value_enum)]
+        protocol: Protocol,
         /// Local address: "8080" (-> 127.0.0.1:8080) or "host:port"
         addr: String,
         /// Tarnet-facing port name (default: numeric local port)
@@ -391,8 +428,7 @@ async fn connect_daemon(cli: &Cli) -> Arc<IpcServiceApi> {
                 socket.display(),
                 e
             );
-            eprintln!("Is tarnetd running?");
-            std::process::exit(1);
+            exit_err("Is tarnetd running?");
         }
     }
 }
@@ -411,13 +447,13 @@ async fn main() {
             mode,
             port,
             ephemeral,
-        } => cmd_connect(&cli, target, mode, port, *ephemeral).await,
+        } => cmd_connect(&cli, target, *mode, port, *ephemeral).await,
         Command::Listen {
             identity,
             mode,
             port,
             ephemeral,
-        } => cmd_listen(&cli, identity, mode, port, *ephemeral).await,
+        } => cmd_listen(&cli, identity, *mode, port, *ephemeral).await,
         Command::Tarify { identity, command } => {
             cmd_tarify(&cli, identity.as_deref(), command).await
         }
@@ -432,7 +468,7 @@ async fn main() {
         } => {
             cmd_tunnel(
                 &cli,
-                protocol,
+                *protocol,
                 addr,
                 port.as_deref(),
                 name.as_deref(),
@@ -457,10 +493,9 @@ async fn cmd_pool(cli: &Cli, cmd: &PoolCommand) {
         PoolCommand::Join { name, key } => {
             let key_bytes = match key {
                 Some(hex) => {
-                    let b = hex_decode(hex);
+                    let b = tarnet_api::hex_decode(hex).unwrap_or_default();
                     if b.len() != 32 {
-                        eprintln!("--key must be 64 hex chars (32 bytes), got {}", b.len());
-                        std::process::exit(1);
+                        exit_err("--key must be 64 hex chars (32 bytes)");
                     }
                     let mut k = [0u8; 32];
                     k.copy_from_slice(&b);
@@ -468,7 +503,7 @@ async fn cmd_pool(cli: &Cli, cmd: &PoolCommand) {
                 }
                 None => {
                     let k = random_key();
-                    println!("Generated pool key (share out-of-band): {}", hex_encode(&k));
+                    println!("Generated pool key (share out-of-band): {}", tarnet_api::hex(&k));
                     k
                 }
             };
@@ -604,10 +639,7 @@ async fn cmd_identity(cli: &Cli, cmd: &IdentityCommand) {
                     println!("  Privacy:       {:?}", privacy);
                     println!("  Outbound hops: {}", outbound_hops);
                 }
-                Err(e) => {
-                    eprintln!("Failed to create identity: {}", e);
-                    std::process::exit(1);
-                }
+                Err(e) => exit_err(&format!("Failed to create identity: {}", e)),
             }
         }
         IdentityCommand::Update {
@@ -622,8 +654,7 @@ async fn cmd_identity(cli: &Cli, cmd: &IdentityCommand) {
             let identities = client.list_identities().await.unwrap_or_default();
             let current = identities.iter().find(|(l, _, _, _, _, _, _)| l == label);
             if current.is_none() {
-                eprintln!("Identity '{}' not found.", label);
-                std::process::exit(1);
+                exit_err(&format!("Identity '{}' not found.", label));
             }
             let (_, _, old_privacy, old_hops, _, _, _) = current.unwrap();
 
@@ -639,8 +670,7 @@ async fn cmd_identity(cli: &Cli, cmd: &IdentityCommand) {
                     parse_privacy("hidden", *n)
                 }
                 (None, Some(_), tarnet_api::types::PrivacyLevel::Public) => {
-                    eprintln!("--intro-points only applies to hidden identities; pass --privacy hidden to make '{}' hidden.", label);
-                    std::process::exit(1);
+                    exit_err(&format!("--intro-points only applies to hidden identities; pass --privacy hidden to make '{}' hidden.", label));
                 }
                 (None, None, old) => old,
             };
@@ -676,8 +706,7 @@ async fn cmd_identity(cli: &Cli, cmd: &IdentityCommand) {
                 std::io::stdin().read_line(&mut answer).unwrap_or(0);
                 let answer = answer.trim().to_lowercase();
                 if answer != "y" && answer != "yes" {
-                    eprintln!("Aborted.");
-                    std::process::exit(1);
+                    exit_err("Aborted.");
                 }
             }
 
@@ -687,16 +716,12 @@ async fn cmd_identity(cli: &Cli, cmd: &IdentityCommand) {
                     println!("  Privacy:       {:?}", privacy);
                     println!("  Outbound hops: {}", outbound_hops);
                 }
-                Err(e) => {
-                    eprintln!("Failed to update identity: {}", e);
-                    std::process::exit(1);
-                }
+                Err(e) => exit_err(&format!("Failed to update identity: {}", e)),
             }
         }
         IdentityCommand::Delete { label, yes } => {
             if label == "default" {
-                eprintln!("Cannot delete the default identity.");
-                std::process::exit(1);
+                exit_err("Cannot delete the default identity.");
             }
 
             if !yes {
@@ -705,17 +730,13 @@ async fn cmd_identity(cli: &Cli, cmd: &IdentityCommand) {
                 std::io::stdin().read_line(&mut answer).unwrap_or(0);
                 let answer = answer.trim().to_lowercase();
                 if answer != "y" && answer != "yes" {
-                    eprintln!("Aborted.");
-                    std::process::exit(1);
+                    exit_err("Aborted.");
                 }
             }
 
             match client.delete_identity(label).await {
                 Ok(()) => println!("Deleted identity '{}'.", label),
-                Err(e) => {
-                    eprintln!("Failed to delete identity: {}", e);
-                    std::process::exit(1);
-                }
+                Err(e) => exit_err(&format!("Failed to delete identity: {}", e)),
             }
         }
         IdentityCommand::List => match client.list_identities().await {
@@ -735,10 +756,7 @@ async fn cmd_identity(cli: &Cli, cmd: &IdentityCommand) {
                     }
                 }
             }
-            Err(e) => {
-                eprintln!("Failed to list identities: {}", e);
-                std::process::exit(1);
-            }
+            Err(e) => exit_err(&format!("Failed to list identities: {}", e)),
         },
     }
 }
@@ -751,11 +769,8 @@ async fn cmd_dht(cli: &Cli, cmd: &DhtCommand) {
     match cmd {
         DhtCommand::Put { value } => {
             match client.dht_put(value.as_bytes()).await {
-                Ok(hash) => println!("{}", hex_encode(hash.as_bytes())),
-                Err(e) => {
-                    eprintln!("Error: {}", e);
-                    std::process::exit(1);
-                }
+                Ok(hash) => println!("{}", tarnet_api::hex(hash.as_bytes())),
+                Err(e) => exit_err(&format!("Error: {}", e)),
             }
         }
         DhtCommand::Get { hash } => {
@@ -770,19 +785,13 @@ async fn cmd_dht(cli: &Cli, cmd: &DhtCommand) {
                         std::io::stdout().write_all(&data).unwrap();
                     }
                 },
-                None => {
-                    eprintln!("Timeout: content not found");
-                    std::process::exit(1);
-                }
+                None => exit_err("Timeout: content not found"),
             }
         }
         DhtCommand::PutSigned { value, ttl } => {
             match client.dht_put_signed(value.as_bytes(), *ttl).await {
-                Ok(hash) => println!("{}", hex_encode(hash.as_bytes())),
-                Err(e) => {
-                    eprintln!("Error: {}", e);
-                    std::process::exit(1);
-                }
+                Ok(hash) => println!("{}", tarnet_api::hex(hash.as_bytes())),
+                Err(e) => exit_err(&format!("Error: {}", e)),
             }
         }
         DhtCommand::GetSigned { hash } => {
@@ -791,8 +800,7 @@ async fn cmd_dht(cli: &Cli, cmd: &DhtCommand) {
 
             let results = client.dht_get_signed(&key, 30).await;
             if results.is_empty() {
-                eprintln!("Timeout: signed content not found");
-                std::process::exit(1);
+                exit_err("Timeout: signed content not found");
             }
             for entry in &results {
                 print!("[{}] ", entry.signer);
@@ -829,10 +837,7 @@ async fn cmd_dht(cli: &Cli, cmd: &DhtCommand) {
                         }
                     }
                 }
-                None => {
-                    eprintln!("Timeout: hello record not found for {}", target);
-                    std::process::exit(1);
-                }
+                None => exit_err(&format!("Timeout: hello record not found for {}", target)),
             }
         }
     }
@@ -860,10 +865,7 @@ async fn cmd_tns(cli: &Cli, cmd: &TnsCommand) {
                     let status = if *public { "[public]" } else { "[private]" };
                     println!("{} {}", name, status);
                 }
-                Err(e) => {
-                    eprintln!("Failed: {}", e);
-                    std::process::exit(1);
-                }
+                Err(e) => exit_err(&format!("Failed: {}", e)),
             }
         }
         TnsCommand::Get { name, identity } => {
@@ -875,23 +877,14 @@ async fn cmd_tns(cli: &Cli, cmd: &TnsCommand) {
                         print_tns_record(rec);
                     }
                 }
-                Ok(None) => {
-                    eprintln!("{}: not found", name);
-                    std::process::exit(1);
-                }
-                Err(e) => {
-                    eprintln!("Failed: {}", e);
-                    std::process::exit(1);
-                }
+                Ok(None) => exit_err(&format!("{}: not found", name)),
+                Err(e) => exit_err(&format!("Failed: {}", e)),
             }
         }
         TnsCommand::Rm { name, identity } => {
             match client.tns_remove_label(identity.as_deref(), name).await {
                 Ok(()) => println!("Removed '{}'", name),
-                Err(e) => {
-                    eprintln!("Failed: {}", e);
-                    std::process::exit(1);
-                }
+                Err(e) => exit_err(&format!("Failed: {}", e)),
             }
         }
         TnsCommand::List { identity } => match client.tns_list_labels(identity.as_deref()).await {
@@ -908,10 +901,7 @@ async fn cmd_tns(cli: &Cli, cmd: &TnsCommand) {
                     }
                 }
             }
-            Err(e) => {
-                eprintln!("Failed: {}", e);
-                std::process::exit(1);
-            }
+            Err(e) => exit_err(&format!("Failed: {}", e)),
         },
         TnsCommand::Resolve {
             name,
@@ -923,34 +913,19 @@ async fn cmd_tns(cli: &Cli, cmd: &TnsCommand) {
                 let sid = if let Ok(sid) = tarnet_api::types::ServiceId::parse(z) {
                     sid
                 } else {
-                    match client.resolve_identity(z).await {
-                        Ok(s) => s,
-                        Err(e) => {
-                            eprintln!("Unknown zone '{}': {}", z, e);
-                            std::process::exit(1);
-                        }
-                    }
+                    resolve_or_exit(&client, z, "Unknown zone").await
                 };
                 client.tns_resolve(sid, name).await
             } else if let Some(id_label) = identity {
                 // --identity: resolve from that identity's zone
-                let sid = match client.resolve_identity(&id_label).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("Unknown identity '{}': {}", id_label, e);
-                        std::process::exit(1);
-                    }
-                };
+                let sid = resolve_or_exit(&client, id_label, "Unknown identity").await;
                 client.tns_resolve(sid, name).await
             } else {
                 client.tns_resolve_name(name).await
             };
             match result {
                 Ok(resolution) => print_resolution(name, &resolution),
-                Err(e) => {
-                    eprintln!("Resolve failed: {}", e);
-                    std::process::exit(1);
-                }
+                Err(e) => exit_err(&format!("Resolve failed: {}", e)),
             }
         }
         TnsCommand::Export {
@@ -961,10 +936,7 @@ async fn cmd_tns(cli: &Cli, cmd: &TnsCommand) {
             let id = identity.as_deref();
             let entries = match client.tns_list_labels(id).await {
                 Ok(e) => e,
-                Err(e) => {
-                    eprintln!("Failed: {}", e);
-                    std::process::exit(1);
-                }
+                Err(e) => exit_err(&format!("Failed: {}", e)),
             };
 
             if entries.is_empty() {
@@ -976,8 +948,7 @@ async fn cmd_tns(cli: &Cli, cmd: &TnsCommand) {
             if !yes {
                 eprint!("Export {} record(s) to {}? [N/y] ", entries.len(), dest);
                 if !confirm_stdin() {
-                    eprintln!("Aborted.");
-                    std::process::exit(1);
+                    exit_err("Aborted.");
                 }
             }
 
@@ -994,8 +965,7 @@ async fn cmd_tns(cli: &Cli, cmd: &TnsCommand) {
 
             if let Some(path) = file {
                 if let Err(e) = std::fs::write(path, &json) {
-                    eprintln!("Failed to write file: {}", e);
-                    std::process::exit(1);
+                    exit_err(&format!("Failed to write file: {}", e));
                 }
                 eprintln!("Exported {} record(s) to {}", export.len(), path);
             } else {
@@ -1009,18 +979,12 @@ async fn cmd_tns(cli: &Cli, cmd: &TnsCommand) {
         } => {
             let data = match std::fs::read_to_string(file) {
                 Ok(d) => d,
-                Err(e) => {
-                    eprintln!("Failed to read '{}': {}", file, e);
-                    std::process::exit(1);
-                }
+                Err(e) => exit_err(&format!("Failed to read '{}': {}", file, e)),
             };
 
             let entries: Vec<ZoneEntry> = match serde_json::from_str(&data) {
                 Ok(e) => e,
-                Err(e) => {
-                    eprintln!("Invalid JSON: {}", e);
-                    std::process::exit(1);
-                }
+                Err(e) => exit_err(&format!("Invalid JSON: {}", e)),
             };
 
             if entries.is_empty() {
@@ -1031,8 +995,7 @@ async fn cmd_tns(cli: &Cli, cmd: &TnsCommand) {
             if !yes {
                 eprint!("Import {} record(s) from '{}'? [N/y] ", entries.len(), file);
                 if !confirm_stdin() {
-                    eprintln!("Aborted.");
-                    std::process::exit(1);
+                    exit_err("Aborted.");
                 }
             }
 
@@ -1057,10 +1020,7 @@ async fn cmd_tns(cli: &Cli, cmd: &TnsCommand) {
             let id = identity.as_deref();
             let entries = match client.tns_list_labels(id).await {
                 Ok(e) => e,
-                Err(e) => {
-                    eprintln!("Failed: {}", e);
-                    std::process::exit(1);
-                }
+                Err(e) => exit_err(&format!("Failed: {}", e)),
             };
 
             if entries.is_empty() {
@@ -1074,8 +1034,7 @@ async fn cmd_tns(cli: &Cli, cmd: &TnsCommand) {
                     entries.len()
                 );
                 if !confirm_stdin() {
-                    eprintln!("Aborted.");
-                    std::process::exit(1);
+                    exit_err("Aborted.");
                 }
             }
 
@@ -1115,10 +1074,9 @@ fn parse_tns_record(type_str: &str, value: &str) -> TnsRecord {
         "text" => TnsRecord::Text(value.to_string()),
         "alias" => TnsRecord::Alias(value.to_string()),
         "content-ref" => {
-            let bytes = hex_decode(value);
+            let bytes = tarnet_api::hex_decode(value).unwrap_or_default();
             if bytes.len() != 64 {
-                eprintln!("Invalid content ref: expected 128 hex chars");
-                std::process::exit(1);
+                exit_err("Invalid content ref: expected 128 hex chars");
             }
             let mut hash = [0u8; 64];
             hash.copy_from_slice(&bytes);
@@ -1126,8 +1084,7 @@ fn parse_tns_record(type_str: &str, value: &str) -> TnsRecord {
         }
         other => {
             eprintln!("Unknown record type: {}", other);
-            eprintln!("Valid types: identity, zone, vhost, text, alias, content-ref");
-            std::process::exit(1);
+            exit_err("Valid types: identity, zone, vhost, text, alias, content-ref");
         }
     }
 }
@@ -1139,7 +1096,7 @@ fn print_tns_record(rec: &TnsRecord) {
         TnsRecord::VHost(sid) => println!("  VHOST       {}", sid),
         TnsRecord::Text(s) => println!("  TEXT        {}", s),
         TnsRecord::Alias(s) => println!("  ALIAS       {}", s),
-        TnsRecord::ContentRef(h) => println!("  CONTENT-REF {}", hex_encode(h)),
+        TnsRecord::ContentRef(h) => println!("  CONTENT-REF {}", tarnet_api::hex(h)),
         TnsRecord::IntroductionPoint {
             relay_peer_id,
             kem_algo,
@@ -1164,7 +1121,7 @@ fn print_tns_record(rec: &TnsRecord) {
                     .map(|&v| tarnet_api::types::KemAlgo::from_u8(v).map_or_else(|_| format!("{v:#04x}"), |k| k.name().to_string()))
                     .collect::<Vec<_>>()
                     .join(","),
-                hex_encode(kem_pubkey)
+                tarnet_api::hex(kem_pubkey)
             )
         }
         TnsRecord::Peer {
@@ -1207,22 +1164,16 @@ fn print_resolution(name: &str, resolution: &TnsResolution) {
             println!("{}:", name);
             println!("  VHOST       {} (canonical label: {})", serving, canonical_label);
         }
-        TnsResolution::NotFound => {
-            eprintln!("{}: not found", name);
-            std::process::exit(1);
-        }
-        TnsResolution::Error(e) => {
-            eprintln!("{}: resolution error: {}", name, e);
-            std::process::exit(1);
-        }
+        TnsResolution::NotFound => exit_err(&format!("{}: not found", name)),
+        TnsResolution::Error(e) => exit_err(&format!("{}: resolution error: {}", name, e)),
     }
 }
 
 // ── Connection commands ──
 
-/// Bidirectional stdin/stdout bridge over any DataStream.
+/// Bidirectional stdin/stdout bridge over a connection.
 async fn stdio_bridge(
-    stream: &dyn DataStream,
+    stream: &tarnet_api::service::Connection,
     disconnect_rx: &mut tokio::sync::broadcast::Receiver<()>,
 ) {
     let mut stdin = tokio::io::stdin();
@@ -1258,26 +1209,16 @@ async fn stdio_bridge(
                     }
                 }
             }
-            _ = disconnect_rx.recv() => {
-                eprintln!("Daemon connection lost.");
-                std::process::exit(1);
-            }
+            _ = disconnect_rx.recv() => exit_err("Daemon connection lost."),
         }
     }
 }
 
-fn parse_port_mode(mode: &str) -> PortMode {
-    match mode {
-        "reliable-ordered" | "ro" => PortMode::ReliableOrdered,
-        "reliable-unordered" | "ru" => PortMode::ReliableUnordered,
-        "unreliable-unordered" | "uu" => PortMode::UnreliableUnordered,
-        _ => {
-            eprintln!(
-                "Unknown mode '{}'. Use reliable-ordered, reliable-unordered, or unreliable-unordered.",
-                mode
-            );
-            std::process::exit(1);
-        }
+/// Resolve an identity label or ServiceId, or exit with `<what> '<id>': <error>`.
+async fn resolve_or_exit(client: &IpcServiceApi, id: &str, what: &str) -> ServiceId {
+    match client.resolve_identity(id).await {
+        Ok(sid) => sid,
+        Err(e) => exit_err(&format!("{} '{}': {}", what, id, e)),
     }
 }
 
@@ -1289,16 +1230,13 @@ async fn create_throwaway(client: &IpcServiceApi) -> ServiceId {
         .await
     {
         Ok(sid) => sid,
-        Err(e) => {
-            eprintln!("Failed to create a throwaway identity: {}", e);
-            std::process::exit(1);
-        }
+        Err(e) => exit_err(&format!("Failed to create a throwaway identity: {}", e)),
     }
 }
 
-async fn cmd_connect(cli: &Cli, target: &str, mode: &str, port: &str, ephemeral: bool) {
+async fn cmd_connect(cli: &Cli, target: &str, mode: ModeArg, port: &str, ephemeral: bool) {
     let client = connect_daemon(cli).await;
-    let mode = parse_port_mode(mode);
+    let mode = PortMode::from(mode);
     let source = if ephemeral {
         let sid = create_throwaway(&client).await;
         eprintln!("Connecting as throwaway identity {}.", sid);
@@ -1314,10 +1252,7 @@ async fn cmd_connect(cli: &Cli, target: &str, mode: &str, port: &str, ephemeral:
 
     let conn = match client.connect_to_as(target, mode, port, source).await {
         Ok(c) => c,
-        Err(e) => {
-            eprintln!("Connection failed: {}", e);
-            std::process::exit(1);
-        }
+        Err(e) => exit_err(&format!("Connection failed: {}", e)),
     };
 
     eprintln!(
@@ -1330,21 +1265,15 @@ async fn cmd_connect(cli: &Cli, target: &str, mode: &str, port: &str, ephemeral:
     stdio_bridge(&conn, &mut disconnect_rx).await;
 }
 
-async fn cmd_listen(cli: &Cli, identity: &Option<String>, mode: &str, port: &str, ephemeral: bool) {
+async fn cmd_listen(cli: &Cli, identity: &Option<String>, mode: ModeArg, port: &str, ephemeral: bool) {
     let client = connect_daemon(cli).await;
-    let mode = parse_port_mode(mode);
+    let mode = PortMode::from(mode);
 
     let service_id = if ephemeral {
         create_throwaway(&client).await
     } else {
         let id_str = identity.as_deref().unwrap_or("default");
-        match client.resolve_identity(id_str).await {
-            Ok(sid) => sid,
-            Err(e) => {
-                eprintln!("Failed to resolve identity '{}': {}", id_str, e);
-                std::process::exit(1);
-            }
-        }
+        resolve_or_exit(&client, id_str, "Failed to resolve identity").await
     };
 
     // `connect` derives the wire port from the label it resolved and the
@@ -1367,10 +1296,7 @@ async fn cmd_listen(cli: &Cli, identity: &Option<String>, mode: &str, port: &str
     };
     let listener = match listening {
         Ok(listener) => listener,
-        Err(e) => {
-            eprintln!("Listen failed: {}", e);
-            std::process::exit(1);
-        }
+        Err(e) => exit_err(&format!("Listen failed: {}", e)),
     };
     eprintln!(
         "Listening on {} mode {:?} port '{}'.",
@@ -1452,10 +1378,7 @@ async fn cmd_listen(cli: &Cli, identity: &Option<String>, mode: &str, port: &str
                     }
                 }
             }
-            _ = disconnect_rx.recv() => {
-                eprintln!("Daemon connection lost.");
-                std::process::exit(1);
-            }
+            _ = disconnect_rx.recv() => exit_err("Daemon connection lost."),
         }
     }
 }
@@ -1470,27 +1393,17 @@ async fn cmd_tarify(cli: &Cli, identity: Option<&str>, command: &[String]) {
 
     // Validate identity exists if specified.
     if let Some(id) = identity {
-        match client.resolve_identity(id).await {
-            Ok(_) => {}
-            Err(e) => {
-                eprintln!("Unknown identity '{}': {}", id, e);
-                std::process::exit(1);
-            }
-        }
+        resolve_or_exit(&client, id, "Unknown identity").await;
     }
 
     let socks_addrs = match client.socks_addr().await {
         Ok(addrs) => addrs,
-        Err(e) => {
-            eprintln!("Failed to get SOCKS proxy address from daemon: {}", e);
-            std::process::exit(1);
-        }
+        Err(e) => exit_err(&format!("Failed to get SOCKS proxy address from daemon: {}", e)),
     };
 
     if socks_addrs.is_empty() {
         eprintln!("SOCKS proxy is disabled on the daemon.");
-        eprintln!("Enable it in tarnetd.toml or start tarnetd with SOCKS enabled.");
-        std::process::exit(1);
+        exit_err("Enable it in tarnetd.toml or start tarnetd with SOCKS enabled.");
     }
 
     let proxy_addr = socks_addrs[0];
@@ -1518,10 +1431,7 @@ async fn cmd_tarify(cli: &Cli, identity: Option<&str>, command: &[String]) {
 
     match status {
         Ok(s) => std::process::exit(s.code().unwrap_or(1)),
-        Err(e) => {
-            eprintln!("Failed to execute '{}': {}", command[0], e);
-            std::process::exit(1);
-        }
+        Err(e) => exit_err(&format!("Failed to execute '{}': {}", command[0], e)),
     }
 }
 
@@ -1559,15 +1469,14 @@ fn find_preload_lib() -> String {
     }
 
     eprintln!("Cannot find {}", name);
-    eprintln!("Set TARIFY_PRELOAD_PATH or place it next to the tarnet binary.");
-    std::process::exit(1);
+    exit_err("Set TARIFY_PRELOAD_PATH or place it next to the tarnet binary.");
 }
 
 // ── Tunnel ──
 
 async fn cmd_tunnel(
     cli: &Cli,
-    protocol: &str,
+    protocol: Protocol,
     addr: &str,
     port: Option<&str>,
     name: Option<&str>,
@@ -1587,10 +1496,7 @@ async fn cmd_tunnel(
 
     // Resolve identity (validates it exists).
     let id_str = identity.unwrap_or("default");
-    let service_id = match client.resolve_identity(id_str).await {
-        Ok(sid) => sid,
-        Err(e) => exit_err(&format!("Unknown identity '{}': {}", id_str, e)),
-    };
+    let service_id = resolve_or_exit(&client, id_str, "Unknown identity").await;
 
     // TNS label: explicit --name or random tun-xxxxxxxx.
     let label = match name {
@@ -1608,7 +1514,7 @@ async fn cmd_tunnel(
         Err(e) => exit_err(&format!("Failed to check label '{}': {}", label, e)),
     }
 
-    let mode = if protocol == "udp" {
+    let mode = if protocol == Protocol::Udp {
         PortMode::UnreliableUnordered
     } else {
         PortMode::ReliableOrdered
@@ -1678,7 +1584,7 @@ async fn cmd_tunnel(
     // label (e.g. "default") would only resolve for the publisher.
     let socks_addrs = client.socks_addr().await.unwrap_or_default();
     let public_name = format!("{}.{}", label, service_id);
-    println!("{} ({})", bold("tarnet tunnel"), protocol);
+    println!("{} ({})", bold("tarnet tunnel"), protocol.as_str());
     println!("  {} {} -> {}", dim("forward"), public_name, local_addr);
     if let Some(p) = pool {
         let svc = service.unwrap_or(&label);
@@ -1687,7 +1593,7 @@ async fn cmd_tunnel(
     println!();
     println!("  {}", dim("# connect from the tarnet CLI:"));
     println!("  tarnet connect {} --port {}", public_name, port_name);
-    if !socks_addrs.is_empty() && protocol == "tcp" && port_name.parse::<u16>().is_ok() {
+    if !socks_addrs.is_empty() && protocol == Protocol::Tcp && port_name.parse::<u16>().is_ok() {
         let proxy = socks_addrs[0];
         println!(
             "  {}  socks5h://{}  ->  {}:{}",
@@ -1706,7 +1612,6 @@ async fn cmd_tunnel(
     let accept_listener = listener.clone();
     let local_for_accept = local_addr.clone();
     let label_for_accept = label.clone();
-    let proto_for_accept = protocol.to_string();
     let accept_handle = tokio::spawn(async move {
         loop {
             match accept_client.accept(&accept_listener).await {
@@ -1717,9 +1622,8 @@ async fn cmd_tunnel(
                     eprintln!("[+] {} {}", dim("conn"), short);
                     let local = local_for_accept.clone();
                     let svc = label_for_accept.clone();
-                    let proto = proto_for_accept.clone();
                     tokio::spawn(async move {
-                        if proto == "udp" {
+                        if protocol == Protocol::Udp {
                             tarnet_expose::expose::pipe_udp(conn, &local, &svc).await;
                         } else {
                             tarnet_expose::expose::pipe_tcp(conn, &local, &svc).await;
@@ -1793,7 +1697,7 @@ fn random_hex8() -> String {
     use std::io::Read;
     let mut b = [0u8; 4];
     match std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)) {
-        Ok(()) => b.iter().map(|x| format!("{:02x}", x)).collect(),
+        Ok(()) => tarnet_api::hex(&b),
         Err(_) => "00000000".to_string(),
     }
 }
@@ -2041,8 +1945,7 @@ fn lpad_dim(s: &str, width: usize) -> String {
 }
 
 fn short_peer(peer: &tarnet_api::types::PeerId) -> String {
-    let hex: String = peer.0[..8].iter().map(|b| format!("{:02x}", b)).collect();
-    hex
+    tarnet_api::hex(&peer.0[..8])
 }
 
 /// Censor a private address: show first 8 and last 4 chars, replace middle with "...".
@@ -2183,23 +2086,19 @@ async fn cmd_reload(cli: &Cli) {
     let client = connect_daemon(cli).await;
     match client.reload().await {
         Ok(()) => println!("Reload triggered."),
-        Err(e) => {
-            eprintln!("Reload failed: {}", e);
-            std::process::exit(1);
-        }
+        Err(e) => exit_err(&format!("Reload failed: {}", e)),
     }
 }
 
 // ── Helpers ──
 
 fn parse_dht_hash(hex_str: &str) -> [u8; 64] {
-    let bytes = hex_decode(hex_str);
+    let bytes = tarnet_api::hex_decode(hex_str).unwrap_or_default();
     if bytes.len() != 64 {
-        eprintln!(
+        exit_err(&format!(
             "Invalid hash: expected 128 hex chars, got {}",
             hex_str.len()
-        );
-        std::process::exit(1);
+        ));
     }
     let mut hash = [0u8; 64];
     hash.copy_from_slice(&bytes);
@@ -2209,21 +2108,17 @@ fn parse_dht_hash(hex_str: &str) -> [u8; 64] {
 fn parse_service_id(input: &str) -> ServiceId {
     match ServiceId::parse(input) {
         Ok(sid) => sid,
-        Err(_) => {
-            eprintln!("'{}' doesn't look like a ServiceId", input);
-            std::process::exit(1);
-        }
+        Err(_) => exit_err(&format!("'{}' doesn't look like a ServiceId", input)),
     }
 }
 
 fn parse_peer_id(hex_str: &str) -> PeerId {
-    let bytes = hex_decode(hex_str);
+    let bytes = tarnet_api::hex_decode(hex_str).unwrap_or_default();
     if bytes.len() != 32 {
-        eprintln!(
+        exit_err(&format!(
             "Invalid peer ID: expected 64 hex chars, got {}",
             hex_str.len()
-        );
-        std::process::exit(1);
+        ));
     }
     let mut id = [0u8; 32];
     id.copy_from_slice(&bytes);
@@ -2249,8 +2144,7 @@ fn parse_algos(names: &[String]) -> Vec<u32> {
             .into_iter()
             .find(|a| tarnet_api::bundle::name(*a) == n.trim().to_ascii_lowercase());
             id.unwrap_or_else(|| {
-                eprintln!("Unknown algorithm: {n}");
-                std::process::exit(1);
+                exit_err(&format!("Unknown algorithm: {n}"));
             })
         })
         .collect()
@@ -2260,29 +2154,14 @@ fn parse_privacy(s: &str, intro_points: u8) -> tarnet_api::types::PrivacyLevel {
     match s {
         "public" => tarnet_api::types::PrivacyLevel::Public,
         "hidden" if intro_points == 0 => {
-            eprintln!("A hidden identity needs at least 1 intro point (--intro-points); with 0 it cannot be reached.");
-            std::process::exit(1);
+            exit_err("A hidden identity needs at least 1 intro point (--intro-points); with 0 it cannot be reached.");
         }
         "hidden" => tarnet_api::types::PrivacyLevel::Hidden { intro_points },
-        other => {
-            eprintln!(
+        other => exit_err(&format!(
                 "Unknown privacy level: {}. Use 'public' or 'hidden'.",
                 other
-            );
-            std::process::exit(1);
-        }
+            )),
     }
-}
-
-fn hex_decode(s: &str) -> Vec<u8> {
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("Invalid hex"))
-        .collect()
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
 #[cfg(test)]

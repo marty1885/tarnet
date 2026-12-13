@@ -49,12 +49,6 @@ const INNER_DOMAIN: &[u8] = b"tarnet tns label records v5\0";
 /// clocks that disagree.
 pub const CLOCK_SKEW: u64 = 300;
 
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 /// What a resolver needs to find and open a zone's labels: its SID and its
 /// P-521 blind key (a rooted identity's certificate `blind-key`, or a
 /// throwaway's own key).
@@ -144,36 +138,39 @@ fn sign_blinded(owner: &Keypair, label: &str, lane: u8, message: &[u8]) -> Resul
     Ok((*sk.public(), sk.sign(message, &rnd).to_vec()))
 }
 
-/// The key sealing one lane under `suite`: derived from the name (anyone who
-/// knows SID and label can read it) and a fresh salt, so each seal uses its
-/// own key and the zero nonce is safe.
-fn lane_seal_key(
-    suite: crate::suite::Choice,
-    sid: &ServiceId,
-    label: &str,
-    lane: u8,
-    salt: &[u8],
-) -> Zeroizing<[u8; 32]> {
-    use crate::suite::HashOps as _;
-    let lane_key = suite.hash.kdf(
-        "tarnet tns label encryption v3",
-        &[sid.as_bytes(), &(label.len() as u16).to_be_bytes(), label.as_bytes(), &[lane]],
-    );
-    suite.hash.kdf("tarnet tns lane seal v1", &[&*lane_key, salt])
+/// What tells one use of the sealed-blob format from another: the KDF
+/// labels, the public name the key derives from (hash input parts), and the
+/// associated data that precedes the pair.
+pub(crate) struct SealDomain<'a> {
+    pub name_kdf: &'a str,
+    pub seal_kdf: &'a str,
+    pub name: &'a [&'a [u8]],
+    pub aad: &'a [u8],
 }
 
-fn seal_aad(q: &DhtId, pair: &[u8]) -> Vec<u8> {
-    [SEAL_AAD, q.as_bytes(), pair].concat()
+impl SealDomain<'_> {
+    /// The key sealing one blob under `suite`: derived from the name (anyone
+    /// who knows it can read) and a fresh salt, so each seal uses its own
+    /// key and the zero nonce is safe.
+    fn key(&self, suite: crate::suite::Choice, salt: &[u8]) -> Zeroizing<[u8; 32]> {
+        use crate::suite::HashOps as _;
+        let name_key = suite.hash.kdf(self.name_kdf, self.name);
+        suite.hash.kdf(self.seal_kdf, &[&*name_key, salt])
+    }
+
+    fn aad_with(&self, pair: &[u8]) -> Vec<u8> {
+        [self.aad, pair].concat()
+    }
 }
 
-/// Seal `plaintext` for one lane: `hash || cipher || salt || aead`.
-fn seal_lane(suite: crate::suite::Choice, sid: &ServiceId, label: &str, lane: u8, q: &DhtId, plaintext: &[u8]) -> Vec<u8> {
+/// Seal `plaintext` under `suite`: `hash(u16) || cipher(u16) || salt(32) || aead`.
+pub(crate) fn seal(suite: crate::suite::Choice, domain: &SealDomain, plaintext: &[u8]) -> Vec<u8> {
     use crate::suite::CipherOps as _;
     let pair = suite.to_bytes();
     let mut salt = [0u8; SALT_LEN];
     rand::rngs::OsRng.fill_bytes(&mut salt);
-    let key = lane_seal_key(suite, sid, label, lane, &salt);
-    let ct = suite.cipher.seal(&key, &crate::suite::ZERO_NONCE, &seal_aad(q, &pair), plaintext);
+    let key = domain.key(suite, &salt);
+    let ct = suite.cipher.seal(&key, &crate::suite::ZERO_NONCE, &domain.aad_with(&pair), plaintext);
     let mut out = Vec::with_capacity(PAIR_LEN + SALT_LEN + ct.len());
     out.extend_from_slice(&pair);
     out.extend_from_slice(&salt);
@@ -181,14 +178,36 @@ fn seal_lane(suite: crate::suite::Choice, sid: &ServiceId, label: &str, lane: u8
     out
 }
 
-/// Reverse of [`seal_lane`]; `None` for a pair our policy refuses.
-fn open_lane(sid: &ServiceId, label: &str, lane: u8, q: &DhtId, sealed: &[u8]) -> Option<Vec<u8>> {
+/// Reverse of [`seal`]; `None` for a pair our policy refuses, a short blob,
+/// or a failed AEAD check.
+pub(crate) fn open_sealed(domain: &SealDomain, sealed: &[u8]) -> Option<Vec<u8>> {
     use crate::suite::CipherOps as _;
     let ((hash, cipher), rest) = crate::suite::Choice::decode_raw(sealed)?;
     let suite = crate::suite::policy().accept(hash, cipher)?;
     let (salt, ct) = rest.split_at_checked(SALT_LEN)?;
-    let key = lane_seal_key(suite, sid, label, lane, salt);
-    suite.cipher.open(&key, &crate::suite::ZERO_NONCE, &seal_aad(q, &sealed[..PAIR_LEN]), ct)
+    let key = domain.key(suite, salt);
+    suite.cipher.open(&key, &crate::suite::ZERO_NONCE, &domain.aad_with(&sealed[..PAIR_LEN]), ct)
+}
+
+/// Run `f` with the lane seal's domain: the name is SID, label and lane,
+/// and the associated data binds the lane's location.
+fn with_lane_domain<T>(sid: &ServiceId, label: &str, lane: u8, q: &DhtId, f: impl FnOnce(&SealDomain) -> T) -> T {
+    f(&SealDomain {
+        name_kdf: "tarnet tns label encryption v3",
+        seal_kdf: "tarnet tns lane seal v1",
+        name: &[sid.as_bytes(), &(label.len() as u16).to_be_bytes(), label.as_bytes(), &[lane]],
+        aad: &[SEAL_AAD, q.as_bytes()].concat(),
+    })
+}
+
+/// Seal `plaintext` for one lane: `hash || cipher || salt || aead`.
+fn seal_lane(suite: crate::suite::Choice, sid: &ServiceId, label: &str, lane: u8, q: &DhtId, plaintext: &[u8]) -> Vec<u8> {
+    with_lane_domain(sid, label, lane, q, |d| seal(suite, d, plaintext))
+}
+
+/// Reverse of [`seal_lane`]; `None` for a pair our policy refuses.
+fn open_lane(sid: &ServiceId, label: &str, lane: u8, q: &DhtId, sealed: &[u8]) -> Option<Vec<u8>> {
+    with_lane_domain(sid, label, lane, q, |d| open_sealed(d, sealed))
 }
 
 fn inner_message(
@@ -295,7 +314,7 @@ pub fn build(
     set: &[u8],
     ttl: std::time::Duration,
 ) -> Result<VerifiedRecord> {
-    build_expiring(owner, label, lane, sequence, unix_now() + ttl.as_secs(), ttl, set)
+    build_expiring(owner, label, lane, sequence, crate::dht::unix_secs() + ttl.as_secs(), ttl, set)
 }
 
 fn build_expiring(
@@ -338,6 +357,19 @@ pub(crate) fn lane_pair(policy: &crate::suite::SuitePolicy, lane: u8) -> crate::
         hash: hashes[h % hashes.len()],
         cipher: ciphers[c % ciphers.len()],
     }
+}
+
+/// The distinct pairs the lanes are sealed under: with a small policy two
+/// lanes can share one.
+pub(crate) fn distinct_lane_pairs(policy: &crate::suite::SuitePolicy) -> Vec<crate::suite::Choice> {
+    let mut pairs = Vec::new();
+    for lane in 0..LANES {
+        let pair = lane_pair(policy, lane);
+        if !pairs.contains(&pair) {
+            pairs.push(pair);
+        }
+    }
+    pairs
 }
 
 #[cfg(test)]
@@ -422,15 +454,9 @@ pub struct Opened {
 
 /// Open a label candidate: check its envelope, decrypt it, and verify the
 /// zone's signature inside, including its expiry. A rooted zone's
-/// certificate must be in `certs`.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn open(certs: &CertStore, zone: &ZoneKeys, label: &str, lane: u8, record: &DhtRecord) -> Option<Opened> {
-    open_or_need(certs, zone, label, lane, record).ok()
-}
-
-/// [`open`], saying which certificate to fetch when the inner signature
-/// names one the store doesn't hold (the owner recertified since this node
-/// last saw it): `Err(Some(r))`. `Err(None)` for anything else.
+/// certificate must be in `certs`. When the inner signature names one the
+/// store doesn't hold (the owner recertified since this node last saw it),
+/// says which to fetch: `Err(Some(r))`. `Err(None)` for anything else.
 pub fn open_or_need(
     certs: &CertStore,
     zone: &ZoneKeys,
@@ -492,7 +518,7 @@ fn open_inner(
     {
         return None;
     }
-    let now = unix_now();
+    let now = crate::dht::unix_secs();
     if now > expires_at.saturating_add(CLOCK_SKEW) {
         return None;
     }
@@ -552,17 +578,17 @@ mod tests {
             assert_ne!(rec.signer_pubkey[..], z.blind[..]);
             assert_ne!(rec.signer, owner.peer_id());
             assert!(!rec.value.windows(pk.len()).any(|window| window == pk));
-            let got = open(&certs, &z, "ssh", 0, rec).unwrap();
+            let got = open_or_need(&certs, &z, "ssh", 0, rec).unwrap();
             assert_eq!(got.records, vec![super::super::TnsRecord::Text("secret endpoint".into())]);
             assert_eq!(got.sequence, 17);
             assert!(got.expires <= rec.expires);
-            assert!(open(&certs, &z, "www", 0, rec).is_none());
-            assert!(open(&certs, &z, "ssh", 1, rec).is_none());
+            assert!(open_or_need(&certs, &z, "www", 0, rec).is_err());
+            assert!(open_or_need(&certs, &z, "ssh", 1, rec).is_err());
             let wrong = ZoneKeys {
                 sid: ServiceId([3; 32]),
                 ..z.clone()
             };
-            assert!(open(&certs, &wrong, "ssh", 0, rec).is_none());
+            assert!(open_or_need(&certs, &wrong, "ssh", 0, rec).is_err());
         }
     }
 
@@ -571,12 +597,12 @@ mod tests {
         let owner = Keypair::generate_light_identity();
         let (z, certs) = zone(&owner);
         let set = super::super::serialize_record_set(&[super::super::TnsRecord::Text("old".into())]);
-        let now = unix_now();
+        let now = crate::dht::unix_secs();
         let stale = build_expiring(&owner, "ssh", 0, 1, now - CLOCK_SKEW - 1, DEFAULT, &set).unwrap();
-        assert!(open(&certs, &z, "ssh", 0, stale.record()).is_none());
+        assert!(open_or_need(&certs, &z, "ssh", 0, stale.record()).is_err());
         // Within the clock-skew allowance it still opens, briefly.
         let skewed = build_expiring(&owner, "ssh", 0, 1, now - 10, DEFAULT, &set).unwrap();
-        let got = open(&certs, &z, "ssh", 0, skewed.record()).unwrap();
+        let got = open_or_need(&certs, &z, "ssh", 0, skewed.record()).unwrap();
         assert!(got.expires <= std::time::Instant::now() + std::time::Duration::from_secs(CLOCK_SKEW));
     }
 
@@ -585,7 +611,7 @@ mod tests {
         let owner = Keypair::generate_light_identity();
         let (z, _) = zone(&owner);
         let rec = record(&owner, 1);
-        assert!(open(&CertStore::new(), &z, "ssh", 0, rec.record()).is_none());
+        assert!(open_or_need(&CertStore::new(), &z, "ssh", 0, rec.record()).is_err());
     }
 
     #[test]
@@ -696,7 +722,7 @@ mod tests {
             // envelope and work pass, but reader authentication must fail.
             let candidate = seal_candidate(&owner, "ssh", 0, &tampered, DEFAULT).unwrap();
             assert!(verify_envelope(candidate.record()).is_ok());
-            assert!(open(&certs, &z, "ssh", 0, candidate.record()).is_none());
+            assert!(open_or_need(&certs, &z, "ssh", 0, candidate.record()).is_err());
         }
     }
 

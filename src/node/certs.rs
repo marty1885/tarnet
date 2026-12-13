@@ -48,8 +48,8 @@ const MIN_CHUNK: usize = 1024;
 /// can't hold every fetch permit.
 const MAX_FETCHES_PER_PEER: usize = 4;
 /// How much of a certificate one `CertChunk` or `CertData` relay message
-/// carries when we serve it (the wire allows up to
-/// [`crate::wire::CERT_CHUNK`]). Small enough to cross a 1 KB/s
+/// carries when we serve it (the wire allows any chunk that fits one
+/// message). Small enough to cross a 1 KB/s
 /// link, shared with other traffic, within `CHUNK_TIMEOUT`: a 35 KB
 /// certificate on a slow radio link must still arrive.
 const SERVE_CHUNK: usize = 4 * 1024;
@@ -321,6 +321,64 @@ impl Default for CertFetchState {
     }
 }
 
+/// Ask a source for the certificate `r` names, slice by slice, and return
+/// its bytes if they are the certificate `r` names. `key` is the waiter key
+/// for a slice's offset, `send` sends one request. A lost slice is asked for
+/// again (a few times, waiting longer each time); a source that misbehaves,
+/// or takes past [`FETCH_DEADLINE`], is dropped. A request that cannot be
+/// sent counts as a miss if `retry_send`, else ends the fetch.
+async fn fetch_chunks<K, Fut>(
+    r: &RootedRef,
+    waiters: &Waiters<K>,
+    key: impl Fn(u32) -> K,
+    floor: Duration,
+    retry_send: bool,
+    send: impl Fn(CertRequestMsg) -> Fut,
+) -> Option<Vec<u8>>
+where
+    K: Hash + Eq + Copy,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let deadline = tokio::time::Instant::now() + FETCH_DEADLINE;
+    let mut got = Collect::default();
+    let mut misses = 0;
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        let offset = got.offset();
+        let mut waiter = wait_chunk(waiters, key(offset));
+        let req = CertRequestMsg {
+            ext: Default::default(),
+            sid: r.sid.0,
+            cert_id: r.cert_id,
+            offset,
+        };
+        let sent = tokio::time::timeout_at(deadline, send(req)).await;
+        let wait = deadline.min(tokio::time::Instant::now() + chunk_wait(misses, floor));
+        let chunk = match sent {
+            Ok(Ok(())) => tokio::time::timeout_at(wait, &mut waiter.rx).await.ok().and_then(|c| c.ok()),
+            _ if retry_send => None,
+            _ => return None,
+        };
+        drop(waiter);
+        let Some(chunk) = chunk else {
+            misses += 1;
+            if misses >= CHUNK_TRIES || tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            continue;
+        };
+        match got.add(&chunk) {
+            Ok(true) => break,
+            Ok(false) => misses = 0,
+            Err(()) => return None,
+        }
+    }
+    let bytes = got.bytes;
+    (bytes.get(1..33) == Some(r.sid.as_bytes()) && tarnet_api::cert::cert_id(&bytes) == r.cert_id).then_some(bytes)
+}
+
 /// How long to wait for a chunk after `misses` unanswered asks: doubling
 /// from [`CHUNK_FIRST_WAIT`] (or `floor`, if longer) up to [`CHUNK_TIMEOUT`].
 /// A lost request costs a short wait, not the longest.
@@ -436,8 +494,7 @@ impl Node {
     /// certificates are fetched only here (application requests), never on
     /// a peer's say-so.
     pub async fn fetch_replaced_cert(&self, r: RootedRef) -> bool {
-        let held = |certs: &crate::identity::CertStore| matches!(certs.lookup_historic(&r), Lookup::Found(_));
-        if held(&self.certs) || self.fetch_cert(r, None).await || held(&self.certs) {
+        if self.certs.holds_historic(&r) || self.fetch_cert(r, None).await || self.certs.holds_historic(&r) {
             return true;
         }
         // Apps verify signatures handed to them by others, so the DHT
@@ -457,7 +514,6 @@ impl Node {
     }
 
     async fn search_cert_archive(&self, r: RootedRef) -> bool {
-        let held = |certs: &crate::identity::CertStore| matches!(certs.lookup_historic(&r), Lookup::Found(_));
         let deadline = Instant::now() + DHT_TIMEOUT;
         let mut search = self.dht_search(crate::dht::cert_archive_key(&r.sid, &r.cert_id), deadline).await;
         while let Some(record) = search.next().await {
@@ -487,21 +543,9 @@ impl Node {
             }
             let bytes = match crate::dht::CertPointer::parse(&rec.value) {
                 Some(Ok(pointer)) => {
-                    let mut bytes = Vec::with_capacity(pointer.len as usize);
-                    let mut complete = true;
-                    for handle in &pointer.chunks {
-                        let left = deadline.saturating_duration_since(Instant::now());
-                        match self.dht_get_content(handle, left).await {
-                            Some(chunk) => bytes.extend_from_slice(&chunk),
-                            None => {
-                                complete = false;
-                                break;
-                            }
-                        }
-                    }
-                    if !complete || bytes.len() != pointer.len as usize {
+                    let Some(bytes) = self.fetch_pointed_bytes(&pointer, deadline).await else {
                         continue;
-                    }
+                    };
                     bytes
                 }
                 Some(Err(_)) => continue,
@@ -511,11 +555,23 @@ impl Node {
                 continue;
             }
             let certs = self.certs.clone();
-            if crate::cpu::offload(move || certs.insert_historic(&bytes)).await.is_ok() && held(&self.certs) {
+            if crate::cpu::offload(move || certs.insert_historic(&bytes)).await.is_ok() && self.certs.holds_historic(&r) {
                 return true;
             }
         }
-        held(&self.certs)
+        self.certs.holds_historic(&r)
+    }
+
+    /// The certificate a pointer names, gathered chunk by chunk before
+    /// `deadline`. `None` if a chunk is missing or the length is off; the
+    /// caller checks the certificate id.
+    pub(crate) async fn fetch_pointed_bytes(&self, pointer: &crate::dht::CertPointer, deadline: Instant) -> Option<Vec<u8>> {
+        let mut bytes = Vec::with_capacity(pointer.len as usize);
+        for handle in &pointer.chunks {
+            let left = deadline.saturating_duration_since(Instant::now());
+            bytes.extend_from_slice(&self.dht_get_content(handle, left).await?);
+        }
+        (bytes.len() == pointer.len as usize).then_some(bytes)
     }
 
     pub(super) async fn forget_cert_publication(&self, sid: &tarnet_api::types::ServiceId) {
@@ -525,7 +581,7 @@ impl Node {
     /// Make sure the certificate `r` names is in the store: ask `from`, then
     /// the DHT. Returns whether it is there now.
     pub async fn fetch_cert(&self, r: RootedRef, from: Option<PeerId>) -> bool {
-        if matches!(self.certs.lookup(&r), Lookup::Found(_)) {
+        if self.certs.holds(&r) {
             return true;
         }
         if self.certs.is_superseded(&r) || self.cert_fetch.failed.lock().unwrap().contains_key(&r) {
@@ -534,7 +590,7 @@ impl Node {
         let lead = match take_turn(&self.cert_fetch.in_flight, r) {
             Turn::Follow(mut rx) => {
                 let _ = rx.wait_for(|v| v.is_some()).await;
-                return matches!(self.certs.lookup(&r), Lookup::Found(_));
+                return self.certs.holds(&r);
             }
             Turn::Lead(lead) => lead,
         };
@@ -569,11 +625,11 @@ impl Node {
                 let (rec, certs) = (rec.clone(), self.certs.clone());
                 let _ = crate::cpu::offload(move || crate::dht::VerifiedRecord::verify_incoming(rec, &certs)).await;
             }
-            if matches!(self.certs.lookup(&r), Lookup::Found(_)) {
+            if self.certs.holds(&r) {
                 return lead.finish(true);
             }
         }
-        let found = matches!(self.certs.lookup(&r), Lookup::Found(_));
+        let found = self.certs.holds(&r);
         if !found {
             let _ = self.cert_fetch.failed.lock().unwrap().upsert(r, ());
         }
@@ -581,55 +637,33 @@ impl Node {
     }
 
     async fn fetch_cert_from(&self, peer: PeerId, r: &RootedRef) -> Result<bool> {
-        let deadline = tokio::time::Instant::now() + FETCH_DEADLINE;
-        let mut got = Collect::default();
-        let mut misses = 0;
         let floor = self.chunk_airtime(&peer).await * 2;
-        loop {
-            if tokio::time::Instant::now() >= deadline {
-                return Ok(false);
-            }
-            let offset = got.offset();
-            let key = (peer, *r, offset);
-            let mut waiter = wait_chunk(&self.cert_fetch.waiters, key);
-            let req = CertRequestMsg {
-                ext: Default::default(),
-                sid: r.sid.0,
-                cert_id: r.cert_id,
-                offset,
-            };
-            let sent = tokio::time::timeout_at(deadline, self.send_to_peer(&peer, &req.to_wire().encode())).await;
-            let wait = deadline.min(tokio::time::Instant::now() + chunk_wait(misses, floor));
-            let chunk = match sent {
-                Ok(Ok(())) => tokio::time::timeout_at(wait, &mut waiter.rx).await.ok().and_then(|c| c.ok()),
-                _ => None,
-            };
-            drop(waiter);
-            let Some(chunk) = chunk else {
-                misses += 1;
-                if misses >= CHUNK_TRIES || tokio::time::Instant::now() >= deadline {
-                    return Ok(false);
-                }
-                continue;
-            };
-            match got.add(&chunk) {
-                Ok(true) => break,
-                Ok(false) => misses = 0,
-                Err(()) => return Ok(false),
-            }
-        }
-        let bytes = got.bytes;
-        if bytes.get(1..33) != Some(r.sid.as_bytes()) || tarnet_api::cert::cert_id(&bytes) != r.cert_id {
+        // A send that fails costs a try, like a lost reply.
+        let Some(bytes) = fetch_chunks(
+            r,
+            &self.cert_fetch.waiters,
+            |offset| (peer, *r, offset),
+            floor,
+            true,
+            |req| async move { self.send_to_peer(&peer, &req.to_wire().encode()).await },
+        )
+        .await
+        else {
             return Ok(false);
-        }
+        };
+        Ok(self.insert_fetched(bytes, r.sid, &format!("from {peer:?}")).await)
+    }
+
+    /// Accept a fetched certificate into the store. Network fetches take
+    /// current certificates only; replaced ones reach the store through
+    /// `import_certificate`.
+    async fn insert_fetched(&self, bytes: Vec<u8>, sid: tarnet_api::types::ServiceId, source: &str) -> bool {
         let certs = self.certs.clone();
-        // Network fetches take current certificates only; replaced ones
-        // reach the store through `import_certificate`.
         match crate::cpu::offload(move || certs.insert(&bytes)).await {
-            Ok(c) => Ok(c.sid == r.sid),
+            Ok(c) => c.sid == sid,
             Err(e) => {
-                log::debug!("certificate from {:?} refused: {}", peer, e);
-                Ok(false)
+                log::debug!("certificate {} refused: {}", source, e);
+                false
             }
         }
     }
@@ -689,7 +723,7 @@ impl Node {
     /// authenticating, a service registering), slice by slice. Falls back to
     /// the DHT. Returns whether the certificate is in the store now.
     pub(crate) async fn fetch_cert_over_circuit(&self, end: CircuitEnd, r: RootedRef) -> bool {
-        if matches!(self.certs.lookup(&r), Lookup::Found(_)) {
+        if self.certs.holds(&r) {
             return true;
         }
         if self.certs.is_superseded(&r) {
@@ -700,7 +734,7 @@ impl Node {
         let lead = match take_turn(&self.cert_fetch.circuit_in_flight, r) {
             Turn::Follow(mut rx) => {
                 let _ = rx.wait_for(|v| v.is_some()).await;
-                return matches!(self.certs.lookup(&r), Lookup::Found(_));
+                return self.certs.holds(&r);
             }
             Turn::Lead(lead) => lead,
         };
@@ -726,9 +760,6 @@ impl Node {
     }
 
     async fn fetch_cert_from_circuit(&self, end: CircuitEnd, r: &RootedRef) -> bool {
-        let deadline = tokio::time::Instant::now() + FETCH_DEADLINE;
-        let mut got = Collect::default();
-        let mut misses = 0;
         let via = match end.neighbour() {
             Some(peer) => Some(peer),
             None => self.circuits.outbound.lock().await.get(&end.circuit_id()).map(|c| c.first_hop),
@@ -737,55 +768,22 @@ impl Node {
             Some(peer) => self.chunk_airtime(&peer).await * 2,
             None => Duration::ZERO,
         };
-        loop {
-            if tokio::time::Instant::now() >= deadline {
-                return false;
-            }
-            let offset = got.offset();
-            let key = (end.neighbour(), end.circuit_id(), *r, offset);
-            let mut waiter = wait_chunk(&self.cert_fetch.circuit_waiters, key);
-            let req = CertRequestMsg {
-                ext: Default::default(),
-                sid: r.sid.0,
-                cert_id: r.cert_id,
-                offset,
-            };
-            let sent = tokio::time::timeout_at(
-                deadline,
-                self.send_cert_cell(end, crate::circuit::RelayCellCommand::CertRequest, &req.to_bytes()),
-            )
-            .await;
-            let wait = deadline.min(tokio::time::Instant::now() + chunk_wait(misses, floor));
-            let chunk = match sent {
-                Ok(Ok(())) => tokio::time::timeout_at(wait, &mut waiter.rx).await.ok().and_then(|c| c.ok()),
-                _ => return false,
-            };
-            drop(waiter);
-            let Some(chunk) = chunk else {
-                // A lost cell loses the slice; ask again.
-                misses += 1;
-                if misses >= CHUNK_TRIES || tokio::time::Instant::now() >= deadline {
-                    return false;
-                }
-                continue;
-            };
-            match got.add(&chunk) {
-                Ok(true) => break,
-                Ok(false) => misses = 0,
-                Err(()) => return false,
-            }
-        }
-        if got.bytes.get(1..33) != Some(r.sid.as_bytes()) || tarnet_api::cert::cert_id(&got.bytes) != r.cert_id {
+        // A send that fails ends the fetch: the circuit is gone.
+        let Some(bytes) = fetch_chunks(
+            r,
+            &self.cert_fetch.circuit_waiters,
+            |offset| (end.neighbour(), end.circuit_id(), *r, offset),
+            floor,
+            false,
+            |req| async move {
+                self.send_cert_cell(end, crate::circuit::RelayCellCommand::CertRequest, &req.to_bytes()).await
+            },
+        )
+        .await
+        else {
             return false;
-        }
-        let (certs, bytes, sid) = (self.certs.clone(), got.bytes, r.sid);
-        match crate::cpu::offload(move || certs.insert(&bytes)).await {
-            Ok(c) => c.sid == sid,
-            Err(e) => {
-                log::debug!("certificate over circuit refused: {}", e);
-                false
-            }
-        }
+        };
+        self.insert_fetched(bytes, r.sid, "over circuit").await
     }
 
     pub(super) async fn send_cert_cell(&self, end: CircuitEnd, cmd: crate::circuit::RelayCellCommand, data: &[u8]) -> Result<()> {

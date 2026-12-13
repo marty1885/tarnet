@@ -361,11 +361,8 @@ async fn send_cell(
         let hop = map
             .get_mut(&(key.circuit_id, key.from_peer))
             .ok_or_else(|| Error::Protocol("stream backward keys gone".into()))?;
-        let n = hop.counter;
-        hop.counter = n
-            .checked_add(1)
-            .ok_or_else(|| Error::Crypto("backward counter exhausted".into()))?;
-        super::circuit::seal_backward_cell(&mut hop.keys, n, key.circuit_id, &body)
+        hop.seal(key.circuit_id, &body)
+            .ok_or_else(|| Error::Crypto("backward counter exhausted".into()))?
     };
     // Loss here is safe: reliable channels retain the plaintext until its ACK.
     sender

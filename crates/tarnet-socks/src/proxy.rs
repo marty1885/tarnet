@@ -4,7 +4,7 @@ use std::sync::Arc;
 use log::{debug, error, info, warn};
 use tarnet_api::service::{PortMode, ServiceApi};
 use tarnet_api::ServiceId;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 
@@ -184,7 +184,7 @@ async fn handle_connect<S: ServiceApi + 'static>(
         Ok(conn) => {
             info!("Tarnet route to {}:{}", hostname, port);
             socks5::send_success(&mut stream).await?;
-            splice(stream, conn).await;
+            tarnet_api::service::splice_tcp(stream, conn).await;
             Ok(())
         }
         Err(e) => {
@@ -197,40 +197,6 @@ async fn handle_connect<S: ServiceApi + 'static>(
                 Ok(())
             }
         }
-    }
-}
-
-/// Shuttle bytes bidirectionally between a SOCKS client TCP stream and a tarnet
-/// circuit connection until either side closes.
-async fn splice(mut stream: TcpStream, conn: tarnet_api::service::Connection) {
-    let (mut read_half, mut write_half) = stream.split();
-
-    let upload = async {
-        let mut buf = vec![0u8; 8192];
-        loop {
-            match read_half.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if conn.send(&buf[..n]).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    };
-
-    let download = async {
-        while let Ok(payload) = conn.recv().await {
-            if write_half.write_all(&payload).await.is_err() {
-                break;
-            }
-        }
-    };
-
-    // Dropping both halves closes the client socket as soon as either side ends.
-    tokio::select! {
-        _ = upload => {}
-        _ = download => {}
     }
 }
 
@@ -293,7 +259,7 @@ async fn handle_pool_route<S: ServiceApi + 'static>(
     };
 
     socks5::send_success(&mut stream).await?;
-    splice(stream, conn).await;
+    tarnet_api::service::splice_tcp(stream, conn).await;
     Ok(())
 }
 
@@ -482,22 +448,10 @@ async fn handle_udp_associate<S: ServiceApi + 'static>(
                             Err(_) => break,
                         };
 
-                        let addr = {
-                            let guard = client_addr_send.lock().await;
-                            match *guard {
-                                Some(a) => a,
-                                None => continue,
-                            }
-                        };
-
-                        // Build the SOCKS5 UDP response header.
-                        let header =
-                            build_udp_header(&hostname, port);
-                        let mut packet = Vec::with_capacity(header.len() + payload.len());
-                        packet.extend_from_slice(&header);
-                        packet.extend_from_slice(&payload);
-
-                        if let Err(e) = udp_send.send_to(&packet, addr).await {
+                        if let Err(e) =
+                            send_to_client(&udp_send, &client_addr_send, &hostname, port, &payload)
+                                .await
+                        {
                             debug!("UDP send_to error: {}", e);
                             break;
                         }
@@ -578,20 +532,10 @@ async fn handle_udp_associate<S: ServiceApi + 'static>(
                             }
                         };
 
-                        let addr = {
-                            let guard = client_addr_send.lock().await;
-                            match *guard {
-                                Some(a) => a,
-                                None => continue,
-                            }
-                        };
-
-                        let header = build_udp_header(&host, port);
-                        let mut packet = Vec::with_capacity(header.len() + n);
-                        packet.extend_from_slice(&header);
-                        packet.extend_from_slice(&buf[..n]);
-
-                        if let Err(e) = udp_send.send_to(&packet, addr).await {
+                        if let Err(e) =
+                            send_to_client(&udp_send, &client_addr_send, &host, port, &buf[..n])
+                                .await
+                        {
                             debug!("UDP send_to client error: {}", e);
                             break;
                         }
@@ -653,6 +597,25 @@ fn parse_udp_addr(buf: &[u8], atyp: u8) -> Option<(String, u16, usize)> {
         }
         _ => None,
     }
+}
+
+/// Wrap `payload` in a SOCKS5 UDP header naming its origin and send it to the
+/// client's last-seen address. Does nothing until the client has sent a datagram.
+async fn send_to_client(
+    udp: &UdpSocket,
+    client_addr: &tokio::sync::Mutex<Option<SocketAddr>>,
+    hostname: &str,
+    port: u16,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let Some(addr) = *client_addr.lock().await else {
+        return Ok(());
+    };
+    let header = build_udp_header(hostname, port);
+    let mut packet = Vec::with_capacity(header.len() + payload.len());
+    packet.extend_from_slice(&header);
+    packet.extend_from_slice(payload);
+    udp.send_to(&packet, addr).await.map(|_| ())
 }
 
 /// Build a SOCKS5 UDP response header: RSV(2) + FRAG(1) + ATYP(1) + DST.ADDR + DST.PORT.

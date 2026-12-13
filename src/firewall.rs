@@ -97,7 +97,6 @@ pub struct Rule {
 ///  - **Routing**: route advertisements (always between neighbors).
 ///  - **Dht**: put, get, response, watch — DHT queries.
 ///  - **Tunnel**: key exchange / response — tunnel negotiation.
-///  - **Channel**: open, data, ack, close — reliable streams over tunnels.
 ///  - **Data**: overlay-routed payloads (`Data`, `EncryptedData`).
 ///    These are the envelope for tunnel key exchange, WebRTC signaling,
 ///    and other inner protocols, so they form their own flow.
@@ -109,7 +108,6 @@ enum ProtoCategory {
     Routing = 1,
     Dht = 2,
     Tunnel = 3,
-    Channel = 4,
     Data = 5,
     Circuit = 6,
 }
@@ -150,11 +148,6 @@ fn proto_category(mt: MessageType) -> ProtoCategory {
 
         MessageType::TunnelKeyExchange | MessageType::TunnelKeyResponse => ProtoCategory::Tunnel,
 
-        MessageType::ChannelOpen
-        | MessageType::ChannelData
-        | MessageType::ChannelAck
-        | MessageType::ChannelClose => ProtoCategory::Channel,
-
         MessageType::Data | MessageType::EncryptedData => ProtoCategory::Data,
 
         MessageType::CircuitCreate
@@ -182,8 +175,8 @@ pub(crate) fn category_bit(mt: MessageType) -> u8 {
 /// fw.add_rule(Match::Probability(0.5), Action::Drop);
 ///
 /// // Only allow established connections (block unsolicited inbound)
+/// let mut fw = Firewall::with_policy(Action::Drop);
 /// fw.add_rule(Match::State(ConnState::Established), Action::Accept);
-/// fw.set_default_policy(Action::Drop);
 /// ```
 pub struct Firewall {
     rules: Vec<Rule>,
@@ -237,47 +230,6 @@ impl Firewall {
         id
     }
 
-    /// Insert a rule at a specific position in the chain.
-    pub fn insert_rule(&mut self, index: usize, condition: Match, action: Action) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        let idx = index.min(self.rules.len());
-        self.rules.insert(
-            idx,
-            Rule {
-                id,
-                label: None,
-                condition,
-                action,
-            },
-        );
-        id
-    }
-
-    /// Remove a rule by id.  Returns true if found.
-    pub fn remove_rule(&mut self, rule_id: u64) -> bool {
-        let before = self.rules.len();
-        self.rules.retain(|r| r.id != rule_id);
-        self.rules.len() < before
-    }
-
-    /// Remove all rules.
-    pub fn flush_rules(&mut self) {
-        self.rules.clear();
-    }
-
-    /// Set the default policy (verdict when no rule matches).
-    pub fn set_default_policy(&mut self, action: Action) {
-        self.default_policy = action;
-    }
-
-    /// Number of rules in the chain.
-    pub fn rule_count(&self) -> usize {
-        self.rules.len()
-    }
-
-    // ── Connection tracking ──
-
     // ── Evaluation ──
 
     /// Evaluate an inbound message, walking the rule chain: first match
@@ -307,9 +259,8 @@ mod tests {
 
     #[test]
     fn established_follows_what_the_link_sent() {
-        let mut fw = Firewall::default();
+        let mut fw = Firewall::with_policy(Action::Drop);
         fw.add_rule(Match::State(ConnState::Established), Action::Accept);
-        fw.set_default_policy(Action::Drop);
         let peer = PeerId([1; 32]);
         let get = WireMessage::new(MessageType::DhtGet, vec![]);
         assert_eq!(fw.evaluate(&peer, &get, false), Action::Drop);

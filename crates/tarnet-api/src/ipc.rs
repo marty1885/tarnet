@@ -64,7 +64,7 @@ pub const METHOD_DEFAULT_SERVICE_ID: u16 = 0x0016;
 pub const METHOD_CONNECT: u16 = 0x0017;
 pub const METHOD_LISTEN: u16 = 0x0018;
 pub const METHOD_ACCEPT: u16 = 0x0019;
-pub const METHOD_PUBLISH_HIDDEN_SERVICE: u16 = 0x001A;
+// 0x001A is reserved (formerly PUBLISH_HIDDEN_SERVICE); do not reuse it.
 pub const METHOD_LISTEN_HIDDEN: u16 = 0x001B;
 pub const METHOD_CONNECT_TO: u16 = 0x001C;
 
@@ -322,39 +322,47 @@ pub const IPC_MIN_VERSION: u16 = 6;
 /// Magic bytes for version handshake.
 pub const IPC_MAGIC: &[u8; 4] = b"TNET";
 
-/// Perform version handshake as the client side.
-pub async fn handshake_client<S: AsyncReadExt + AsyncWriteExt + Unpin>(
-    stream: &mut S,
-) -> ApiResult<u16> {
+/// Our 8-byte hello: magic, our version, the minimum version we accept.
+fn hello_bytes() -> [u8; 8] {
     let mut buf = [0u8; 8];
     buf[..4].copy_from_slice(IPC_MAGIC);
     buf[4..6].copy_from_slice(&IPC_VERSION.to_be_bytes());
     buf[6..8].copy_from_slice(&IPC_MIN_VERSION.to_be_bytes());
-    stream.write_all(&buf).await?;
+    buf
+}
+
+/// Check the peer's hello against our version range and return the version
+/// to speak. `peer` names the other side ("server" or "client") in errors.
+fn check_peer_hello(peer: &str, hello: &[u8; 8]) -> ApiResult<u16> {
+    if &hello[..4] != IPC_MAGIC {
+        return Err(ApiError::Protocol("invalid IPC magic".into()));
+    }
+    let peer_version = u16::from_be_bytes([hello[4], hello[5]]);
+    let peer_min = u16::from_be_bytes([hello[6], hello[7]]);
+
+    if IPC_VERSION < peer_min {
+        return Err(ApiError::Protocol(format!(
+            "{peer} requires IPC version >= {peer_min}, we are {IPC_VERSION}"
+        )));
+    }
+    if peer_version < IPC_MIN_VERSION {
+        return Err(ApiError::Protocol(format!(
+            "{peer} IPC version {peer_version} too old, we require >= {IPC_MIN_VERSION}"
+        )));
+    }
+    Ok(peer_version.min(IPC_VERSION))
+}
+
+/// Perform version handshake as the client side.
+pub async fn handshake_client<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    stream: &mut S,
+) -> ApiResult<u16> {
+    stream.write_all(&hello_bytes()).await?;
     stream.flush().await?;
 
     let mut server_buf = [0u8; 8];
     stream.read_exact(&mut server_buf).await?;
-    if &server_buf[..4] != IPC_MAGIC {
-        return Err(ApiError::Protocol("invalid IPC magic".into()));
-    }
-    let server_version = u16::from_be_bytes([server_buf[4], server_buf[5]]);
-    let server_min = u16::from_be_bytes([server_buf[6], server_buf[7]]);
-
-    if IPC_VERSION < server_min {
-        return Err(ApiError::Protocol(format!(
-            "server requires IPC version >= {}, we are {}",
-            server_min, IPC_VERSION
-        )));
-    }
-    if server_version < IPC_MIN_VERSION {
-        return Err(ApiError::Protocol(format!(
-            "server IPC version {} too old, we require >= {}",
-            server_version, IPC_MIN_VERSION
-        )));
-    }
-
-    Ok(server_version.min(IPC_VERSION))
+    check_peer_hello("server", &server_buf)
 }
 
 /// Perform version handshake as the server side.
@@ -363,39 +371,19 @@ pub async fn handshake_server<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 ) -> ApiResult<u16> {
     let mut client_buf = [0u8; 8];
     stream.read_exact(&mut client_buf).await?;
-    if &client_buf[..4] != IPC_MAGIC {
-        return Err(ApiError::Protocol("invalid IPC magic".into()));
+    // Our hello goes out before the verdict, so a rejected client still
+    // learns our version range.
+    if &client_buf[..4] == IPC_MAGIC {
+        stream.write_all(&hello_bytes()).await?;
+        stream.flush().await?;
     }
-    let client_version = u16::from_be_bytes([client_buf[4], client_buf[5]]);
-    let client_min = u16::from_be_bytes([client_buf[6], client_buf[7]]);
-
-    let mut buf = [0u8; 8];
-    buf[..4].copy_from_slice(IPC_MAGIC);
-    buf[4..6].copy_from_slice(&IPC_VERSION.to_be_bytes());
-    buf[6..8].copy_from_slice(&IPC_MIN_VERSION.to_be_bytes());
-    stream.write_all(&buf).await?;
-    stream.flush().await?;
-
-    if IPC_VERSION < client_min {
-        return Err(ApiError::Protocol(format!(
-            "client requires IPC version >= {}, we are {}",
-            client_min, IPC_VERSION
-        )));
-    }
-    if client_version < IPC_MIN_VERSION {
-        return Err(ApiError::Protocol(format!(
-            "client IPC version {} too old, we require >= {}",
-            client_version, IPC_MIN_VERSION
-        )));
-    }
-
-    Ok(client_version.min(IPC_VERSION))
+    check_peer_hello("client", &client_buf)
 }
 
 // ── MessagePack payload helpers ──
 
 /// Encode a value as MessagePack bytes for IPC payload.
-pub fn encode_payload<T: serde::Serialize>(value: &T) -> Vec<u8> {
+pub fn encode_payload<T: serde::Serialize + ?Sized>(value: &T) -> Vec<u8> {
     rmp_serde::to_vec(value).expect("msgpack encode failed")
 }
 

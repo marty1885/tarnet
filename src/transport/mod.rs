@@ -9,9 +9,50 @@ pub mod ws;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex};
 
 use crate::types::{Error, Result};
+
+/// Write one u32-big-endian length-prefixed frame of at most `max` bytes,
+/// handing the body to `writer` in pieces of `chunk` bytes (a slow link's
+/// backpressure works per write) and flushing at the end.
+pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    data: &[u8],
+    max: usize,
+    chunk: usize,
+) -> Result<()> {
+    if data.len() > max {
+        return Err(Error::Wire(format!("frame {} bytes exceeds limit {}", data.len(), max)));
+    }
+    writer.write_u32(data.len() as u32).await?;
+    for piece in data.chunks(chunk) {
+        writer.write_all(piece).await?;
+    }
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Read one length-prefixed frame into `buf`, refusing a length above `max`
+/// or above `buf` before reading the body. Returns the frame length.
+pub(crate) async fn read_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+    max: usize,
+) -> Result<usize> {
+    let len = reader.read_u32().await? as usize;
+    if len > max || len > buf.len() {
+        return Err(Error::Wire(format!(
+            "frame {} bytes exceeds limit {} / buffer {}",
+            len,
+            max,
+            buf.len()
+        )));
+    }
+    reader.read_exact(&mut buf[..len]).await?;
+    Ok(len)
+}
 
 /// Abstract transport for sending and receiving framed messages.
 /// Implementations handle framing internally (e.g., length-prefix for TCP).

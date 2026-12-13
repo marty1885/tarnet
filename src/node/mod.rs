@@ -80,9 +80,6 @@ const CERT_FLOOR_SAVE_INTERVAL: Duration = Duration::from_secs(60);
 const OWN_RECORD_REPUBLISH_INTERVAL: Duration = Duration::from_secs(1800);
 /// Minimum time between link-up-triggered republishes of our own records.
 const LINK_UP_REPUBLISH_MIN_INTERVAL: Duration = Duration::from_secs(60);
-/// Safety-net fallback for the retransmit task: maximum sleep when there are
-/// no unacked packets or when no notify arrives.  Replaces the old 250ms poll.
-const RETRANSMIT_SAFETY_INTERVAL: Duration = Duration::from_secs(5);
 /// How long seen key-exchange nonces are cached (local monotonic time): long
 /// enough to answer an initiator's retries; lasting replay protection is the
 /// tunnel's own memory (`Tunnel::kex_nonces`).
@@ -110,11 +107,9 @@ const CIRCUIT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const CIRCUIT_IDLE_THRESHOLD: Duration = Duration::from_secs(30);
 /// Declare a circuit dead if no activity within this duration.
 const CIRCUIT_DEAD_TIMEOUT: Duration = Duration::from_secs(90);
-/// Cooldown before building a replacement backup circuit after failover.
-const CIRCUIT_REBUILD_COOLDOWN: Duration = Duration::from_secs(5);
 
 /// Info sent when an outbound circuit is dropped, so a background task can
-/// handle async cleanup (destroy message, connection teardown, multipath failover).
+/// handle async cleanup (destroy message, connection teardown).
 struct CircuitDropEvent {
     circuit_id: u32,
     first_hop: PeerId,
@@ -157,15 +152,11 @@ impl std::ops::DerefMut for ManagedCircuit {
     }
 }
 
-/// Channel lifecycle events delivered to the application.
+/// Peer lifecycle events delivered to the application.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ChannelEvent {
-    /// A reliable channel was declared dead (no ACK received within timeout).
-    Dead {
-        channel_id: u32,
-        remote_peer: PeerId,
-    },
-    /// A peer's link went down — all tunnels/channels to that peer are broken.
+    /// A peer's link went down — all tunnels to that peer are broken.
     PeerDisconnected { peer_id: PeerId },
 }
 
@@ -342,8 +333,6 @@ pub struct CircuitState {
     /// processed in FIFO order rather than racing in spawned tasks.
     /// Key: (circuit_id, from_peer) → sender into that circuit's processing task.
     pub relay_queues: Arc<Mutex<HashMap<(u32, PeerId), mpsc::Sender<WireMessage>>>>,
-    /// Multipath circuit groups: destination → CircuitGroup.
-    pub groups: Arc<Mutex<crate::multipath::CircuitGroupTable>>,
     /// Initiator: circuits waiting for TRUNCATED from their last built hop.
     pub pending_truncates: Arc<Mutex<HashMap<u32, oneshot::Sender<()>>>>,
     /// Initiator: circuits waiting for the answer to an end-to-end rekey.
@@ -418,7 +407,6 @@ impl CircuitState {
             ))),
             hop_backward_keys: Arc::new(Mutex::new(HashMap::new())),
             relay_queues: Arc::new(Mutex::new(HashMap::new())),
-            groups: Arc::new(Mutex::new(crate::multipath::CircuitGroupTable::new())),
             pending_truncates: Arc::new(Mutex::new(HashMap::new())),
             pending_layer_rekeys: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -496,40 +484,6 @@ impl HiddenServiceState {
                 Duration::from_secs(2 * crate::tns::ZONE_ROOT_TTL as u64),
             ))),
             introduce_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_INTRODUCTIONS)),
-        }
-    }
-}
-
-/// Channel state grouped together.
-#[derive(Clone)]
-pub struct ChannelState {
-    /// Channels by local handle (see [`crate::channel::ChannelTable`]).
-    pub channels: Arc<Mutex<crate::channel::ChannelTable>>,
-    /// Per-channel data handlers: channel_id → sender for data on that channel.
-    /// Channels with a handler deliver data here instead of app_tx.
-    pub data_handlers: Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>>>,
-    /// Port listeners: port_hash → sender that receives (peer_id, channel_id, data_rx)
-    /// when a new channel opens on that port.
-    pub port_listeners: Arc<
-        Mutex<
-            HashMap<
-                [u8; 32],
-                mpsc::UnboundedSender<(PeerId, u32, mpsc::UnboundedReceiver<Vec<u8>>)>,
-            >,
-        >,
-    >,
-    /// Wakes the retransmit task when a reliable send occurs so it can
-    /// recalculate the next retransmit deadline instead of polling.
-    pub retransmit_notify: Arc<tokio::sync::Notify>,
-}
-
-impl ChannelState {
-    fn new() -> Self {
-        Self {
-            channels: Arc::new(Mutex::new(crate::channel::ChannelTable::default())),
-            data_handlers: Arc::new(Mutex::new(HashMap::new())),
-            port_listeners: Arc::new(Mutex::new(HashMap::new())),
-            retransmit_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 }
@@ -687,7 +641,7 @@ pub struct Node {
     routing_table: Arc<Mutex<RoutingTable>>,
     dht_store: Arc<Mutex<DhtStore>>,
     tunnel_table: Arc<Mutex<TunnelTable>>,
-    channel_state: ChannelState,
+    webrtc_signal: webrtc::WebRtcSignaling,
     event_tx: mpsc::Sender<NodeEvent>,
     event_rx: Mutex<Option<mpsc::Receiver<NodeEvent>>>,
     /// Lifecycle events (LinkUp/LinkDown) flow on a dedicated channel so they
@@ -704,7 +658,6 @@ pub struct Node {
     introducers: Arc<Mutex<Vec<PeerId>>>,
     /// Monotonically increasing sequence number for hello records.
     hello_sequence: Arc<Mutex<u64>>,
-    /// Pending key exchanges: initiator_nonce → (KEM offer, completion notifier, destination peer)
     /// Tunnel key exchanges we started, by nonce: the offer, who waits, the
     /// responder, and our signed bytes (the response signs over them).
     pending_key_exchanges: Arc<Mutex<crate::bounded::BoundedMap<[u8; 32], (KexOffer, oneshot::Sender<PeerId>, PeerId, Vec<u8>)>>>,
@@ -783,7 +736,6 @@ pub struct Node {
     /// Random secret embedded in hello records so only peers who have seen
     /// our hello can derive the WebRTC signaling channel port name.
     signaling_secret: [u8; 16],
-    /// Cache of peer signing/KEM public keys (populated during link handshake).
     /// Persistent write-through database (None for ephemeral/test nodes).
     db: Option<Arc<StateDb>>,
     /// Whether to announce on mainline DHT (set via enable_mainline).
@@ -1000,6 +952,31 @@ fn recertify_unless_trusted(
 }
 
 impl Node {
+    /// Run `f` every `period` (jittered, see [`jittered_interval`]) on a
+    /// background task, first sleeping `initial_delay` if given. The first
+    /// run is one jittered tick after that.
+    fn spawn_periodic<F, Fut>(
+        self: &Arc<Self>,
+        period: Duration,
+        initial_delay: Option<Duration>,
+        f: F,
+    ) where
+        F: Fn(Arc<Node>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let node = self.clone();
+        tokio::spawn(async move {
+            if let Some(delay) = initial_delay {
+                tokio::time::sleep(delay).await;
+            }
+            let mut interval = jittered_interval(period);
+            loop {
+                interval.tick().await;
+                f(node.clone()).await;
+            }
+        });
+    }
+
     pub fn new(identity: Keypair) -> Self {
         Self::build(
             identity,
@@ -1240,7 +1217,7 @@ impl Node {
             sender,
             dht_store: Arc::new(Mutex::new(dht_store)),
             tunnel_table: Arc::new(Mutex::new(TunnelTable::new())),
-            channel_state: ChannelState::new(),
+            webrtc_signal: Default::default(),
             event_tx,
             event_rx: Mutex::new(Some(event_rx)),
             lifecycle_tx,
@@ -1548,11 +1525,6 @@ impl Node {
             });
         }
 
-        // WebRTC signaling listener: accept incoming signaling on channel ports.
-        if self.webrtc_connector.is_some() {
-            self.start_webrtc_signaling_listener().await;
-        }
-
         // WebRTC auto-upgrade: periodically try to establish direct WebRTC
         // links to peers we can only reach via relay (cost > 1).
         if self.webrtc_connector.is_some() {
@@ -1570,14 +1542,9 @@ impl Node {
         // Proactive outbound fill: if we have spare outbound slots, connect
         // to peers from the k-bucket by looking up their Hello records.
         if self.link_floor > 0 {
-            let node = self.clone();
-            tokio::spawn(async move {
-                let every = (node.on_demand_idle / 4).clamp(Duration::from_secs(1), Duration::from_secs(60));
-                let mut interval = jittered_interval(every);
-                loop {
-                    interval.tick().await;
-                    node.reap_on_demand_links().await;
-                }
+            let every = (self.on_demand_idle / 4).clamp(Duration::from_secs(1), Duration::from_secs(60));
+            self.spawn_periodic(every, None, |node| async move {
+                node.reap_on_demand_links().await;
             });
         }
         if self.max_outbound > 0 || self.link_floor > 0 {
@@ -1597,33 +1564,19 @@ impl Node {
 
         // Tunnel key lifetime: rekey tunnels we initiated once they are an
         // hour old or have carried 65536 messages.
-        {
-            let node = self.clone();
-            tokio::spawn(async move {
-                let mut interval = jittered_interval(Duration::from_secs(60));
-                loop {
-                    interval.tick().await;
-                    node.rekey_tunnels().await;
-                    node.rekey_circuits().await;
-                }
-            });
-        }
+        self.spawn_periodic(Duration::from_secs(60), None, |node| async move {
+            node.rekey_tunnels().await;
+            node.rekey_circuits().await;
+        });
 
         // Pool claim lease refresh: re-publish active pool-endpoint claims before
         // their TTL so live endpoints persist and crashed ones expire (soft state).
-        {
-            let node = self.clone();
-            tokio::spawn(async move {
-                let mut interval = jittered_interval(POOL_CLAIM_REFRESH_INTERVAL);
-                loop {
-                    interval.tick().await;
-                    let n = node.refresh_pool_claims().await;
-                    if n > 0 {
-                        log::debug!("Refreshed {} pool claim(s)", n);
-                    }
-                }
-            });
-        }
+        self.spawn_periodic(POOL_CLAIM_REFRESH_INTERVAL, None, |node| async move {
+            let n = node.refresh_pool_claims().await;
+            if n > 0 {
+                log::debug!("Refreshed {} pool claim(s)", n);
+            }
+        });
 
         // Hidden service maintenance: periodically ensure all Hidden identities
         // have active intro points published.
@@ -1842,7 +1795,7 @@ impl Node {
                 return false;
             }
         }
-        let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) else {
+        let Some(node) = self.upgrade_self() else {
             return false;
         };
         let peer = *peer;
@@ -2058,9 +2011,8 @@ impl Node {
         });
 
         // Circuit drop cleanup task: handles async work triggered by the RAII
-        // drop guard (CircuitDestroy message, connection teardown, multipath failover).
+        // drop guard (CircuitDestroy message, connection teardown).
         let cd_sender = self.sender.clone();
-        let cd_groups = self.circuits.groups.clone();
         let cd_endpoints = self.endpoints.clone();
         let cd_stream_owners = self.endpoints.stream_owners.clone();
         let cd_relay_queues = self.circuits.relay_queues.clone();
@@ -2093,33 +2045,11 @@ impl Node {
                     .lock()
                     .await
                     .remove(&(ev.first_hop_circuit_id, ev.first_hop));
-
-                // Handle multipath failover
-                let mut groups = cd_groups.lock().await;
-                if let Some(group) = groups.find_by_circuit_mut(ev.circuit_id) {
-                    let role = group.remove_circuit(ev.circuit_id);
-                    if role == Some(crate::multipath::CircuitRole::Primary) {
-                        if let Some(new_primary) = group.promote_backup() {
-                            log::info!(
-                                "Multipath failover: circuit {} promoted to primary for {:?}",
-                                new_primary,
-                                group.destination,
-                            );
-                        } else {
-                            log::warn!(
-                                "Primary circuit {} died with no backup for {:?}",
-                                ev.circuit_id,
-                                group.destination,
-                            );
-                        }
-                    }
-                }
-                groups.gc();
             }
         });
 
         // Periodic circuit keepalive: send padding on idle circuits, destroy dead ones.
-        // Actual cleanup (destroy message, failover, connection teardown) is handled
+        // Actual cleanup (destroy message, connection teardown) is handled
         // automatically by the CircuitDropGuard when circuits are removed from the map.
         let ck_circuits = self.circuits.outbound.clone();
         let ck_sender = self.sender.clone();
@@ -2180,36 +2110,19 @@ impl Node {
         });
 
         // Tear down routed CREATEs that were never answered.
-        let half_open_ref = node_arc.clone();
-        tokio::spawn(async move {
-            let mut interval = jittered_interval(circuit::ROUTED_CREATE_TIMEOUT / 3);
-            loop {
-                interval.tick().await;
-                half_open_ref.expire_routed_creates().await;
-            }
+        node_arc.spawn_periodic(circuit::ROUTED_CREATE_TIMEOUT / 3, None, |node| async move {
+            node.expire_routed_creates().await;
         });
 
         // Tear down relay entries that stopped carrying cells.
-        let idle_ref = node_arc.clone();
-        tokio::spawn(async move {
-            let mut interval = jittered_interval(circuit::RELAY_IDLE_TIMEOUT / 10);
-            loop {
-                interval.tick().await;
-                idle_ref
-                    .expire_idle_relay_entries(circuit::RELAY_IDLE_TIMEOUT)
-                    .await;
-            }
+        node_arc.spawn_periodic(circuit::RELAY_IDLE_TIMEOUT / 10, None, |node| async move {
+            node.expire_idle_relay_entries(circuit::RELAY_IDLE_TIMEOUT).await;
         });
 
         // Periodic governor tick: decay strikes, update pressure, drain reports.
-        let gov_ref = node_arc.clone();
-        tokio::spawn(async move {
-            let mut interval = jittered_interval(crate::governor::GOVERNOR_TICK_INTERVAL);
-            loop {
-                interval.tick().await;
-                let ct_len = gov_ref.circuits.table.lock().await.len();
-                gov_ref.governor.lock().await.tick(ct_len);
-            }
+        node_arc.spawn_periodic(crate::governor::GOVERNOR_TICK_INTERVAL, None, |node| async move {
+            let ct_len = node.circuits.table.lock().await.len();
+            node.governor.lock().await.tick(ct_len);
         });
 
         // Periodic DHT expiry and stale state cleanup
@@ -2273,202 +2186,20 @@ impl Node {
             }
         });
 
-        // Demand-driven retransmit and dead channel detection.
-        // Instead of polling every 250ms, we sleep until the earliest retransmit
-        // deadline across all channels.  A Notify wakes us when a new reliable
-        // send occurs (which may set an earlier deadline).  A safety-net fallback
-        // caps the sleep at RETRANSMIT_SAFETY_INTERVAL so a missed notify only
-        // adds a few seconds of delay, not infinite stall.
-        let retransmit_channels = self.channel_state.channels.clone();
-        let retransmit_tunnel_table = self.tunnel_table.clone();
-        let retransmit_sender = self.sender.clone();
-        let retransmit_identity = self.identity.clone();
-        let retransmit_event_tx = self.channel_event_tx.clone();
-        let retransmit_notify = self.channel_state.retransmit_notify.clone();
-        tokio::spawn(async move {
-            loop {
-                // Compute the next deadline across all channels.
-                let deadline = {
-                    let channels = retransmit_channels.lock().await;
-                    channels.iter().filter_map(|(_, _, ch)| ch.next_wakeup()).min()
-                };
-
-                // Sleep until deadline, notify, or safety-net fallback.
-                match deadline {
-                    Some(at) => {
-                        let delay = at.saturating_duration_since(Instant::now());
-                        tokio::select! {
-                            _ = tokio::time::sleep(delay) => {}
-                            _ = retransmit_notify.notified() => {}
-                        }
-                    }
-                    None => {
-                        // No unacked data — wait for a send or safety fallback.
-                        tokio::select! {
-                            _ = tokio::time::sleep(RETRANSMIT_SAFETY_INTERVAL) => {}
-                            _ = retransmit_notify.notified() => {}
-                        }
-                    }
-                }
-
-                // Collect retransmit work and dead channels under the channels lock,
-                // then release it before doing I/O.
-                let (retransmits, dead_channels, reopens) = {
-                    let mut channels = retransmit_channels.lock().await;
-                    let mut retransmits: Vec<(u32, PeerId, Vec<(u32, Vec<u8>)>)> = Vec::new();
-                    let mut dead: Vec<(u32, PeerId)> = Vec::new();
-                    let mut reopens: Vec<(PeerId, Vec<u8>)> = Vec::new();
-                    let now = Instant::now();
-
-                    for (channel_id, remote_peer, ch) in channels.iter_mut() {
-                        if ch.is_dead() {
-                            dead.push((channel_id, *remote_peer));
-                            continue;
-                        }
-                        if ch.open_resend_due(now) {
-                            let open = ChannelOpenMsg {
-                                ext: Default::default(),
-                                channel_id: ch.channel_id,
-                                port: ch.port,
-                                reliable: ch.reliable,
-                                ordered: ch.ordered,
-                            };
-                            reopens.push((*remote_peer, open.to_wire().encode()));
-                        }
-                        let due = ch.retransmit_due();
-                        if !due.is_empty() {
-                            // On the wire, the channel's id, not our handle.
-                            retransmits.push((ch.channel_id, *remote_peer, due));
-                        }
-                    }
-
-                    for &(channel_id, _) in &dead {
-                        channels.remove(channel_id);
-                    }
-
-                    (retransmits, dead, reopens)
-                };
-
-                // Resend unconfirmed ChannelOpens ahead of the data behind them.
-                for (remote, inner) in reopens {
-                    let (encrypted, hints) = {
-                        let mut tt = retransmit_tunnel_table.lock().await;
-                        let Some(t) = tt.get_mut(&remote) else { continue };
-                        match t.encrypt(&crate::tunnel::frame_payload(crate::tunnel::PAYLOAD_CHANNEL, &inner)) {
-                            Ok(data) => (data, t.hints.clone()),
-                            Err(_) => continue,
-                        }
-                    };
-                    let msg = EncryptedDataMsg {
-                        ext: Default::default(),
-                        origin: retransmit_identity.peer_id(),
-                        destination: remote,
-                        ttl: crate::wire::DATA_TTL,
-                        hints: hints.clone(),
-                        data: encrypted,
-                    };
-                    let encoded = msg.to_wire_encrypted().encode();
-                    let _ = retransmit_sender.routed(&remote, &hints, &encoded)
-                    .await;
-                }
-
-                // Notify app of dead channels
-                for (channel_id, remote_peer) in &dead_channels {
-                    log::info!(
-                        "Channel {} to {:?} declared dead (no ACK timeout)",
-                        channel_id,
-                        remote_peer
-                    );
-                    let _ = retransmit_event_tx
-                        .send(ChannelEvent::Dead {
-                            channel_id: *channel_id,
-                            remote_peer: *remote_peer,
-                        })
-                        .await;
-                }
-
-                // Send retransmits — re-encrypt each via tunnel (fresh nonce)
-                for (channel_id, remote, packets) in retransmits {
-                    let mut tt = retransmit_tunnel_table.lock().await;
-                    let tunnel = match tt.get_mut(&remote) {
-                        Some(t) => t,
-                        None => continue,
-                    };
-                    let hints = tunnel.hints.clone();
-                    let mut encoded_msgs = Vec::new();
-                    for (seq, data) in &packets {
-                        let channel_data = ChannelDataMsg {
-                            channel_id,
-                            sequence: *seq,
-                            data: data.clone(),
-                        };
-                        let inner = channel_data.to_wire().encode();
-                        let encrypted = match tunnel.encrypt(&crate::tunnel::frame_payload(crate::tunnel::PAYLOAD_CHANNEL, &inner)) {
-                            Ok(data) => data,
-                            Err(e) => {
-                                log::warn!("Tunnel encryption failed for {:?}: {}", remote, e);
-                                continue;
-                            }
-                        };
-                        let msg = EncryptedDataMsg {
-                            ext: Default::default(),
-                            origin: retransmit_identity.peer_id(),
-                            destination: remote,
-                            ttl: crate::wire::DATA_TTL,
-                            hints: hints.clone(),
-                            data: encrypted,
-                        };
-                        encoded_msgs.push((*seq, msg.to_wire_encrypted().encode()));
-                    }
-                    drop(tt);
-
-                    // Route each retransmit
-                    for (seq, encoded) in encoded_msgs {
-                        let result = retransmit_sender.routed(&remote, &hints, &encoded)
-                        .await;
-                        if result.is_ok() {
-                            log::trace!(
-                                "Retransmitted ch {} seq {} to {:?}",
-                                channel_id,
-                                seq,
-                                remote
-                            );
-                        }
-                    }
-                }
-            }
-        });
-
         // Periodic hello record publishing
-        let hello_node = node_arc.clone();
-        tokio::spawn(async move {
-            // Wait a bit for initial links to establish
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            // Twice within a hello's lifetime; link changes publish it too.
-            let mut interval = jittered_interval(hello_node.hello_ttl() / 2);
-            loop {
-                interval.tick().await;
-                hello_node.publish_hello().await;
-            }
+        // Twice within a hello's lifetime; link changes publish it too. The
+        // first waits a bit for initial links to establish.
+        node_arc.spawn_periodic(self.hello_ttl() / 2, Some(Duration::from_secs(2)), |node| async move {
+            node.publish_hello().await;
         });
 
         // Owners keep their records alive: republish our own records, and keep
         // local watches' walks fresh as the topology changes.
-        let republish_node = node_arc.clone();
-        tokio::spawn(async move {
-            let mut interval = jittered_interval(OWN_RECORD_REPUBLISH_INTERVAL);
-            loop {
-                interval.tick().await;
-                republish_node.dht_republish_own().await;
-            }
+        node_arc.spawn_periodic(OWN_RECORD_REPUBLISH_INTERVAL, None, |node| async move {
+            node.dht_republish_own().await;
         });
-        let watch_node = node_arc.clone();
-        tokio::spawn(async move {
-            let mut interval = jittered_interval(dht::WATCH_REFRESH_INTERVAL);
-            loop {
-                interval.tick().await;
-                watch_node.dht_refresh_watches().await;
-            }
+        node_arc.spawn_periodic(dht::WATCH_REFRESH_INTERVAL, None, |node| async move {
+            node.dht_refresh_watches().await;
         });
 
         // Process events. Lifecycle events (LinkUp/LinkDown) are polled with bias
@@ -2685,7 +2416,7 @@ impl Node {
 
         if is_first {
             self.governor.lock().await.peer_connected(peer_id);
-            if let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) {
+            if let Some(node) = self.upgrade_self() {
                 self.peer_lanes
                     .lock()
                     .unwrap()
@@ -2861,7 +2592,7 @@ impl Node {
             .send(ChannelEvent::PeerDisconnected { peer_id })
             .await;
         if !self.links.lock().await.is_empty() {
-            if let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) {
+            if let Some(node) = self.upgrade_self() {
                 self.schedule_link_up_republish(&node).await;
             }
         }
@@ -3018,9 +2749,7 @@ impl Node {
 
                 // Bootstrap peers (always available, highest priority).
                 for addr in bootstrap_addrs.lock().await.iter() {
-                    if let Some(connect_addr) = resolve_bootstrap_addr(addr) {
-                        seeds.push((connect_addr, None));
-                    }
+                    seeds.push((resolve_bootstrap_addr(addr), None));
                 }
 
                 {
@@ -3212,13 +2941,6 @@ impl Node {
             }
             MessageType::EncryptedData => {
                 self.handle_encrypted_data(from, &msg.payload).await?;
-            }
-            MessageType::ChannelOpen
-            | MessageType::ChannelData
-            | MessageType::ChannelAck
-            | MessageType::ChannelClose => {
-                // These arrive inside tunnel data, not directly on links
-                log::warn!("Received channel message outside tunnel from {:?}", from);
             }
             MessageType::HandshakeHello
             | MessageType::HandshakeAuth
@@ -3575,9 +3297,7 @@ impl Node {
 
     /// Update bandwidth rates on an already-running node (e.g. config reload).
     pub async fn update_bandwidth_limits(&self, upload_rate: u64, download_rate: u64) {
-        self.bandwidth
-            .update_rates(upload_rate, download_rate)
-            .await;
+        self.bandwidth.set_rates(upload_rate, download_rate);
         self.links.lock().await.routing_notify().notify_one();
     }
 
@@ -3776,50 +3496,48 @@ async fn bootstrap_single_peer(
     let mut first_attempt = true;
 
     loop {
-        let resolved = resolve_bootstrap_addr(&addr);
+        let connect_addr = resolve_bootstrap_addr(&addr);
 
-        if let Some(connect_addr) = resolved {
-            match discovery.connect(&connect_addr).await {
-                Ok(transport) => {
-                    match PeerLink::initiator(transport, &identity, None).await {
-                        Ok(link) => {
-                            let link = Arc::new(link);
-                            let remote = link.remote_peer();
-                            log::info!("Bootstrap connected to {:?} via {}", remote, addr);
-                            let registered_link = Arc::downgrade(&link);
-                            let _ = event_tx.send(NodeEvent::LinkUp(remote, link)).await;
+        match discovery.connect(&connect_addr).await {
+            Ok(transport) => {
+                match PeerLink::initiator(transport, &identity, None).await {
+                    Ok(link) => {
+                        let link = Arc::new(link);
+                        let remote = link.remote_peer();
+                        log::info!("Bootstrap connected to {:?} via {}", remote, addr);
+                        let registered_link = Arc::downgrade(&link);
+                        let _ = event_tx.send(NodeEvent::LinkUp(remote, link)).await;
 
-                            backoff = INITIAL_BACKOFF;
-                            first_attempt = true;
+                        backoff = INITIAL_BACKOFF;
+                        first_attempt = true;
 
-                            // Wait until this link drops, then retry
-                            loop {
-                                tokio::time::sleep(Duration::from_secs(5)).await;
-                                if !links.lock().await.contains_link(&remote, &registered_link) {
-                                    log::info!(
-                                        "Bootstrap link to {:?} lost, reconnecting...",
-                                        remote
-                                    );
-                                    break;
-                                }
+                        // Wait until this link drops, then retry
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            if !links.lock().await.contains_link(&remote, &registered_link) {
+                                log::info!(
+                                    "Bootstrap link to {:?} lost, reconnecting...",
+                                    remote
+                                );
+                                break;
                             }
-                            continue;
                         }
-                        Err(e) => {
-                            if first_attempt {
-                                log::error!("Bootstrap handshake to {} failed: {}", addr, e);
-                            } else {
-                                log::debug!("Bootstrap handshake to {} failed: {}", addr, e);
-                            }
+                        continue;
+                    }
+                    Err(e) => {
+                        if first_attempt {
+                            log::error!("Bootstrap handshake to {} failed: {}", addr, e);
+                        } else {
+                            log::debug!("Bootstrap handshake to {} failed: {}", addr, e);
                         }
                     }
                 }
-                Err(e) => {
-                    if first_attempt {
-                        log::error!("Bootstrap connect to {} failed: {}", addr, e);
-                    } else {
-                        log::debug!("Bootstrap connect to {} failed: {}", addr, e);
-                    }
+            }
+            Err(e) => {
+                if first_attempt {
+                    log::error!("Bootstrap connect to {} failed: {}", addr, e);
+                } else {
+                    log::debug!("Bootstrap connect to {} failed: {}", addr, e);
                 }
             }
         }
@@ -3840,16 +3558,10 @@ async fn bootstrap_single_peer(
 ///   - `ws://host/path`      → pass through, connect via WebSocket
 ///   - `wss://host/path`     → pass through, connect via WebSocket
 ///   - `host:port`           → legacy bare address, connect via TCP
-fn resolve_bootstrap_addr(addr: &str) -> Option<String> {
-    if addr.starts_with("tcp://") {
-        Some(addr.strip_prefix("tcp://").unwrap().to_string())
-    } else if addr.starts_with("ws://") || addr.starts_with("wss://") {
-        Some(addr.to_string())
-    } else {
-        // Bare address (hostname:port or ip:port) — return as-is,
-        // DNS resolution happens inside TcpStream::connect
-        Some(addr.to_string())
-    }
+fn resolve_bootstrap_addr(addr: &str) -> String {
+    // `ws://`, `wss://` and bare addresses (hostname:port or ip:port) pass
+    // through; DNS resolution happens inside TcpStream::connect.
+    addr.strip_prefix("tcp://").unwrap_or(addr).to_string()
 }
 
 /// Resolve a mainline DHT bootstrap address to a TCP connect string.
@@ -3989,11 +3701,7 @@ mod tests {
     }
 
     fn temp_db(name: &str) -> (Arc<crate::state::StateDb>, std::path::PathBuf) {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("tarnet-{}-{}.sqlite3", name, nanos));
+        let path = crate::state::temp_db_path(name);
         (Arc::new(crate::state::StateDb::open(&path).unwrap()), path)
     }
 
@@ -4474,11 +4182,7 @@ mod tests {
     async fn db_restores_pq_default_identity() {
         use crate::state::StateDb;
 
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("tarnet-node-pq-{}.sqlite3", nanos));
+        let path = crate::state::temp_db_path("node-pq");
 
         let original_identity = Keypair::generate();
         assert_eq!(original_identity.identity.signing_algo(), SigningAlgo::Machine);

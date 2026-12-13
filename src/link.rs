@@ -728,6 +728,19 @@ fn frame_plain_for(transport: &dyn Transport) -> usize {
         .max(crate::link_frame::MIN_FRAME_PLAIN)
 }
 
+/// Size of a message record's header inside a frame (mirrors `link_frame`).
+const MESSAGE_RECORD_HEADER: usize = 3;
+
+/// Frames a wire message of `len` bytes occupies at `frame_plain` plaintext
+/// bytes per frame: one if it fits whole, else fragments.
+fn frames_for(len: usize, frame_plain: usize) -> usize {
+    if len + MESSAGE_RECORD_HEADER <= frame_plain {
+        1
+    } else {
+        len.div_ceil(frame_plain.saturating_sub(crate::link_frame::FRAGMENT_HEADER).max(1))
+    }
+}
+
 /// Send scheduler tuning for the link (local policy). Fast links keep a few
 /// milliseconds of queue; slow links about two cells' worth of airtime, and at
 /// most two seconds of sending.
@@ -736,8 +749,7 @@ fn sched_config(transport: &dyn Transport, frame_plain: usize) -> crate::link_sc
     match transport.bandwidth_hint() {
         Some(bps) if bps < SLOW_LINK_BPS => {
             // A full relay cell spans several slow-link frames.
-            let frames_per_cell = CELL_MESSAGE
-                .div_ceil(frame_plain.saturating_sub(crate::link_frame::FRAGMENT_HEADER).max(1));
+            let frames_per_cell = frames_for(CELL_MESSAGE, frame_plain);
             let cell_time = tx_time(transport, (frames_per_cell * (frame_plain + SEQ_SIZE + TAG_SIZE)) as u64);
             let target = cell_time * 2;
             SchedConfig {
@@ -920,6 +932,13 @@ fn is_handshake_type(t: MessageType) -> bool {
             | MessageType::HandshakeConfirm
             | MessageType::HandshakeRetry
     )
+}
+
+/// The authenticated remote end of a finished handshake.
+struct EstablishedPeer {
+    peer: PeerId,
+    signing_algo: SigningAlgo,
+    signing_pubkey: Vec<u8>,
 }
 
 /// Authenticated encrypted link to a direct neighbor.
@@ -1152,49 +1171,22 @@ impl PeerLink {
             }
         }
 
-        log::info!(
-            "Link established (initiator) with {:?}, wire v{}, {}/{}",
-            remote_peer,
-            negotiated_version,
-            suite.hash,
-            suite.cipher,
-        );
-        transport.authenticated(remote_peer);
-        let transport_name = transport.name();
-        let transport: Arc<dyn Transport> = Arc::from(transport);
-        let crypto = Arc::new(tokio::sync::Mutex::new(crypto));
-        let pipes = Self::spawn_drain(transport.clone(), crypto.clone(), remote_peer);
-        let link = Self {
+        Ok(Self::establish(
             transport,
+            identity,
             crypto,
-            rtt: pipes.rtt,
-            outbound_tx: pipes.outbound_tx,
-            reassembler: pipes.reassembler,
-            repair_notify: pipes.repair_notify,
-            rekey_notify: pipes.rekey_notify,
-            recv_buf: tokio::sync::Mutex::new(Vec::new()),
-            sent_fragments: pipes.sent_fragments,
-            remote_peer,
-            remote_signing_algo,
-            remote_signing_pubkey: bundle_r,
-            is_initiator: true,
-            rekey_kem_algo: kem,
-            pending_rekey: tokio::sync::Mutex::new(None),
-            rekey_reply: tokio::sync::Mutex::new(None),
-            rekey_budget: std::sync::Mutex::new(RekeyBudget::new()),
-            force_rekey: std::sync::atomic::AtomicBool::new(false),
+            EstablishedPeer {
+                peer: remote_peer,
+                signing_algo: remote_signing_algo,
+                signing_pubkey: bundle_r,
+            },
+            kem,
             negotiated_version,
-            identity: std::sync::Arc::new(identity.clone()),
-            _drain_task: pipes.task,
-            transport_name,
-            inbox: std::sync::Mutex::new(std::collections::VecDeque::new()),
-            handshake_tail: std::sync::Mutex::new(None),
-            sent_categories: std::sync::atomic::AtomicU8::new(0),
-        };
-        for frame in early_frames {
-            link.ingest_frame(&frame);
-        }
-        Ok(link)
+            suite,
+            true,
+            None,
+            early_frames,
+        ))
     }
 
     /// Perform handshake as the responder (the side that called accept).
@@ -1318,8 +1310,44 @@ impl PeerLink {
         io.send(our_confirm.clone()).await?;
         let handshake_tail = Some((auth_frame, our_confirm));
 
+        Ok(Self::establish(
+            transport,
+            identity,
+            crypto,
+            EstablishedPeer {
+                peer: remote_peer,
+                signing_algo: remote_signing_algo,
+                signing_pubkey: bundle_i,
+            },
+            kem,
+            negotiated_version,
+            suite,
+            false,
+            handshake_tail,
+            std::collections::VecDeque::new(),
+        ))
+    }
+
+    /// Tail of both handshakes: log, mark the transport authenticated, start
+    /// the drain task and build the link. `early_frames` are link frames that
+    /// arrived in place of the peer's confirm; they are ingested at once.
+    #[allow(clippy::too_many_arguments)]
+    fn establish(
+        transport: Box<dyn Transport>,
+        identity: &Keypair,
+        crypto: LinkCrypto,
+        remote: EstablishedPeer,
+        kem: KemAlgo,
+        negotiated_version: u8,
+        suite: Choice,
+        is_initiator: bool,
+        handshake_tail: Option<(Vec<u8>, Vec<u8>)>,
+        early_frames: std::collections::VecDeque<Vec<u8>>,
+    ) -> Self {
+        let remote_peer = remote.peer;
         log::info!(
-            "Link established (responder) with {:?}, wire v{}, {}/{}",
+            "Link established ({}) with {:?}, wire v{}, {}/{}",
+            if is_initiator { "initiator" } else { "responder" },
             remote_peer,
             negotiated_version,
             suite.hash,
@@ -1341,9 +1369,9 @@ impl PeerLink {
             recv_buf: tokio::sync::Mutex::new(Vec::new()),
             sent_fragments: pipes.sent_fragments,
             remote_peer,
-            remote_signing_algo,
-            remote_signing_pubkey: bundle_i,
-            is_initiator: false,
+            remote_signing_algo: remote.signing_algo,
+            remote_signing_pubkey: remote.signing_pubkey,
+            is_initiator,
             rekey_kem_algo: kem,
             pending_rekey: tokio::sync::Mutex::new(None),
             rekey_reply: tokio::sync::Mutex::new(None),
@@ -1357,7 +1385,10 @@ impl PeerLink {
             handshake_tail: std::sync::Mutex::new(handshake_tail),
             sent_categories: std::sync::atomic::AtomicU8::new(0),
         };
-        Ok(link)
+        for frame in early_frames {
+            link.ingest_frame(&frame);
+        }
+        link
     }
 
     /// Spawn the background drain task that packs queued messages into
@@ -1828,12 +1859,7 @@ impl PeerLink {
     /// reducing the number of distinctly-timed link-layer frames an observer
     /// can see.
     pub async fn send_deferred(&self, data: &[u8]) -> Result<()> {
-        self.outgoing(data)?;
-        let permit = self.outbound_tx
-            .try_reserve()
-            .map_err(|e| Error::Wire(format!("deferred queue admission failed: {}", e)))?;
-        permit.send(Outgoing::Deferred(data.to_vec()));
-        Ok(())
+        self.send_admitted(data, "deferred", Outgoing::Deferred)
     }
 
     /// Send a message that is in no hurry: it leaves in the next frame this
@@ -1842,11 +1868,18 @@ impl PeerLink {
     /// (heartbeats): on an idle link every frame is a full padded one, so a
     /// small message sent by itself costs as much as a frame's worth of them.
     pub async fn send_lazy(&self, data: &[u8]) -> Result<()> {
+        self.send_admitted(data, "lazy", Outgoing::Lazy)
+    }
+
+    /// Queue `data` as `wrap(..)` if the outbound channel has room right now;
+    /// otherwise fail with a `queue` admission error.
+    fn send_admitted(&self, data: &[u8], queue: &str, wrap: fn(Vec<u8>) -> Outgoing) -> Result<()> {
         self.outgoing(data)?;
-        let permit = self.outbound_tx
+        let permit = self
+            .outbound_tx
             .try_reserve()
-            .map_err(|e| Error::Wire(format!("lazy queue admission failed: {}", e)))?;
-        permit.send(Outgoing::Lazy(data.to_vec()));
+            .map_err(|e| Error::Wire(format!("{queue} queue admission failed: {e}")))?;
+        permit.send(wrap(data.to_vec()));
         Ok(())
     }
 
@@ -1982,11 +2015,6 @@ impl PeerLink {
         self.remote_signing_algo
     }
 
-    /// Remote peer's signing public key bytes.
-    pub fn remote_signing_pubkey(&self) -> &[u8] {
-        &self.remote_signing_pubkey
-    }
-
     /// Time to send `bytes` over this link at its transport's bandwidth hint
     /// (zero when unknown or fast). Used to keep timers from firing while a
     /// message is still on the air.
@@ -1998,11 +2026,7 @@ impl PeerLink {
     /// whole frames it occupies (zero when fast or unknown).
     pub fn message_airtime(&self, len: usize) -> Duration {
         let frame_plain = frame_plain_for(self.transport.as_ref());
-        let frames = if len + 3 <= frame_plain {
-            1
-        } else {
-            len.div_ceil(frame_plain.saturating_sub(9).max(1))
-        };
+        let frames = frames_for(len, frame_plain);
         tx_time(self.transport.as_ref(), (frames * (frame_plain + SEQ_SIZE + TAG_SIZE)) as u64)
     }
 
@@ -2020,15 +2044,6 @@ impl PeerLink {
         self.transport.tcp_peer_addr()
     }
 
-    /// Largest encoded wire message the link carries. Senders that build
-    /// oversized payloads (e.g. route advertisements) must pre-split to this
-    /// size; the send path rejects anything larger. Messages bigger than a
-    /// frame are fragmented, so this doesn't depend on the transport MTU.
-    pub fn max_wire_message(&self) -> usize {
-        MAX_LINK_MESSAGE
-    }
-
-    /// Negotiated wire protocol version for this link.
     /// The hash and cipher this link runs on.
     pub async fn suite(&self) -> Choice {
         self.crypto.lock().await.suite
@@ -2186,15 +2201,8 @@ impl PeerLink {
     /// message carrying a *ciphertext* is the response to a rekey we
     /// initiated: we decapsulate and install; a duplicate is ignored.
     pub async fn handle_rekey_msg(&self, peer_rekey: &RekeyMsg) -> Result<()> {
-        // Authenticate against the peer's static signing key. (The frame is
-        // already link-authenticated by AEAD; this binds it to the peer's
-        // long-term identity and to this link's handshake, so an attacker
-        // holding only session keys can't take the rekey over.)
-        let (transcript, link_hash) = {
-            let c = self.crypto.lock().await;
-            (c.link_nonces, c.suite.hash)
-        };
-        if !peer_rekey.kem_pubkey.is_empty() {
+        let is_request = !peer_rekey.kem_pubkey.is_empty();
+        if is_request {
             // A request we haven't answered costs real work: budget it
             // before the signature check, which costs some too.
             let tag = rekey_tag(&peer_rekey.kem_pubkey);
@@ -2205,6 +2213,26 @@ impl PeerLink {
                 return Ok(());
             }
         }
+        let (transcript, link_hash) = self.verify_rekey(peer_rekey).await?;
+        if is_request {
+            self.handle_rekey_request(peer_rekey, &transcript, link_hash).await
+        } else if !peer_rekey.kem_ciphertext.is_empty() {
+            self.handle_rekey_reply(peer_rekey, link_hash).await
+        } else {
+            Err(Error::Crypto("empty rekey message".into()))
+        }
+    }
+
+    /// Authenticate a rekey message against the peer's static signing key and
+    /// the link's KEM. (The frame is already link-authenticated by AEAD; this
+    /// binds it to the peer's long-term identity and to this link's handshake,
+    /// so an attacker holding only session keys can't take the rekey over.)
+    /// Returns the link transcript nonces and hash for the handlers.
+    async fn verify_rekey(&self, peer_rekey: &RekeyMsg) -> Result<([u8; 64], HashId)> {
+        let (transcript, link_hash) = {
+            let c = self.crypto.lock().await;
+            (c.link_nonces, c.suite.hash)
+        };
         let valid = {
             let algo = self.remote_signing_algo as u8;
             let pubkey = self.remote_signing_pubkey.clone();
@@ -2221,102 +2249,111 @@ impl PeerLink {
         if peer_rekey.kem_algo != self.rekey_kem_algo.as_u8() {
             return Err(Error::Crypto(format!("rekey under KEM {:#04x}, not the link's", peer_rekey.kem_algo)));
         }
+        Ok((transcript, link_hash))
+    }
 
-        if !peer_rekey.kem_pubkey.is_empty() {
-            let tag = rekey_tag(&peer_rekey.kem_pubkey);
-            let mut cached = self.rekey_reply.lock().await;
-            if self.crypto.lock().await.completed_tag == Some(tag) {
-                // Late copy of a request whose keys are already in use.
-                return Ok(());
-            }
-            if let Some((cached_tag, reply)) = cached.as_ref() {
-                if *cached_tag == tag {
-                    // The initiator retried: our reply was lost or is slow.
-                    let reply = reply.clone();
-                    drop(cached);
-                    return self.send_message_critical(&reply).await;
-                }
-            }
-            let current = self.crypto.lock().await.epoch;
-            if peer_rekey.epoch != current + 1 {
-                return Err(Error::Crypto(format!(
-                    "rekey for epoch {} while at {}",
-                    peer_rekey.epoch, current
-                )));
-            }
-
-            let (pk, algo) = (peer_rekey.kem_pubkey.clone(), self.rekey_kem_algo);
-            let (kem_ss, kem_ct) = crate::cpu::offload(move || KemKeypair::encapsulate_to(&pk, algo, link_hash))
-                .await
-                .map_err(|e| Error::Crypto(format!("rekey KEM encapsulate failed: {}", e)))?;
-            let kem_ss = Zeroizing::new(kem_ss);
-
-            let mut reply = RekeyMsg {
-                ext: Default::default(),
-                epoch: peer_rekey.epoch,
-                kem_algo: self.rekey_kem_algo.as_u8(),
-                kem_pubkey: Vec::new(),
-                kem_ciphertext: kem_ct,
-                signature: Vec::new(),
-            };
-            reply.signature = {
-                let (id, m) = (self.identity.clone(), reply.signable_bytes(&transcript));
-                crate::cpu::offload(move || id.sign(&m)).await
-            };
-            let mut crypto = self.crypto.lock().await;
-            let new_shared =
-                crypto.rekey_secret(peer_rekey.epoch, &kem_ss, &peer_rekey.kem_pubkey, &reply.kem_ciphertext);
-            crypto.stage_rekey(&new_shared, self.is_initiator, tag);
-            drop(crypto);
-            let reply = reply.to_wire().encode();
-            *cached = Some((tag, reply.clone()));
-            drop(cached);
-            // Goes out under the current key, which stays our send key until
-            // the initiator's first new-key frame arrives.
-            self.send_message_critical(&reply).await?;
-            log::debug!("Answered rekey request from {:?}", self.remote_peer);
-            Ok(())
-        } else if !peer_rekey.kem_ciphertext.is_empty() {
-            // Response to a rekey we initiated.
-            let mut pending_slot = self.pending_rekey.lock().await;
-            let Some(pending) = pending_slot.as_ref() else {
-                // A duplicate reply to a retried request we already completed.
-                log::trace!("Ignoring duplicate rekey reply from {:?}", self.remote_peer);
-                return Ok(());
-            };
-            if peer_rekey.epoch != pending.epoch {
-                return Err(Error::Crypto("rekey reply for another epoch".into()));
-            }
-            let pending = pending_slot.take().expect("checked above");
-            // Keep initiation blocked until the new epoch and force flag are
-            // committed. Otherwise the driver can start a fresh request for
-            // the same epoch while we are still installing this reply.
-            let ct = peer_rekey.kem_ciphertext.clone();
-            let (pending, kem_ss) = crate::cpu::offload(move || {
-                let ss = pending.eph_kem.decapsulate(&ct, link_hash);
-                (pending, ss)
-            })
-            .await;
-            let kem_ss = kem_ss.map_err(|e| Error::Crypto(format!("rekey KEM decapsulate failed: {}", e)))?;
-            let kem_ss = Zeroizing::new(kem_ss);
-            let mut crypto = self.crypto.lock().await;
-            let new_shared = crypto.rekey_secret(
-                pending.epoch,
-                &kem_ss,
-                &pending.eph_kem.kem_pubkey_bytes(),
-                &peer_rekey.kem_ciphertext,
-            );
-            crypto.install_rekey(&new_shared, self.is_initiator);
-            drop(crypto);
-            self.force_rekey
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-            drop(pending_slot);
-            self.rekey_notify.notify_one();
-            log::debug!("Re-keyed link with {:?} (initiated)", self.remote_peer);
-            Ok(())
-        } else {
-            Err(Error::Crypto("empty rekey message".into()))
+    /// A verified rekey request: encapsulate to its key, stage the new keys
+    /// and send the reply (a repeated request gets the cached reply).
+    async fn handle_rekey_request(
+        &self,
+        peer_rekey: &RekeyMsg,
+        transcript: &[u8; 64],
+        link_hash: HashId,
+    ) -> Result<()> {
+        let tag = rekey_tag(&peer_rekey.kem_pubkey);
+        let mut cached = self.rekey_reply.lock().await;
+        if self.crypto.lock().await.completed_tag == Some(tag) {
+            // Late copy of a request whose keys are already in use.
+            return Ok(());
         }
+        if let Some((cached_tag, reply)) = cached.as_ref() {
+            if *cached_tag == tag {
+                // The initiator retried: our reply was lost or is slow.
+                let reply = reply.clone();
+                drop(cached);
+                return self.send_message_critical(&reply).await;
+            }
+        }
+        let current = self.crypto.lock().await.epoch;
+        if peer_rekey.epoch != current + 1 {
+            return Err(Error::Crypto(format!(
+                "rekey for epoch {} while at {}",
+                peer_rekey.epoch, current
+            )));
+        }
+
+        let (pk, algo) = (peer_rekey.kem_pubkey.clone(), self.rekey_kem_algo);
+        let (kem_ss, kem_ct) = crate::cpu::offload(move || KemKeypair::encapsulate_to(&pk, algo, link_hash))
+            .await
+            .map_err(|e| Error::Crypto(format!("rekey KEM encapsulate failed: {}", e)))?;
+        let kem_ss = Zeroizing::new(kem_ss);
+
+        let mut reply = RekeyMsg {
+            ext: Default::default(),
+            epoch: peer_rekey.epoch,
+            kem_algo: self.rekey_kem_algo.as_u8(),
+            kem_pubkey: Vec::new(),
+            kem_ciphertext: kem_ct,
+            signature: Vec::new(),
+        };
+        reply.signature = {
+            let (id, m) = (self.identity.clone(), reply.signable_bytes(transcript));
+            crate::cpu::offload(move || id.sign(&m)).await
+        };
+        let mut crypto = self.crypto.lock().await;
+        let new_shared =
+            crypto.rekey_secret(peer_rekey.epoch, &kem_ss, &peer_rekey.kem_pubkey, &reply.kem_ciphertext);
+        crypto.stage_rekey(&new_shared, self.is_initiator, tag);
+        drop(crypto);
+        let reply = reply.to_wire().encode();
+        *cached = Some((tag, reply.clone()));
+        drop(cached);
+        // Goes out under the current key, which stays our send key until
+        // the initiator's first new-key frame arrives.
+        self.send_message_critical(&reply).await?;
+        log::debug!("Answered rekey request from {:?}", self.remote_peer);
+        Ok(())
+    }
+
+    /// A verified response to a rekey we initiated: decapsulate and install.
+    async fn handle_rekey_reply(&self, peer_rekey: &RekeyMsg, link_hash: HashId) -> Result<()> {
+        // Response to a rekey we initiated.
+        let mut pending_slot = self.pending_rekey.lock().await;
+        let Some(pending) = pending_slot.as_ref() else {
+            // A duplicate reply to a retried request we already completed.
+            log::trace!("Ignoring duplicate rekey reply from {:?}", self.remote_peer);
+            return Ok(());
+        };
+        if peer_rekey.epoch != pending.epoch {
+            return Err(Error::Crypto("rekey reply for another epoch".into()));
+        }
+        let pending = pending_slot.take().expect("checked above");
+        // Keep initiation blocked until the new epoch and force flag are
+        // committed. Otherwise the driver can start a fresh request for
+        // the same epoch while we are still installing this reply.
+        let ct = peer_rekey.kem_ciphertext.clone();
+        let (pending, kem_ss) = crate::cpu::offload(move || {
+            let ss = pending.eph_kem.decapsulate(&ct, link_hash);
+            (pending, ss)
+        })
+        .await;
+        let kem_ss = kem_ss.map_err(|e| Error::Crypto(format!("rekey KEM decapsulate failed: {}", e)))?;
+        let kem_ss = Zeroizing::new(kem_ss);
+        let mut crypto = self.crypto.lock().await;
+        let new_shared = crypto.rekey_secret(
+            pending.epoch,
+            &kem_ss,
+            &pending.eph_kem.kem_pubkey_bytes(),
+            &peer_rekey.kem_ciphertext,
+        );
+        crypto.install_rekey(&new_shared, self.is_initiator);
+        drop(crypto);
+        self.force_rekey
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        drop(pending_slot);
+        self.rekey_notify.notify_one();
+        log::debug!("Re-keyed link with {:?} (initiated)", self.remote_peer);
+        Ok(())
     }
 }
 

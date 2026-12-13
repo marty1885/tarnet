@@ -316,29 +316,44 @@ impl std::fmt::Debug for Connection {
     }
 }
 
-/// A bidirectional message channel. Implemented by [`Connection`] (onion circuit)
-/// and tunnel adapters (PeerId-based), allowing unified I/O handling.
-#[async_trait]
-pub trait MessageStream: Send + Sync {
-    /// Send data to the remote end.
-    async fn send(&self, data: &[u8]) -> ApiResult<()>;
-    /// Receive one whole message from the remote end.
-    async fn recv(&self) -> ApiResult<Vec<u8>>;
-}
+/// Shuttle bytes both ways between a TCP stream and a [`Connection`] until
+/// either direction ends.
+///
+/// Tears down as soon as either direction ends rather than waiting for both.
+/// When the TCP side EOFs (upload ends), dropping the download future drops the
+/// Connection promptly, which triggers a StreamEnd back to the initiator so it
+/// can reset its client. Waiting for both directions would hang until the
+/// other side also closed.
+pub async fn splice_tcp(mut stream: tokio::net::TcpStream, conn: Connection) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-#[async_trait]
-impl MessageStream for Connection {
-    async fn send(&self, data: &[u8]) -> ApiResult<()> {
-        Connection::send(self, data).await
-    }
+    let (mut read_half, mut write_half) = stream.split();
 
-    async fn recv(&self) -> ApiResult<Vec<u8>> {
-        self.rx
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or(ApiError::NotConnected)
+    let upload = async {
+        let mut buf = vec![0u8; 8192];
+        loop {
+            match read_half.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if conn.send(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    };
+
+    let download = async {
+        while let Ok(payload) = conn.recv().await {
+            if write_half.write_all(&payload).await.is_err() {
+                break;
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = upload => {}
+        _ = download => {}
     }
 }
 
@@ -832,8 +847,6 @@ pub trait ServiceApi: Send + Sync {
     async fn pool_catalog(&self, pool: &str, timeout_secs: u32) -> ApiResult<Vec<String>>;
 }
 
-pub use MessageStream as DataStream;
-
 #[cfg(test)]
 mod connection_tests {
     use super::*;
@@ -852,7 +865,6 @@ mod connection_tests {
         );
         let oversized = vec![0; MAX_CONNECTION_MESSAGE_BYTES + 1];
         assert!(conn.send(&oversized).await.is_err());
-        assert!(MessageStream::send(&conn, &oversized).await.is_err());
         assert!(matches!(
             queued.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
@@ -860,7 +872,7 @@ mod connection_tests {
         let maximum = vec![7; MAX_CONNECTION_MESSAGE_BYTES];
         conn.send(&maximum).await.unwrap();
         assert_eq!(queued.recv().await.unwrap(), maximum);
-        MessageStream::send(&conn, &[]).await.unwrap();
+        conn.send(&[]).await.unwrap();
         assert!(queued.recv().await.unwrap().is_empty());
     }
 }

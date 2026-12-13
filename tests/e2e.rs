@@ -16,36 +16,16 @@ use tarnet::transport::firewall::{FirewallDiscovery, FirewallPolicy};
 use tarnet::transport::tcp::TcpDiscovery;
 use tarnet::types::RecordType;
 use tarnet::wire::*;
-use tarnet_api::service::{ListenerOptions, PortMode};
+use tarnet_api::service::ListenerOptions;
 use tarnet_api::types::{IdentityScheme, PrivacyLevel, ServiceId};
 
 // ── Test helpers ──
 
-fn init_log() {
-    let _ = env_logger::builder().is_test(true).try_init();
-}
-
-const TEST_MODE: PortMode = PortMode::ReliableOrdered;
+mod common;
+use common::*;
 
 fn port_seed(port: &str) -> u64 {
     port.parse().expect("test port should be numeric")
-}
-
-struct TestNode {
-    node: Arc<Node>,
-    addr: String,
-}
-
-async fn spawn_node(bootstrap: Vec<String>) -> TestNode {
-    let node = Arc::new(Node::new(Keypair::generate()));
-    let disc = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let addr = disc.local_addrs()[0].to_string();
-    let n = node.clone();
-    tokio::spawn(async move {
-        n.run(Box::new(disc), bootstrap, vec![]).await.ok();
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    TestNode { node, addr }
 }
 
 /// Copy real publications in tests isolating GET delivery from propagation.
@@ -71,121 +51,15 @@ async fn held_label_records(
     out
 }
 
-/// Spawn a linear chain: A — B — C — D ...
-async fn spawn_chain(count: usize) -> Vec<TestNode> {
-    assert!(count >= 2);
-    let mut nodes = Vec::with_capacity(count);
-    nodes.push(spawn_node(vec![]).await);
-    for i in 1..count {
-        let bootstrap = vec![nodes[i - 1].addr.clone()];
-        nodes.push(spawn_node(bootstrap).await);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    // Wait for route propagation across the chain
-    tokio::time::sleep(Duration::from_millis(500 * (count as u64 - 1))).await;
-    // Verify direct links
-    for i in 0..count - 1 {
-        let a = &nodes[i].node;
-        let b = &nodes[i + 1].node;
-        let connected = wait_for(Duration::from_secs(3), || {
-            let a = a.clone();
-            let pid_b = b.peer_id();
-            async move { a.connected_peers().await.contains(&pid_b) }
-        })
-        .await;
-        assert!(
-            connected,
-            "node {} should be connected to node {}",
-            i,
-            i + 1
-        );
-    }
-    nodes
-}
-
-/// Poll until condition is true, or timeout.
-async fn wait_for<F, Fut>(timeout: Duration, mut f: F) -> bool
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let deadline = tokio::time::Instant::now() + timeout;
-    while tokio::time::Instant::now() < deadline {
-        if f().await {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    false
-}
-
 /// Search the DHT for signed content until at least one valid record is found
 /// or `timeout`.
 async fn search_signed_content(node: &Node, inner_hash: &ContentHandle, timeout: Duration) -> bool {
     !node.dht_get_signed_content(inner_hash, timeout).await.is_empty()
 }
 
-/// Wait until node has a route to peer_id.
-async fn wait_route(node: &Node, peer_id: tarnet::types::PeerId, timeout: Duration) -> bool {
-    wait_for(timeout, || {
-        let entries = node.routing_entries();
-        async move { entries.await.iter().any(|(d, _, _)| *d == peer_id) }
-    })
-    .await
-}
-
 // ═══════════════════════════════════════════════════════════════════════
 // Identity-based connections
 // ═══════════════════════════════════════════════════════════════════════
-
-/// Baseline test: exact copy of passing integration test, to verify test runner.
-#[tokio::test]
-async fn baseline_circuit_connect() {
-    init_log();
-    let node_a = Arc::new(Node::new(Keypair::generate()));
-    let node_b = Arc::new(Node::new(Keypair::generate()));
-    let pid_b = node_b.peer_id();
-    let service_id_b = node_b.default_service_id().await;
-
-    let disc_b = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let addr_b = disc_b.local_addrs()[0].to_string();
-    let nb = node_b.clone();
-    tokio::spawn(async move { nb.run(Box::new(disc_b), vec![], vec![]).await.ok() });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let listener_b = node_b
-        .circuit_listen(ServiceId::ALL, TEST_MODE, "80", ListenerOptions::default())
-        .await
-        .unwrap();
-    let nb2 = node_b.clone();
-    let accept_handle =
-        tokio::spawn(async move { nb2.circuit_accept(listener_b.id).await.unwrap() });
-
-    let disc_a = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let na = node_a.clone();
-    tokio::spawn(async move { na.run(Box::new(disc_a), vec![addr_b], vec![]).await.ok() });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-
-    let conn_a = tokio::time::timeout(
-        Duration::from_secs(5),
-        node_a.circuit_connect(service_id_b, TEST_MODE, "80", Some(pid_b), None),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(conn_a.port, "80");
-
-    let conn_b = tokio::time::timeout(Duration::from_secs(5), accept_handle)
-        .await
-        .unwrap()
-        .unwrap();
-
-    conn_a.send(b"test").await.unwrap();
-    let data = tokio::time::timeout(Duration::from_secs(5), conn_b.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(data, b"test");
-}
 
 /// Regression: when the endpoint (server) side drops its Connection — e.g. the
 /// expose backend closed/restarted — the initiator's `recv()` must error
@@ -194,40 +68,7 @@ async fn baseline_circuit_connect() {
 #[tokio::test]
 async fn stream_end_propagates_endpoint_close_to_initiator() {
     init_log();
-    let node_a = Arc::new(Node::new(Keypair::generate()));
-    let node_b = Arc::new(Node::new(Keypair::generate()));
-    let pid_b = node_b.peer_id();
-    let service_id_b = node_b.default_service_id().await;
-
-    let disc_b = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let addr_b = disc_b.local_addrs()[0].to_string();
-    let nb = node_b.clone();
-    tokio::spawn(async move { nb.run(Box::new(disc_b), vec![], vec![]).await.ok() });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let listener_b = node_b
-        .circuit_listen(ServiceId::ALL, TEST_MODE, "80", ListenerOptions::default())
-        .await
-        .unwrap();
-    let nb2 = node_b.clone();
-    let accept_handle =
-        tokio::spawn(async move { nb2.circuit_accept(listener_b.id).await.unwrap() });
-
-    let disc_a = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let na = node_a.clone();
-    tokio::spawn(async move { na.run(Box::new(disc_a), vec![addr_b], vec![]).await.ok() });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-
-    let conn_a = tokio::time::timeout(
-        Duration::from_secs(5),
-        node_a.circuit_connect(service_id_b, TEST_MODE, "80", Some(pid_b), None),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let conn_b = tokio::time::timeout(Duration::from_secs(5), accept_handle)
-        .await
-        .unwrap()
-        .unwrap();
+    let (_a, _b, conn_a, conn_b) = circuit_pair().await;
 
     // Confirm the stream is live before tearing it down.
     conn_a.send(b"ping").await.unwrap();
@@ -258,40 +99,7 @@ async fn stream_end_propagates_endpoint_close_to_initiator() {
 #[tokio::test]
 async fn stream_end_propagates_initiator_close_to_endpoint() {
     init_log();
-    let node_a = Arc::new(Node::new(Keypair::generate()));
-    let node_b = Arc::new(Node::new(Keypair::generate()));
-    let pid_b = node_b.peer_id();
-    let service_id_b = node_b.default_service_id().await;
-
-    let disc_b = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let addr_b = disc_b.local_addrs()[0].to_string();
-    let nb = node_b.clone();
-    tokio::spawn(async move { nb.run(Box::new(disc_b), vec![], vec![]).await.ok() });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let listener_b = node_b
-        .circuit_listen(ServiceId::ALL, TEST_MODE, "80", ListenerOptions::default())
-        .await
-        .unwrap();
-    let nb2 = node_b.clone();
-    let accept_handle =
-        tokio::spawn(async move { nb2.circuit_accept(listener_b.id).await.unwrap() });
-
-    let disc_a = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let na = node_a.clone();
-    tokio::spawn(async move { na.run(Box::new(disc_a), vec![addr_b], vec![]).await.ok() });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-
-    let conn_a = tokio::time::timeout(
-        Duration::from_secs(5),
-        node_a.circuit_connect(service_id_b, TEST_MODE, "80", Some(pid_b), None),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let conn_b = tokio::time::timeout(Duration::from_secs(5), accept_handle)
-        .await
-        .unwrap()
-        .unwrap();
+    let (_a, _b, conn_a, conn_b) = circuit_pair().await;
 
     conn_a.send(b"ping").await.unwrap();
     let got = tokio::time::timeout(Duration::from_secs(5), conn_b.recv())
@@ -746,13 +554,6 @@ async fn signed_content_cross_node() {
 // TNS cross-node resolution
 // ═══════════════════════════════════════════════════════════════════════
 
-/// The node's default identity: a rooted identity that can own a zone (the
-/// machine key cannot).
-async fn zone_owner(node: &Node) -> tarnet::identity::Keypair {
-    let sid = node.default_service_id().await;
-    node.keypair_for_service(&sid).await.unwrap()
-}
-
 /// A leaf configured as a phone is (stores nothing, carries no walks, long
 /// record lifetime) publishes a name: its neighbour ends up holding every
 /// record of it, with the lifetime the leaf chose rather than the default.
@@ -777,7 +578,7 @@ async fn long_record_ttl_survives_the_wire() {
     .await;
     assert!(linked);
 
-    let owner = zone_owner(&a).await;
+    let owner = default_identity(&a).await;
     let zone_sid = owner.identity.service_id();
     let record = tarnet::tns::TnsRecord::Text("long-lived".into());
     tarnet::tns::publish(&a, &owner, "server", &[record.clone()]).await.unwrap();
@@ -821,7 +622,7 @@ async fn tns_resolve_cross_node() {
     let (a, b) = (&nodes[0].node, &nodes[2].node);
 
     // Zone = A's default (rooted) identity
-    let owner = zone_owner(a).await;
+    let owner = default_identity(a).await;
     let zone_sid = owner.identity.service_id();
 
     // A publishes an Identity record under "server" label
@@ -862,7 +663,7 @@ async fn tns_delegation_chain() {
     let nodes = spawn_chain(3).await;
     let (a, b, c) = (&nodes[0].node, &nodes[1].node, &nodes[2].node);
 
-    let (owner_a, owner_b) = (zone_owner(a).await, zone_owner(b).await);
+    let (owner_a, owner_b) = (default_identity(a).await, default_identity(b).await);
     let zone_a = owner_a.identity.service_id();
     let zone_b = owner_b.identity.service_id();
 
@@ -909,7 +710,7 @@ async fn repro_vhost_resolve_cross_node() {
     let nodes = spawn_chain(3).await;
     let (a, b) = (&nodes[0].node, &nodes[2].node);
 
-    let owner = zone_owner(a).await;
+    let owner = default_identity(a).await;
     let zone_sid = owner.identity.service_id();
     let serving = tarnet_api::types::ServiceId::from_signing_pubkey(&[0xEE; 32]);
 
@@ -1024,9 +825,7 @@ async fn link_break_cleans_circuits() {
         .expect("channel closed");
 
     match event {
-        ChannelEvent::PeerDisconnected { peer_id } => {
-            assert_eq!(peer_id, pid_b);
-        }
+        ChannelEvent::PeerDisconnected { peer_id } => assert_eq!(peer_id, pid_b),
         other => panic!("expected PeerDisconnected, got {:?}", other),
     }
 }
@@ -1360,6 +1159,7 @@ async fn dht_watch_cross_node_notification() {
         .expect("channel closed");
 
     assert_eq!(notified.0, key);
+    assert_eq!(notified.1.record_type, tarnet::types::RecordType::Hello);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1440,9 +1240,6 @@ async fn circuit_layers_only_at_waypoints() {
     a.destroy_circuit(two).await.unwrap();
 }
 
-/// A hidden service and its client both use two-hop circuits: intro and
-/// rendezvous circuits cross waypoints, the rendezvous point swaps its layers,
-/// and the end-to-end layer rides inside them.
 /// A five-node chain with a Hidden service on the last node and the first
 /// connected to it over two-hop circuits.
 async fn hidden_chain_connection() -> (
@@ -1506,6 +1303,9 @@ async fn hidden_chain_connection() -> (
     (nodes, conn, served)
 }
 
+/// A hidden service and its client both use two-hop circuits: intro and
+/// rendezvous circuits cross waypoints, the rendezvous point swaps its layers,
+/// and the end-to-end layer rides inside them.
 #[tokio::test]
 async fn hidden_service_multi_hop_rendezvous() {
     init_log();
@@ -1699,18 +1499,6 @@ async fn hidden_service_with_sampled_relays() {
 // ── Identity classes ──
 //
 // Nodes are hybrid. Ed25519-only keys exist only as throwaway identities.
-
-async fn spawn_node_with_keys(bootstrap: Vec<String>, keys: Keypair) -> TestNode {
-    let node = Arc::new(Node::new(keys));
-    let disc = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let addr = disc.local_addrs()[0].to_string();
-    let n = node.clone();
-    tokio::spawn(async move {
-        n.run(Box::new(disc), bootstrap, vec![]).await.ok();
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    TestNode { node, addr }
-}
 
 /// PeerIds must be machines: a node running on an identity's keys is refused
 /// at the link handshake, in both directions.
@@ -2204,7 +1992,7 @@ async fn verify_prng_stream(
 //
 // These are the worst-case gate: nothing may assume a clean network. Loss is
 // on from the first message, so the link handshake, tunnel key exchange,
-// ChannelOpen, circuit CREATE, routing, DHT, keepalives and rekeys all run
+// tunnel key exchange, circuit CREATE, routing, DHT, keepalives and rekeys all run
 // under it too.
 //
 // Two adversarial layers:
@@ -2326,7 +2114,8 @@ async fn firewall_pair(
 }
 
 /// Tunnel + reliable ordered channel A → B, both negotiated under the loss.
-async fn lossy_channel(node_a: &Arc<Node>, node_b: &Arc<Node>, port: &str) -> u32 {
+/// Tunnel A → B, negotiated under whatever loss the pair has.
+async fn lossy_tunnel(node_a: &Arc<Node>, node_b: &Arc<Node>) {
     let pid_b = node_b.peer_id();
     let rx = node_a.create_tunnel(pid_b).await.unwrap();
     let established = tokio::time::timeout(Duration::from_secs(30), rx)
@@ -2334,110 +2123,56 @@ async fn lossy_channel(node_a: &Arc<Node>, node_b: &Arc<Node>, port: &str) -> u3
         .expect("tunnel timed out")
         .expect("tunnel failed");
     assert_eq!(established, pid_b);
-    node_a.channel_open(&pid_b, port, true, true).await.unwrap()
 }
 
-/// Send `count` paced messages over `ch_id` and assert B's app receives all
-/// of them, in order, within `timeout`.
-async fn assert_channel_delivers(
-    node_a: &Arc<Node>,
-    node_b: &Arc<Node>,
-    ch_id: u32,
-    tag: &str,
-    count: usize,
-    pace: Duration,
-    timeout: Duration,
-) {
+/// Tunnel datagrams are unreliable: keep sending until one reaches B's app.
+async fn assert_tunnel_datagram_arrives(node_a: &Arc<Node>, node_b: &Arc<Node>, timeout: Duration) {
     let mut app_rx = node_b.take_app_receiver().await.unwrap();
-    let sender = node_a.clone();
-    let send_tag = tag.to_string();
-    let send_handle = tokio::spawn(async move {
-        for i in 0..count {
-            sender
-                .channel_send(ch_id, format!("{send_tag}:{i}").as_bytes())
-                .await
-                .unwrap();
-            tokio::time::sleep(pace).await;
-        }
-    });
-
-    let mut received = Vec::new();
+    let pid_b = node_b.peer_id();
     let deadline = tokio::time::Instant::now() + timeout;
-    while received.len() < count {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match tokio::time::timeout(remaining, app_rx.recv()).await {
-            Ok(Some((_peer, data))) => received.push(String::from_utf8(data).unwrap()),
-            Ok(None) => break,
-            Err(_) => panic!(
-                "recv timed out after receiving {}/{} messages",
-                received.len(),
-                count
-            ),
+    loop {
+        let _ = node_a.send_tunnel_data(&pid_b, b"ping").await;
+        match tokio::time::timeout(Duration::from_millis(500), app_rx.recv()).await {
+            // Earlier traffic (a test's nudges) may still be queued.
+            Ok(Some((_, data))) if data == b"ping" => return,
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("app receiver closed"),
+            Err(_) => assert!(tokio::time::Instant::now() < deadline, "no datagram got through"),
         }
-    }
-    send_handle.await.unwrap();
-
-    assert_eq!(received.len(), count, "not all messages delivered");
-    for (i, got) in received.iter().enumerate() {
-        assert_eq!(*got, format!("{tag}:{i}"), "wrong at position {i}");
     }
 }
 
-/// 50 % inbound drop on B from the start: tunnel, ChannelOpen and data all
-/// recover by retransmission, and arrive complete and in order.
+/// 50 % inbound drop on B from the start: the tunnel key exchange recovers by
+/// retrying and datagrams get through.
 #[tokio::test]
-async fn firewall_channel_50pct_drop() {
+async fn firewall_tunnel_50pct_drop() {
     init_log();
     let (node_a, node_b) = lossy_pair(0, 50, None).await;
-    let ch_id = lossy_channel(&node_a, &node_b, "test").await;
-    assert_channel_delivers(
-        &node_a,
-        &node_b,
-        ch_id,
-        "drop",
-        20,
-        Duration::from_millis(100),
-        Duration::from_secs(60),
-    )
-    .await;
+    lossy_tunnel(&node_a, &node_b).await;
+    assert_tunnel_datagram_arrives(&node_a, &node_b, Duration::from_secs(30)).await;
 }
 
-/// 50 % drop in *both* directions, with link rekeys forced mid-transfer: a
-/// lost Rekey request or reply must neither stall nor desync the link.
+/// 50 % drop in *both* directions, with link rekeys forced: a lost Rekey
+/// request or reply must neither stall nor desync the link.
 #[tokio::test]
-async fn firewall_channel_50pct_drop_both_ways_with_rekey() {
+async fn link_rekey_under_50pct_drop_both_ways() {
     init_log();
     let (node_a, node_b) = lossy_pair(50, 50, None).await;
     let pid_a = node_a.peer_id();
     let pid_b = node_b.peer_id();
-    let ch_id = lossy_channel(&node_a, &node_b, "rekey").await;
+    lossy_tunnel(&node_a, &node_b).await;
 
     // A initiated the link, so A drives the rekeys.
-    let rekeyer = node_a.clone();
-    let rekey_handle = tokio::spawn(async move {
-        for _ in 0..2 {
-            let before = rekeyer.link_key_epoch(&pid_b).await.unwrap();
-            rekeyer.request_link_rekey().await;
-            let done = wait_for(Duration::from_secs(30), || {
-                let n = rekeyer.clone();
-                async move { n.link_key_epoch(&pid_b).await.unwrap() > before }
-            })
-            .await;
-            assert!(done, "rekey did not complete under loss");
-        }
-    });
-
-    assert_channel_delivers(
-        &node_a,
-        &node_b,
-        ch_id,
-        "rekey",
-        20,
-        Duration::from_millis(200),
-        Duration::from_secs(90),
-    )
-    .await;
-    rekey_handle.await.unwrap();
+    for _ in 0..2 {
+        let before = node_a.link_key_epoch(&pid_b).await.unwrap();
+        node_a.request_link_rekey().await;
+        let done = wait_for(Duration::from_secs(30), || {
+            let n = node_a.clone();
+            async move { n.link_key_epoch(&pid_b).await.unwrap() > before }
+        })
+        .await;
+        assert!(done, "rekey did not complete under loss");
+    }
 
     // B switches over on the first frame it gets from A under the new keys;
     // keep A talking until one survives the loss.
@@ -2445,12 +2180,13 @@ async fn firewall_channel_50pct_drop_both_ways_with_rekey() {
         let a = node_a.clone();
         let b = node_b.clone();
         async move {
-            let _ = a.channel_send(ch_id, b"nudge").await;
+            let _ = a.send_tunnel_data(&pid_b, b"nudge").await;
             b.link_key_epoch(&pid_a).await.unwrap_or(0) >= 2
         }
     })
     .await;
     assert!(switched, "B never switched to the new link keys");
+    assert_tunnel_datagram_arrives(&node_a, &node_b, Duration::from_secs(30)).await;
 }
 
 /// Transport-level delay up to 2 s per packet, independently drawn, so the
@@ -2511,24 +2247,89 @@ async fn assert_circuit_delivers(
 /// Network-level loss *and* reordering on B's transport: 50 % of packets
 /// dropped each way, survivors delayed independently by up to 2 s.
 #[tokio::test]
-async fn firewall_channel_drop_and_delay() {
+async fn firewall_tunnel_drop_and_delay() {
     init_log();
     let policy = FirewallPolicy::DropAndDelay {
         drop_rate: 0.5,
         max_delay: Duration::from_secs(2),
     };
     let (node_a, node_b) = lossy_pair(0, 0, Some(policy)).await;
-    let ch_id = lossy_channel(&node_a, &node_b, "chaos").await;
-    assert_channel_delivers(
-        &node_a,
-        &node_b,
-        ch_id,
-        "chaos",
-        10,
-        Duration::from_millis(200),
-        Duration::from_secs(90),
-    )
+    lossy_tunnel(&node_a, &node_b).await;
+    assert_tunnel_datagram_arrives(&node_a, &node_b, Duration::from_secs(60)).await;
+}
+
+// ── WebRTC ──
+
+/// Two linked nodes with WebRTC on (no STUN: host candidates only). Inbound
+/// drop rates as in `lossy_pair`.
+async fn webrtc_pair(drop_pct: u32) -> (Arc<Node>, Arc<Node>) {
+    let mut b = Node::new(Keypair::generate());
+    b.enable_webrtc(Vec::new()).unwrap();
+    let mut a = Node::new(Keypair::generate());
+    a.enable_webrtc(Vec::new()).unwrap();
+    let (node_a, node_b) = (Arc::new(a), Arc::new(b));
+    if drop_pct > 0 {
+        node_a.set_firewall(drop_firewall(drop_pct)).await;
+        node_b.set_firewall(drop_firewall(drop_pct)).await;
+    }
+    let disc_b = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
+    let addr_b = disc_b.local_addrs()[0].to_string();
+    let nb = node_b.clone();
+    tokio::spawn(async move { nb.run(Box::new(disc_b), vec![], vec![]).await.ok() });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let disc_a = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
+    let na = node_a.clone();
+    tokio::spawn(async move { na.run(Box::new(disc_a), vec![addr_b], vec![]).await.ok() });
+    let pid_b = node_b.peer_id();
+    let linked = wait_for(Duration::from_secs(30), || {
+        let c = node_a.clone();
+        async move { c.connected_peers().await.contains(&pid_b) }
+    })
     .await;
+    assert!(linked, "A could not link to B");
+    (node_a, node_b)
+}
+
+async fn has_webrtc_link(node: &Node, peer: &tarnet::types::PeerId) -> bool {
+    node.node_status()
+        .await
+        .peers
+        .iter()
+        .any(|p| p.peer_id == *peer && p.links.iter().any(|l| l.transport == "webrtc"))
+}
+
+/// Offer and answer cross over a tunnel and the nodes add a WebRTC link.
+/// Under loss, the initiator resends its offer and the responder repeats
+/// its cached answer until both arrive.
+async fn webrtc_link_forms(drop_pct: u32) {
+    let (node_a, node_b) = webrtc_pair(drop_pct).await;
+    let pid_b = node_b.peer_id();
+    let pid_a = node_a.peer_id();
+    let started = wait_for(Duration::from_secs(60), || {
+        let a = node_a.clone();
+        async move { a.connect_webrtc(pid_b).await.is_ok() }
+    })
+    .await;
+    assert!(started, "could not start WebRTC signaling");
+    let linked = wait_for(Duration::from_secs(90), || {
+        let a = node_a.clone();
+        let b = node_b.clone();
+        async move { has_webrtc_link(&a, &pid_b).await && has_webrtc_link(&b, &pid_a).await }
+    })
+    .await;
+    assert!(linked, "no WebRTC link formed");
+}
+
+#[tokio::test]
+async fn webrtc_link_forms_over_tunnel_signaling() {
+    init_log();
+    webrtc_link_forms(0).await;
+}
+
+#[tokio::test]
+async fn webrtc_signaling_survives_30pct_drop_both_ways() {
+    init_log();
+    webrtc_link_forms(30).await;
 }
 
 // ── Throwaway identities ──

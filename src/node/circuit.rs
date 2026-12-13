@@ -46,6 +46,14 @@ const CONNECT_ROUND_GAP_MAX: Duration = Duration::from_secs(8);
 /// Empty StreamRefused replies retain their legacy fallback behavior.
 pub(super) const FIREWALL_REFUSAL: &[u8] = &[1];
 
+/// The outcome of claiming a stream slot for an incoming STREAM_BEGIN.
+enum StreamAdmission {
+    /// The circuit already has a stream (a retransmitted STREAM_BEGIN).
+    Duplicate,
+    Refused(String),
+    Admitted,
+}
+
 enum ConnectFailure {
     NoCircuit,
     StreamFailed,
@@ -178,26 +186,26 @@ mod audit_tests {
                 keys,
                 counter,
                 7,
-                &write_cell_body(RelayCellCommand::Extended, 0, text),
+                &write_cell_body(RelayCellCommand::Repair, 0, text),
             ))
         };
+        // A mid-path hop may answer only a single-cell repair.
         let first_reply = seal(first.backward.clone(), 0, b"first hop");
         let mut corrupted = first_reply;
         corrupted[3] ^= 1;
-        assert!(outbound.recv_from_hop(&corrupted, 0).is_err());
-        assert_eq!(outbound.recv_from_hop(&first_reply, 0).unwrap().data, b"first hop");
+        assert!(outbound.recv_relay_message(&corrupted).is_err());
+        let (origin, cell) = outbound.recv_relay_message(&first_reply).unwrap();
+        assert_eq!((origin, cell.unwrap().data), (0, b"first hop".to_vec()));
 
         // The last hop's cell gains the first hop's layer on the way.
         let mut last_reply = seal(last.backward.clone(), 0, b"last hop");
         let mut relay = HopCrypto::new(first.backward.clone(), CryptoOp::Encrypt);
         assert!(relay.wrap(&mut last_reply));
-        assert!(outbound.recv_from_hop(&last_reply, 0).is_err());
-        let mut outbound2 = circuit(PeerId([1; 32]));
-        outbound2.layers.push(last.clone());
-        assert_eq!(outbound2.recv_relay_cell(&last_reply).unwrap().data, b"last hop");
-        assert!(outbound2.recv_relay_cell(&last_reply).is_err());
+        let (origin, cell) = outbound.recv_relay_message(&last_reply).unwrap();
+        assert_eq!((origin, cell.unwrap().data), (1, b"last hop".to_vec()));
+        assert!(outbound.recv_relay_message(&last_reply).is_err());
         // Each origin keeps its own replay window.
-        assert!(outbound.recv_from_hop(&first_reply, 0).is_err());
+        assert!(outbound.recv_relay_message(&first_reply).is_err());
     }
 
     #[tokio::test]
@@ -556,6 +564,16 @@ pub(super) fn seal_backward_cell(
     encode_circuit_relay_cell(circuit_id, &seal_outward(keys, counter, body))
 }
 
+impl super::HopBackward {
+    /// Seal `body` at this hop for the circuit initiator, taking the next
+    /// backward counter. `None` once the counter is exhausted.
+    pub(super) fn seal(&mut self, circuit_id: u32, body: &[u8; CELL_BODY_SIZE]) -> Option<Vec<u8>> {
+        let n = self.counter;
+        self.counter = n.checked_add(1)?;
+        Some(seal_backward_cell(&mut self.keys, n, circuit_id, body))
+    }
+}
+
 /// Handle a STREAM_BEGIN again once the client's certificate has arrived
 /// (boxed: the handler's own future can't contain itself).
 fn stream_begin_again(
@@ -669,183 +687,172 @@ impl Node {
 
                 // Check if this is a backward cell for an outbound circuit we initiated.
                 let mut circuits = self.circuits.outbound.lock().await;
-                if let Some(circuit) = circuits.get_mut(&circuit_id) {
-                    if from == circuit.first_hop {
-                        let decoded = circuit.recv_relay_message(&cell);
-                        if decoded.is_ok() {
-                            circuit.last_activity = Instant::now();
-                        }
-                        if let Some(watcher) = circuit.assembler.start_watching() {
-                            let end = super::certs::CircuitEnd::Initiator { circuit_id };
-                            self.watch_relay_partials(end, from, watcher);
-                        }
-                        if let Ok((origin, Some(rc))) = &decoded {
-                            if rc.command == RelayCellCommand::Repair {
-                                let (fh, cid, cells) = circuit.repair_cells(*origin, &rc.data);
-                                drop(circuits);
-                                for cell in &cells {
-                                    self.send_to_peer_critical(&fh, &encode_circuit_relay_cell(cid, cell)).await?;
-                                }
-                                return Ok(());
-                            }
-                        }
+                let Some(circuit) = circuits.get_mut(&circuit_id).filter(|c| from == c.first_hop) else {
+                    drop(circuits);
+                    log::debug!(
+                        "Unknown circuit_id {} from {:?}, dropping",
+                        circuit_id,
+                        from
+                    );
+                    return Ok(());
+                };
+                let decoded = circuit.recv_relay_message(&cell);
+                if decoded.is_ok() {
+                    circuit.last_activity = Instant::now();
+                }
+                if let Some(watcher) = circuit.assembler.start_watching() {
+                    let end = super::certs::CircuitEnd::Initiator { circuit_id };
+                    self.watch_relay_partials(end, from, watcher);
+                }
+                if let Ok((origin, Some(rc))) = &decoded {
+                    if rc.command == RelayCellCommand::Repair {
+                        let (fh, cid, cells) = circuit.repair_cells(*origin, &rc.data);
                         drop(circuits);
-                        let decoded = match decoded {
-                            // Piece of a multi-cell message; more to come.
-                            Ok((_, None)) => return Ok(()),
-                            Ok((_, Some(relay_cell))) => Ok(relay_cell),
-                            Err(e) => Err(e),
-                        };
-                        if let Ok(relay_cell) = decoded {
-                            if relay_cell.command == RelayCellCommand::Truncated {
-                                let mut pending = self.circuits.pending_truncates.lock().await;
-                                if let Some(tx) = pending.remove(&circuit_id) {
-                                    let _ = tx.send(());
-                                }
-                                return Ok(());
-                            }
-                            if relay_cell.command == RelayCellCommand::Extended {
-                                // This is an EXTENDED reply during circuit construction.
-                                let mut pending = self.circuits.pending_extends.lock().await;
-                                if let Some(tx) = pending.remove(&circuit_id) {
-                                    let _ = tx.send(relay_cell.data);
-                                }
-                                return Ok(());
-                            }
-                            if relay_cell.command == RelayCellCommand::LayerRekey {
-                                return self.handle_layer_rekey_on_circuit(circuit_id, &relay_cell.data).await;
-                            }
-                            if relay_cell.command == RelayCellCommand::LayerRekeyed {
-                                let waiting = self.circuits.pending_layer_rekeys.lock().await.remove(&circuit_id);
-                                if let Some(tx) = waiting {
-                                    let _ = tx.send(relay_cell.data);
-                                }
-                                return Ok(());
-                            }
-                            if relay_cell.command == RelayCellCommand::Data {
-                                return self.handle_stream_data(key, &relay_cell.data).await;
-                            }
-                            if relay_cell.command == RelayCellCommand::StreamAck {
-                                return self.handle_stream_ack(key, &relay_cell.data).await;
-                            }
-                            if relay_cell.command == RelayCellCommand::StreamDataAck {
-                                return self.handle_stream_data_ack(key, &relay_cell.data).await;
-                            }
-                            if relay_cell.command == RelayCellCommand::RendezvousReady {
-                                // The first READY carries the client's proof to
-                                // the service task, which verifies it and then
-                                // answers; a retransmitted READY after that
-                                // only needs the answer again, once the
-                                // proof has been accepted.
-                                let waiting = self.circuits.pending_extends.lock().await.remove(&circuit_id);
-                                if let Some(tx) = waiting {
-                                    let _ = tx.send(relay_cell.data);
-                                } else if self.circuits.outbound.lock().await.get(&circuit_id)
-                                    .is_some_and(|circuit| circuit.client_ready_verified)
-                                {
-                                    self.send_circuit_data_cmd(
-                                        circuit_id,
-                                        RelayCellCommand::StreamConnected,
-                                        &[],
-                                    )
-                                    .await?;
-                                }
-                                return Ok(());
-                            }
-                            if relay_cell.command == RelayCellCommand::StreamConnected {
-                                let mut pending = self.endpoints.pending_connects.lock().await;
-                                if let Some(tx) = pending.remove(&circuit_id) {
-                                    let _ = tx.send(StreamConnectReply::Connected);
-                                }
-                                return Ok(());
-                            }
-                            if relay_cell.command == RelayCellCommand::StreamRefused {
-                                let mut pending = self.endpoints.pending_connects.lock().await;
-                                if let Some(tx) = pending.remove(&circuit_id) {
-                                    let reply = if relay_cell.data == FIREWALL_REFUSAL {
-                                        StreamConnectReply::FirewallRefused
-                                    } else {
-                                        StreamConnectReply::Refused
-                                    };
-                                    let _ = tx.send(reply);
-                                }
-                                return Ok(());
-                            }
-                            if relay_cell.command == RelayCellCommand::StreamEnd {
-                                // The endpoint closed the stream (backend EOF, dial
-                                // failed, or backend restart). Drop the data channel
-                                // so the app's recv() errors and splice() resets the
-                                // local client (e.g. Chromium) socket — without this,
-                                // the client keeps reusing a dead pooled connection.
-                                self.endpoints.close_stream(key).await;
-                                return Ok(());
-                            }
-                            // Rendezvous protocol backward cells
-                            if relay_cell.command == RelayCellCommand::IntroRegistered
-                                || relay_cell.command == RelayCellCommand::IntroduceAck
-                                || relay_cell.command == RelayCellCommand::RendezvousJoined
-                            {
-                                // Deliver via pending_circuit_extends (reusing the same mechanism)
-                                let mut pending = self.circuits.pending_extends.lock().await;
-                                if let Some(tx) = pending.remove(&circuit_id) {
-                                    let _ = tx.send(relay_cell.data);
-                                }
-                                return Ok(());
-                            }
-                            if relay_cell.command == RelayCellCommand::Introduce {
-                                // INTRODUCE forwarded to us (the hidden service) through
-                                // our intro point circuit. Answering takes a circuit build,
-                                // so it runs off this circuit's queue, a few at a time.
-                                let node = self.weak_self.get().and_then(|w| w.upgrade());
-                                let permit = self.hidden.introduce_slots.clone().try_acquire_owned();
-                                match (node, permit) {
-                                    (Some(node), Ok(permit)) => {
-                                        tokio::spawn(async move {
-                                            node.handle_introduce_at_service(circuit_id, &relay_cell.data)
-                                                .await;
-                                            drop(permit);
-                                        });
-                                    }
-                                    _ => log::debug!("INTRODUCE dropped: too many in progress"),
-                                }
-                                return Ok(());
-                            }
-                            if relay_cell.command == RelayCellCommand::Padding {
-                                // Circuit keepalive response — activity already updated above.
-                                return Ok(());
-                            }
-                            if relay_cell.command == RelayCellCommand::CertRequest {
-                                return self
-                                    .handle_circuit_cert_request(
-                                        super::certs::CircuitEnd::Initiator { circuit_id },
-                                        &relay_cell.data,
-                                    )
-                                    .await;
-                            }
-                            if relay_cell.command == RelayCellCommand::CertData {
-                                return self.handle_circuit_cert_data(None, circuit_id, &relay_cell.data);
-                            }
-                            log::debug!(
-                                "Backward relay cell: circuit_id={}, cmd={:?}",
-                                circuit_id,
-                                relay_cell.command
-                            );
-                            return Ok(());
-                        } else {
-                            log::warn!(
-                                "Backward relay cell parse failed circuit={}",
-                                circuit_id,
-                            );
-                        }
-                    } else {
-                        drop(circuits);
+                        self.send_circuit_cells(&fh, cid, &cells, sender::Queue::Critical).await?;
+                        return Ok(());
                     }
                 }
+                drop(circuits);
+                match decoded {
+                    // Piece of a multi-cell message; more to come.
+                    Ok((_, None)) => Ok(()),
+                    Ok((_, Some(relay_cell))) => {
+                        self.handle_initiator_cell(from, circuit_id, relay_cell).await
+                    }
+                    Err(_) => {
+                        log::warn!("Backward relay cell parse failed circuit={}", circuit_id);
+                        log::debug!(
+                            "Unknown circuit_id {} from {:?}, dropping",
+                            circuit_id,
+                            from
+                        );
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
 
+    /// Handle a complete relay message from the far end of a circuit we
+    /// initiated.
+    async fn handle_initiator_cell(&self, from: PeerId, circuit_id: u32, relay_cell: RelayCell) -> Result<()> {
+        let key = CircuitKey {
+            circuit_id,
+            from_peer: from,
+        };
+        match relay_cell.command {
+            RelayCellCommand::Truncated => {
+                let mut pending = self.circuits.pending_truncates.lock().await;
+                if let Some(tx) = pending.remove(&circuit_id) {
+                    let _ = tx.send(());
+                }
+                Ok(())
+            }
+            // The one waiting on this circuit (circuit construction, intro
+            // registration, introduction, rendezvous join) gets the reply.
+            RelayCellCommand::Extended
+            | RelayCellCommand::IntroRegistered
+            | RelayCellCommand::IntroduceAck
+            | RelayCellCommand::RendezvousJoined => {
+                let mut pending = self.circuits.pending_extends.lock().await;
+                if let Some(tx) = pending.remove(&circuit_id) {
+                    let _ = tx.send(relay_cell.data);
+                }
+                Ok(())
+            }
+            RelayCellCommand::LayerRekey => {
+                self.handle_layer_rekey_on_circuit(circuit_id, &relay_cell.data).await
+            }
+            RelayCellCommand::LayerRekeyed => {
+                let waiting = self.circuits.pending_layer_rekeys.lock().await.remove(&circuit_id);
+                if let Some(tx) = waiting {
+                    let _ = tx.send(relay_cell.data);
+                }
+                Ok(())
+            }
+            RelayCellCommand::Data => self.handle_stream_data(key, &relay_cell.data).await,
+            RelayCellCommand::StreamAck => self.handle_stream_ack(key, &relay_cell.data).await,
+            RelayCellCommand::StreamDataAck => {
+                self.handle_stream_data_ack(key, &relay_cell.data).await
+            }
+            RelayCellCommand::RendezvousReady => {
+                // The first READY carries the client's proof to
+                // the service task, which verifies it and then
+                // answers; a retransmitted READY after that
+                // only needs the answer again, once the
+                // proof has been accepted.
+                let waiting = self.circuits.pending_extends.lock().await.remove(&circuit_id);
+                if let Some(tx) = waiting {
+                    let _ = tx.send(relay_cell.data);
+                } else if self.circuits.outbound.lock().await.get(&circuit_id)
+                    .is_some_and(|circuit| circuit.client_ready_verified)
+                {
+                    self.send_circuit_data_cmd(circuit_id, RelayCellCommand::StreamConnected, &[])
+                        .await?;
+                }
+                Ok(())
+            }
+            RelayCellCommand::StreamConnected => {
+                let mut pending = self.endpoints.pending_connects.lock().await;
+                if let Some(tx) = pending.remove(&circuit_id) {
+                    let _ = tx.send(StreamConnectReply::Connected);
+                }
+                Ok(())
+            }
+            RelayCellCommand::StreamRefused => {
+                let mut pending = self.endpoints.pending_connects.lock().await;
+                if let Some(tx) = pending.remove(&circuit_id) {
+                    let reply = if relay_cell.data == FIREWALL_REFUSAL {
+                        StreamConnectReply::FirewallRefused
+                    } else {
+                        StreamConnectReply::Refused
+                    };
+                    let _ = tx.send(reply);
+                }
+                Ok(())
+            }
+            RelayCellCommand::StreamEnd => {
+                // The endpoint closed the stream (backend EOF, dial
+                // failed, or backend restart). Drop the data channel
+                // so the app's recv() errors and splice() resets the
+                // local client (e.g. Chromium) socket — without this,
+                // the client keeps reusing a dead pooled connection.
+                self.endpoints.close_stream(key).await;
+                Ok(())
+            }
+            RelayCellCommand::Introduce => {
+                // INTRODUCE forwarded to us (the hidden service) through
+                // our intro point circuit. Answering takes a circuit build,
+                // so it runs off this circuit's queue, a few at a time.
+                let node = self.upgrade_self();
+                let permit = self.hidden.introduce_slots.clone().try_acquire_owned();
+                match (node, permit) {
+                    (Some(node), Ok(permit)) => {
+                        tokio::spawn(async move {
+                            node.handle_introduce_at_service(circuit_id, &relay_cell.data)
+                                .await;
+                            drop(permit);
+                        });
+                    }
+                    _ => log::debug!("INTRODUCE dropped: too many in progress"),
+                }
+                Ok(())
+            }
+            // Circuit keepalive response: activity already updated.
+            RelayCellCommand::Padding => Ok(()),
+            RelayCellCommand::CertRequest => {
+                self.handle_circuit_cert_request(
+                    super::certs::CircuitEnd::Initiator { circuit_id },
+                    &relay_cell.data,
+                )
+                .await
+            }
+            RelayCellCommand::CertData => self.handle_circuit_cert_data(None, circuit_id, &relay_cell.data),
+            _ => {
                 log::debug!(
-                    "Unknown circuit_id {} from {:?}, dropping",
+                    "Backward relay cell: circuit_id={}, cmd={:?}",
                     circuit_id,
-                    from
+                    relay_cell.command
                 );
                 Ok(())
             }
@@ -1034,7 +1041,7 @@ impl Node {
         use super::certs::CircuitEnd;
         use crate::circuit::RepairStep;
 
-        let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) else { return };
+        let Some(node) = self.upgrade_self() else { return };
         tokio::spawn(async move {
             let (gap, retry) = node.repair_timing(&neighbour).await;
             loop {
@@ -1087,11 +1094,69 @@ impl Node {
                 from,
                 next_hop
             );
-            let destroy = CircuitDestroyMsg::new(next_circuit_id);
-            let _ = self.send_to_peer(&next_hop, &destroy.to_wire().encode()).await;
+            self.refuse_create(&next_hop, next_circuit_id).await;
         }
         self.send_endpoint_relay_cell(from, circuit_id, RelayCellCommand::Truncated, &[])
             .await
+    }
+
+    /// A strong handle to this node, for a task that must outlive the call.
+    /// `None` once the node is gone (or before it was wrapped in an `Arc`).
+    pub(crate) fn upgrade_self(&self) -> Option<Arc<Node>> {
+        self.weak_self.get().and_then(|w| w.upgrade())
+    }
+
+    /// A certificate the far end of an endpoint circuit must show is missing
+    /// (`r` names it). Off this handler, ask for it over the circuit, then
+    /// run `then` with whether it arrived. At most one such fetch runs per
+    /// circuit and per peer; if the limit is hit, or the node is stopping,
+    /// nothing runs.
+    fn after_cert_fetch<F, Fut>(&self, from: PeerId, circuit_id: u32, r: tarnet_api::bundle::RootedRef, then: F)
+    where
+        F: FnOnce(Arc<Node>, bool) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if let (Some(node), Some(permit)) = (
+            self.upgrade_self(),
+            self.reserve_circuit_cert_verification(CircuitKey { circuit_id, from_peer: from }),
+        ) {
+            tokio::spawn(async move {
+                let _permit = permit;
+                let end = super::certs::CircuitEnd::Endpoint { from, circuit_id };
+                let found = node.fetch_cert_over_circuit(end, r).await;
+                then(node, found).await;
+            });
+        }
+    }
+
+    /// Answer a STREAM_BEGIN with STREAM_REFUSED; `reason` is empty, or
+    /// [`FIREWALL_REFUSAL`].
+    async fn refuse_stream(&self, from: PeerId, circuit_id: u32, reason: &[u8]) -> Result<()> {
+        self.send_endpoint_relay_cell(from, circuit_id, RelayCellCommand::StreamRefused, reason)
+            .await
+    }
+
+    /// Per-peer and global stream limits to prevent SYN flood, checked and
+    /// claimed in one step so concurrent STREAM_BEGINs can't overrun them.
+    async fn admit_stream_slot(&self, key: CircuitKey, from: PeerId) -> StreamAdmission {
+        let mut owners = self.endpoints.stream_owners.lock().await;
+        if owners.contains_key(&key) {
+            return StreamAdmission::Duplicate;
+        }
+        let peer_count = owners.values().filter(|p| **p == from).count();
+        if owners.len() >= super::MAX_STREAMS_GLOBAL {
+            StreamAdmission::Refused("global stream limit reached".to_string())
+        } else if peer_count >= super::MAX_STREAMS_PER_PEER {
+            StreamAdmission::Refused(format!(
+                "peer {:?} at stream limit ({}/{})",
+                from,
+                peer_count,
+                super::MAX_STREAMS_PER_PEER
+            ))
+        } else {
+            owners.insert(key, from);
+            StreamAdmission::Admitted
+        }
     }
 
     /// Handle STREAM_BEGIN at the endpoint — the client wants to open a connection.
@@ -1115,9 +1180,7 @@ impl Node {
         let (service_id, mode, port, client_auth) = match parse_stream_begin_payload(payload) {
             Ok(v) => v,
             Err(e) => {
-                let _ = self
-                    .send_endpoint_relay_cell(from, circuit_id, RelayCellCommand::StreamRefused, &[])
-                    .await;
+                let _ = self.refuse_stream(from, circuit_id, &[]).await;
                 return Err(e);
             }
         };
@@ -1176,35 +1239,24 @@ impl Node {
             // handler, then handle this STREAM_BEGIN again. Waiting for a
             // retransmission instead would need every cell of it to arrive
             // again: on a lossy path that can take many tries.
-            if let (Some(node), Some(permit)) = (
-                self.weak_self.get().and_then(|w| w.upgrade()),
-                self.reserve_circuit_cert_verification(CircuitKey { circuit_id, from_peer: from }),
-            ) {
-                let payload = payload.to_vec();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let end = super::certs::CircuitEnd::Endpoint { from, circuit_id };
-                    if !node.fetch_cert_over_circuit(end, r).await {
-                        log::debug!("STREAM_BEGIN rejected: client certificate not found");
-                        let _ = node
-                            .send_endpoint_relay_cell(from, circuit_id, RelayCellCommand::StreamRefused, &[])
-                            .await;
-                        return;
-                    }
-                    if let Err(e) = stream_begin_again(node, from, circuit_id, payload).await {
-                        log::debug!("STREAM_BEGIN after certificate fetch failed: {}", e);
-                    }
-                });
-            }
+            let payload = payload.to_vec();
+            self.after_cert_fetch(from, circuit_id, r, move |node, found| async move {
+                if !found {
+                    log::debug!("STREAM_BEGIN rejected: client certificate not found");
+                    let _ = node.refuse_stream(from, circuit_id, &[]).await;
+                    return;
+                }
+                if let Err(e) = stream_begin_again(node, from, circuit_id, payload).await {
+                    log::debug!("STREAM_BEGIN after certificate fetch failed: {}", e);
+                }
+            });
             return Ok(());
         }
         let client = match client {
             Ok(c) => c,
             Err(e) => {
                 log::debug!("STREAM_BEGIN rejected: {}", e);
-                self.send_endpoint_relay_cell(from, circuit_id, RelayCellCommand::StreamRefused, &[])
-                    .await?;
-                return Ok(());
+                return self.refuse_stream(from, circuit_id, &[]).await;
             }
         };
         let action = if hidden {
@@ -1215,14 +1267,7 @@ impl Node {
         match action {
             ServiceAction::Drop => return Ok(()),
             ServiceAction::Reject => {
-                return self
-                    .send_endpoint_relay_cell(
-                        from,
-                        circuit_id,
-                        RelayCellCommand::StreamRefused,
-                        FIREWALL_REFUSAL,
-                    )
-                    .await;
+                return self.refuse_stream(from, circuit_id, FIREWALL_REFUSAL).await;
             }
             _ => {}
         }
@@ -1236,40 +1281,16 @@ impl Node {
                 mode,
                 port,
             );
-            // Send StreamRefused back to the initiator.
-            self.send_endpoint_relay_cell(from, circuit_id, RelayCellCommand::StreamRefused, &[])
-                .await?;
-            return Ok(());
+            return self.refuse_stream(from, circuit_id, &[]).await;
         }
 
-        // Per-peer and global stream limits to prevent SYN flood, checked
-        // and claimed in one step so concurrent STREAM_BEGINs can't overrun
-        // them.
-        let refused = {
-            let mut owners = self.endpoints.stream_owners.lock().await;
-            if owners.contains_key(&key) {
-                return Ok(());
+        match self.admit_stream_slot(key, from).await {
+            StreamAdmission::Duplicate => return Ok(()),
+            StreamAdmission::Refused(reason) => {
+                log::warn!("STREAM_BEGIN rejected: {}", reason);
+                return self.refuse_stream(from, circuit_id, &[]).await;
             }
-            let peer_count = owners.values().filter(|p| **p == from).count();
-            if owners.len() >= super::MAX_STREAMS_GLOBAL {
-                Some("global stream limit reached".to_string())
-            } else if peer_count >= super::MAX_STREAMS_PER_PEER {
-                Some(format!(
-                    "peer {:?} at stream limit ({}/{})",
-                    from,
-                    peer_count,
-                    super::MAX_STREAMS_PER_PEER
-                ))
-            } else {
-                owners.insert(key, from);
-                None
-            }
-        };
-        if let Some(reason) = refused {
-            log::warn!("STREAM_BEGIN rejected: {}", reason);
-            self.send_endpoint_relay_cell(from, circuit_id, RelayCellCommand::StreamRefused, &[])
-                .await?;
-            return Ok(());
+            StreamAdmission::Admitted => {}
         }
 
         log::info!(
@@ -1290,7 +1311,7 @@ impl Node {
             port: target_port,
         } = action
         {
-            let Some(node) = self.weak_self.get().and_then(|w| w.upgrade()) else {
+            let Some(node) = self.upgrade_self() else {
                 self.endpoints.close_stream(key).await;
                 return Err(Error::Protocol("node stopped during redirect".into()));
             };
@@ -1329,14 +1350,7 @@ impl Node {
                             return;
                         }
                         node.endpoints.close_stream(key).await;
-                        let _ = node
-                            .send_endpoint_relay_cell(
-                                from,
-                                circuit_id,
-                                RelayCellCommand::StreamRefused,
-                                FIREWALL_REFUSAL,
-                            )
-                            .await;
+                        let _ = node.refuse_stream(from, circuit_id, FIREWALL_REFUSAL).await;
                     }
                 }
             });
@@ -1359,9 +1373,7 @@ impl Node {
                 circuit_id
             );
             self.endpoints.close_stream(key).await;
-            self.send_endpoint_relay_cell(from, circuit_id, RelayCellCommand::StreamRefused, &[])
-                .await?;
-            return Ok(());
+            return self.refuse_stream(from, circuit_id, &[]).await;
         }
 
         self.confirm_endpoint_stream(key, &stream).await
@@ -1394,6 +1406,27 @@ impl Node {
     /// the last hint we can reach. Never back to `from`.
     pub(super) async fn next_hop_toward(&self, dest: &PeerId, hints: &[PeerId], from: &PeerId) -> Option<PeerId> {
         self.sender.next_hop(dest, hints, Some(from)).await
+    }
+
+    /// Drop our backward keys for a circuit hop and its relay queue (dropping
+    /// the sender makes the queue's processing task exit on its next recv()).
+    async fn forget_hop(&self, circuit_id: u32, peer: PeerId) {
+        self.circuits.hop_backward_keys.lock().await.remove(&(circuit_id, peer));
+        self.circuits.relay_queues.lock().await.remove(&(circuit_id, peer));
+    }
+
+    /// Whether `key`'s circuit id is already taken on its link: by a circuit
+    /// entry, an outbound circuit whose first hop it is, or a reservation.
+    /// Called with the reservation, outbound and table locks held.
+    fn leg_in_use(
+        table: &CircuitTable,
+        reserved: &HashMap<u32, PeerId>,
+        outbound: &HashMap<u32, ManagedCircuit>,
+        key: &CircuitKey,
+    ) -> bool {
+        table.lookup(key).is_some()
+            || outbound.get(&key.circuit_id).is_some_and(|c| c.first_hop == key.from_peer)
+            || reserved.get(&key.circuit_id) == Some(&key.from_peer)
     }
 
     /// Reserve a circuit id on our link to `next_hop`. Must be called with
@@ -1436,9 +1469,15 @@ impl Node {
         self.governor.lock().await.admit_circuit(from, circuits)
     }
 
+    /// Answer a refused CREATE (or tear down a leg) with DESTROY, best effort.
     async fn refuse_create(&self, to: &PeerId, circuit_id: u32) {
-        let destroy = CircuitDestroyMsg::new(circuit_id);
-        let _ = self.send_to_peer(to, &destroy.to_wire().encode()).await;
+        self.send_destroy(to, circuit_id, sender::Queue::Data).await;
+    }
+
+    /// Send DESTROY for `circuit_id` on our link to `peer`, best effort.
+    async fn send_destroy(&self, peer: &PeerId, circuit_id: u32, queue: sender::Queue) {
+        let destroy = CircuitDestroyMsg::new(circuit_id).to_wire().encode();
+        let _ = self.sender.to_peer(peer, &destroy, queue).await;
     }
 
     /// Handle EXTEND at the circuit's last waypoint: send a routed CREATE
@@ -1674,10 +1713,7 @@ impl Node {
         let reserved = self.circuits.pending_create_peers.lock().await;
         let outbound = self.circuits.outbound.lock().await;
         let mut table = self.circuits.table.lock().await;
-        if table.lookup(&key).is_some()
-            || outbound.get(&msg.circuit_id).is_some_and(|c| c.first_hop == from)
-            || reserved.get(&msg.circuit_id) == Some(&from)
-        {
+        if Self::leg_in_use(&table, &reserved, &outbound, &key) {
             return Err(Error::Protocol("circuit ID already in use on this link".into()));
         }
         let outbound_id = Self::alloc_leg_id(&table, &reserved, &outbound, we_initiated_next);
@@ -1765,12 +1801,7 @@ impl Node {
         let reserved = self.circuits.pending_create_peers.lock().await;
         let outbound = self.circuits.outbound.lock().await;
         let mut table = self.circuits.table.lock().await;
-        if table.lookup(&key).is_some()
-            || outbound
-                .get(&key.circuit_id)
-                .is_some_and(|c| c.first_hop == key.from_peer)
-            || reserved.get(&key.circuit_id) == Some(&key.from_peer)
-        {
+        if Self::leg_in_use(&table, &reserved, &outbound, &key) {
             return Err(Error::Protocol("circuit ID already in use on this link".into()));
         }
         table.insert(
@@ -1974,16 +2005,7 @@ impl Node {
                 }) if *next_hop == from && *next_circuit_id == msg.circuit_id)
                 {
                     table.remove(&reverse);
-                    self.circuits
-                        .hop_backward_keys
-                        .lock()
-                        .await
-                        .remove(&(reverse.circuit_id, reverse.from_peer));
-                    self.circuits
-                        .relay_queues
-                        .lock()
-                        .await
-                        .remove(&(reverse.circuit_id, reverse.from_peer));
+                    self.forget_hop(reverse.circuit_id, reverse.from_peer).await;
                 }
             }
             action
@@ -1997,7 +2019,7 @@ impl Node {
             } = action
             {
                 // Pass the reason and extensions on unchanged, so the
-                // initiator learns why (an old relay mustn't erase it).
+                // initiator learns why (a relay must not erase it).
                 let destroy = CircuitDestroyMsg {
                     circuit_id: next_circuit_id,
                     reason: msg.reason,
@@ -2056,18 +2078,7 @@ impl Node {
             .lock()
             .await
             .retain(|down, p| *down != key && p.upstream != key);
-        self.circuits
-            .hop_backward_keys
-            .lock()
-            .await
-            .remove(&(msg.circuit_id, from));
-        // Remove the per-circuit relay queue (drops the sender, which
-        // causes the processing task to exit on next recv()).
-        self.circuits
-            .relay_queues
-            .lock()
-            .await
-            .remove(&(msg.circuit_id, from));
+        self.forget_hop(msg.circuit_id, from).await;
         // Clean up intro point registration if this circuit was an intro point.
         self.hidden.intro_registrations.lock().await.remove(&key);
         // Clean up rendezvous entries where this circuit was a participant.
@@ -2106,26 +2117,19 @@ impl Node {
             Ok(sid) => self.complete_intro_register(from, circuit_id, transcript, sid).await,
             Err(Error::NeedCert(r)) => {
                 // Ask the service for its certificate over this circuit.
-                if let (Some(node), Some(permit)) = (
-                    self.weak_self.get().and_then(|w| w.upgrade()),
-                    self.reserve_circuit_cert_verification(CircuitKey { circuit_id, from_peer: from }),
-                ) {
-                    let payload = payload.to_vec();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let end = super::certs::CircuitEnd::Endpoint { from, circuit_id };
-                        if node.fetch_cert_over_circuit(end, r).await {
-                            match verify_intro_register(&node.certs, &payload, &me, &transcript) {
-                                Ok(sid) => {
-                                    let _ = node.complete_intro_register(from, circuit_id, transcript, sid).await;
-                                }
-                                Err(e) => log::warn!("IntroRegister refused on circuit_id={}: {}", circuit_id, e),
-                            }
-                        } else {
-                            log::warn!("IntroRegister refused on circuit_id={}: service certificate not found", circuit_id);
+                let payload = payload.to_vec();
+                self.after_cert_fetch(from, circuit_id, r, move |node, found| async move {
+                    if !found {
+                        log::warn!("IntroRegister refused on circuit_id={}: service certificate not found", circuit_id);
+                        return;
+                    }
+                    match verify_intro_register(&node.certs, &payload, &me, &transcript) {
+                        Ok(sid) => {
+                            let _ = node.complete_intro_register(from, circuit_id, transcript, sid).await;
                         }
-                    });
-                }
+                        Err(e) => log::warn!("IntroRegister refused on circuit_id={}: {}", circuit_id, e),
+                    }
+                });
                 Ok(())
             }
             Err(e) => {
@@ -2385,10 +2389,7 @@ impl Node {
         body: &[u8; CELL_BODY_SIZE],
     ) -> Option<Vec<u8>> {
         let mut map = self.circuits.hop_backward_keys.lock().await;
-        let hop = map.get_mut(&(circuit_id, from_peer))?;
-        let n = hop.counter;
-        hop.counter = n.checked_add(1)?;
-        Some(seal_backward_cell(&mut hop.keys, n, circuit_id, body))
+        map.get_mut(&(circuit_id, from_peer))?.seal(circuit_id, body)
     }
 
     /// How long to wait for one EXTEND step: a floor, plus per built hop an
@@ -2406,20 +2407,48 @@ impl Node {
         EXTEND_STEP_FLOOR.max((EXTEND_PER_HOP + airtime * 4) * hops_built as u32)
     }
 
-    /// Send a relay message to the circuit's current last hop.
-    pub(super) async fn send_to_last_hop(&self, circuit_id: u32, message: &RelayCell) -> Result<usize> {
-        let mut circuits = self.circuits.outbound.lock().await;
-        let circuit = circuits
-            .get_mut(&circuit_id)
-            .ok_or_else(|| Error::Protocol("circuit gone during extension".into()))?;
-        let hops_built = circuit.layers.len();
-        let (first_hop, cid, cells) = circuit.send_relay_message(message)?;
-        drop(circuits);
-        for cell in &cells {
-            let encoded = encode_circuit_relay_cell(cid, cell);
-            self.send_to_peer_critical(&first_hop, &encoded).await?;
+    /// Send an outbound circuit's already-sealed `cells` to its first hop,
+    /// in order. Never call this holding the circuit map locked.
+    pub(super) async fn send_circuit_cells(
+        &self,
+        first_hop: &PeerId,
+        circuit_id: u32,
+        cells: &[[u8; CELL_SIZE]],
+        queue: sender::Queue,
+    ) -> Result<()> {
+        for cell in cells {
+            self.sender
+                .to_peer(first_hop, &encode_circuit_relay_cell(circuit_id, cell), queue)
+                .await?;
         }
-        Ok(hops_built)
+        Ok(())
+    }
+
+    /// Seal a relay message (one cell or several) to an outbound circuit's
+    /// last hop and send it on `queue`. Returns the circuit's layer count at
+    /// the time of sending.
+    pub(super) async fn send_on_circuit(
+        &self,
+        circuit_id: u32,
+        message: &RelayCell,
+        queue: sender::Queue,
+    ) -> Result<usize> {
+        let (first_hop, cid, cells, layers) = {
+            let mut circuits = self.circuits.outbound.lock().await;
+            let circuit = circuits
+                .get_mut(&circuit_id)
+                .ok_or_else(|| Error::Protocol("no such outbound circuit".into()))?;
+            let (first_hop, cid, cells) = circuit.send_relay_message(message)?;
+            (first_hop, cid, cells, circuit.layers.len())
+        };
+        self.send_circuit_cells(&first_hop, cid, &cells, queue).await?;
+        Ok(layers)
+    }
+
+    /// Send a relay message to the circuit's current last hop, on the
+    /// critical queue.
+    pub(super) async fn send_to_last_hop(&self, circuit_id: u32, message: &RelayCell) -> Result<usize> {
+        self.send_on_circuit(circuit_id, message, sender::Queue::Critical).await
     }
 
     /// One EXTEND step toward `waypoint`, returning the new layer once the
@@ -2639,13 +2668,7 @@ impl Node {
             return Err(Error::Protocol("circuit waypoints are empty".into()));
         }
 
-        let we_initiated = {
-            let links = self.links.lock().await;
-            links
-                .get(&first_hop)
-                .map(|l| l.is_initiator())
-                .unwrap_or(true)
-        };
+        let we_initiated = self.we_initiated_link(&first_hop).await;
         let circuit_id = {
             let mut reserved = self.circuits.pending_create_peers.lock().await;
             let oc = self.circuits.outbound.lock().await;
@@ -2752,7 +2775,7 @@ impl Node {
                 circuit_id,
                 OnionLayers::new(hop_keys.clone()),
                 waypoints.clone(),
-                CircuitPhase::Extending { hops_built: 1 },
+                CircuitPhase::Extending,
             );
             circuit.transcripts.push(first_transcript);
             circuit.rekey.kem = Some(kem_algo);
@@ -2784,9 +2807,7 @@ impl Node {
                 circuit.transcripts.push(transcript);
                 // Rekeys of the innermost layer use the KEM its peer took.
                 circuit.rekey.kem = Some(kem);
-                let hops = circuit.layers.len();
-                circuit.state = CircuitPhase::Extending { hops_built: hops };
-                hops
+                circuit.layers.len()
             };
             log::debug!("Circuit hop {} established (waypoint {:?})", hops_built, waypoint);
         }
@@ -2846,115 +2867,27 @@ impl Node {
         command: RelayCellCommand,
         data: &[u8],
     ) -> Result<()> {
-        let mut circuits = self.circuits.outbound.lock().await;
-        let circuit = circuits
-            .get_mut(&circuit_id)
-            .ok_or_else(|| Error::Protocol("no such outbound circuit".into()))?;
-
+        // One-shot control cells with no retransmission: Critical, not the
+        // droppable Data queue. Messages past one cell (a certificate slice)
+        // go as several.
         let relay_cell = RelayCell {
             command,
             stream_id: 0,
             data: data.to_vec(),
         };
-
-        // Messages past one cell (a certificate slice) go as several.
-        let (first_hop, cid, cells) = circuit.send_relay_message(&relay_cell)?;
-        drop(circuits);
-
-        for cell in cells {
-            let encoded = encode_circuit_relay_cell(cid, &cell);
-            self.send_to_peer(&first_hop, &encoded).await?;
-        }
-        Ok(())
+        self.send_on_circuit(circuit_id, &relay_cell, sender::Queue::Critical)
+            .await
+            .map(|_| ())
     }
 
-    /// Destroy an outbound circuit.
     /// Destroy an outbound circuit. Removing it from the map triggers the
-    /// [`CircuitDropGuard`] which sends CircuitDestroy, cleans up connections,
-    /// and handles multipath failover automatically.
+    /// [`CircuitDropGuard`] which sends CircuitDestroy and cleans up connections.
     pub async fn destroy_circuit(&self, circuit_id: u32) -> Result<()> {
         let removed = self.circuits.outbound.lock().await.remove(&circuit_id);
         if removed.is_some() {
             log::debug!("Destroyed outbound circuit {}", circuit_id);
         }
         Ok(())
-    }
-
-    /// Build a circuit with a multipath backup through a different first hop.
-    /// Creates a CircuitGroup with primary + backup (if possible).
-    /// Returns the primary circuit_id and registers the group.
-    ///
-    /// `node_arc` is needed to spawn the background backup-building task.
-    pub async fn build_circuit_with_backup(
-        node_arc: Arc<Node>,
-        dest: &PeerId,
-        first_hop: PeerId,
-        waypoints: Vec<PeerId>,
-        mode: crate::multipath::PathMode,
-    ) -> Result<u32> {
-        let primary_id = node_arc.build_circuit(first_hop, waypoints.clone()).await?;
-
-        // Register the circuit group
-        let group =
-            crate::multipath::CircuitGroup::new(*dest, mode, primary_id, first_hop, waypoints);
-        node_arc.circuits.groups.lock().await.insert(group);
-
-        // Try to build a backup circuit through a different first hop
-        let node = node_arc.clone();
-        let dest_copy = *dest;
-        tokio::spawn(async move {
-            // Cooldown to avoid overwhelming the network during setup
-            tokio::time::sleep(CIRCUIT_REBUILD_COOLDOWN).await;
-
-            let used_hops = {
-                let groups = node.circuits.groups.lock().await;
-                match groups.get(&dest_copy) {
-                    Some(g) => g.used_first_hops(),
-                    None => return,
-                }
-            };
-
-            // Find an alternative first hop via routing table
-            let alt_hops: Vec<PeerId> = {
-                let rt = node.routing_table.lock().await;
-                rt.lookup_multi(&dest_copy, 3)
-                    .into_iter()
-                    .filter(|h| !used_hops.contains(h))
-                    .collect()
-            };
-
-            if let Some(alt_first_hop) = alt_hops.first() {
-                let backup_waypoints = vec![dest_copy];
-                match node
-                    .build_circuit(*alt_first_hop, backup_waypoints.clone())
-                    .await
-                {
-                    Ok(backup_id) => {
-                        let mut groups = node.circuits.groups.lock().await;
-                        if let Some(group) = groups.get_mut(&dest_copy) {
-                            let disjoint =
-                                group.add_backup(backup_id, *alt_first_hop, backup_waypoints);
-                            log::info!(
-                                "Built backup circuit {} for {:?} (node-disjoint: {})",
-                                backup_id,
-                                dest_copy,
-                                disjoint,
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        log::debug!("Failed to build backup circuit for {:?}: {}", dest_copy, e);
-                    }
-                }
-            } else {
-                log::debug!(
-                    "No alternative first hop for backup circuit to {:?}",
-                    dest_copy
-                );
-            }
-        });
-
-        Ok(primary_id)
     }
 
     /// Connect to a remote service via onion circuit.
@@ -3003,95 +2936,11 @@ impl Node {
             };
             (identity.keypair.clone(), identity.outbound_hops as usize)
         };
-        // 0. Apply the local identity's input policy and use loopback when a
-        //    rule redirects or a listener handles an accepted connection.
-        //    A wildcard listener still requires us to own the destination.
+        if let Some(conn) = self
+            .connect_local(service_id, mode, port, source.identity.service_id(), redirects_remaining)
+            .await?
         {
-            let is_local_service = self.keypair_for_service(&service_id).await.is_some();
-            let source_sid = source.identity.service_id();
-            let mut backend = None;
-            if is_local_service {
-                match self.service_firewall(service_id, source_sid, port, mode) {
-                    ServiceAction::Accept => {}
-                    ServiceAction::Reject => {
-                        return Err(Error::FirewallRefused);
-                    }
-                    ServiceAction::Drop => {
-                        tokio::time::sleep(Duration::from_secs(35)).await;
-                        return Err(Error::Protocol("local stream connect timed out".into()));
-                    }
-                    ServiceAction::Redirect {
-                        to,
-                        port: target_port,
-                    } => {
-                        backend = Some(
-                            self.dial_redirect(
-                                service_id,
-                                to,
-                                mode,
-                                target_port.as_deref().unwrap_or(port),
-                                redirects_remaining,
-                            )
-                            .await?,
-                        );
-                    }
-                }
-            }
-            if backend.is_some()
-                || (is_local_service && self.has_matching_listener(service_id, mode, port).await)
-            {
-                log::info!(
-                    "circuit_connect: loopback to local identity {:?} mode {:?} port {}",
-                    service_id,
-                    mode,
-                    port
-                );
-                let (client_tx, server_rx) = mpsc::channel::<Vec<u8>>(256);
-                let (server_tx, client_rx) = mpsc::channel::<Vec<u8>>(256);
-                let conn_id = {
-                    let oc = self.circuits.outbound.lock().await;
-                    self.circuits
-                        .table
-                        .lock()
-                        .await
-                        .alloc_id(true, |id| oc.contains_key(&id))
-                };
-
-                let server_conn = tarnet_api::service::Connection::new(
-                    source_sid,
-                    mode,
-                    port.to_string(),
-                    conn_id,
-                    server_tx,
-                    server_rx,
-                );
-                if let Some(backend) = backend {
-                    Self::relay_redirect(server_conn, backend);
-                } else {
-                    match self
-                        .dispatch_incoming_connection(service_id, mode, port, server_conn)
-                        .await
-                    {
-                        ListenerDispatch::Enqueued => {}
-                        ListenerDispatch::NoListener => {
-                            return Err(Error::Protocol("no listener for local service".into()));
-                        }
-                        ListenerDispatch::QueueFull => {
-                            return Err(Error::Protocol("listener queue full".into()));
-                        }
-                    }
-                }
-
-                // Return client-side Connection
-                return Ok(tarnet_api::service::Connection::new(
-                    service_id,
-                    mode,
-                    port.to_string(),
-                    conn_id,
-                    client_tx,
-                    client_rx,
-                ));
-            }
+            return Ok(conn);
         }
 
         let connected = self.connected_peers().await;
@@ -3154,10 +3003,121 @@ impl Node {
             }
         }
 
-        // 3. Rendezvous via TNS intro points (hidden services). A service
-        //    moves its intro points every few minutes, while a resolved set
-        //    is cached for the root's lifetime: if the cached set fails, ask
-        //    once more for the current one.
+        // 3. Rendezvous via TNS intro points (hidden services).
+        self.connect_via_intro_points(service_id, mode, port, min_hops, &source).await
+    }
+
+    /// Apply the local identity's input policy and use loopback when a rule
+    /// redirects or a listener handles an accepted connection. A wildcard
+    /// listener still requires us to own the destination. `None` when the
+    /// destination isn't served here and the connection must go out.
+    async fn connect_local(
+        &self,
+        service_id: tarnet_api::types::ServiceId,
+        mode: tarnet_api::service::PortMode,
+        port: &str,
+        source_sid: tarnet_api::types::ServiceId,
+        redirects_remaining: u8,
+    ) -> Result<Option<Connection>> {
+        let is_local_service = self.keypair_for_service(&service_id).await.is_some();
+        let mut backend = None;
+        if is_local_service {
+            match self.service_firewall(service_id, source_sid, port, mode) {
+                ServiceAction::Accept => {}
+                ServiceAction::Reject => {
+                    return Err(Error::FirewallRefused);
+                }
+                ServiceAction::Drop => {
+                    tokio::time::sleep(Duration::from_secs(35)).await;
+                    return Err(Error::Protocol("local stream connect timed out".into()));
+                }
+                ServiceAction::Redirect {
+                    to,
+                    port: target_port,
+                } => {
+                    backend = Some(
+                        self.dial_redirect(
+                            service_id,
+                            to,
+                            mode,
+                            target_port.as_deref().unwrap_or(port),
+                            redirects_remaining,
+                        )
+                        .await?,
+                    );
+                }
+            }
+        }
+        if backend.is_some()
+            || (is_local_service && self.has_matching_listener(service_id, mode, port).await)
+        {
+            log::info!(
+                "circuit_connect: loopback to local identity {:?} mode {:?} port {}",
+                service_id,
+                mode,
+                port
+            );
+            let (client_tx, server_rx) = mpsc::channel::<Vec<u8>>(256);
+            let (server_tx, client_rx) = mpsc::channel::<Vec<u8>>(256);
+            let conn_id = {
+                let oc = self.circuits.outbound.lock().await;
+                self.circuits
+                    .table
+                    .lock()
+                    .await
+                    .alloc_id(true, |id| oc.contains_key(&id))
+            };
+
+            let server_conn = tarnet_api::service::Connection::new(
+                source_sid,
+                mode,
+                port.to_string(),
+                conn_id,
+                server_tx,
+                server_rx,
+            );
+            if let Some(backend) = backend {
+                Self::relay_redirect(server_conn, backend);
+            } else {
+                match self
+                    .dispatch_incoming_connection(service_id, mode, port, server_conn)
+                    .await
+                {
+                    ListenerDispatch::Enqueued => {}
+                    ListenerDispatch::NoListener => {
+                        return Err(Error::Protocol("no listener for local service".into()));
+                    }
+                    ListenerDispatch::QueueFull => {
+                        return Err(Error::Protocol("listener queue full".into()));
+                    }
+                }
+            }
+
+            // Return client-side Connection
+            return Ok(Some(tarnet_api::service::Connection::new(
+                service_id,
+                mode,
+                port.to_string(),
+                conn_id,
+                client_tx,
+                client_rx,
+            )));
+        }
+        Ok(None)
+    }
+
+    /// Rendezvous via TNS intro points (hidden services). A service moves
+    /// its intro points every few minutes, while a resolved set is cached
+    /// for the root's lifetime: if the cached set fails, ask once more for
+    /// the current one.
+    async fn connect_via_intro_points(
+        &self,
+        service_id: tarnet_api::types::ServiceId,
+        mode: tarnet_api::service::PortMode,
+        port: &str,
+        min_hops: usize,
+        source: &Keypair,
+    ) -> Result<Connection> {
         let mut last_err = None;
         for _ in 0..2 {
             let resolution = crate::tns::resolve(self, service_id, "intro").await;
@@ -3180,7 +3140,7 @@ impl Node {
                 break;
             }
             match self
-                .connect_via_rendezvous_as(service_id, mode, port, &intro_points, min_hops, &source)
+                .connect_via_rendezvous_as(service_id, mode, port, &intro_points, min_hops, source)
                 .await
             {
                 Ok(conn) => return Ok(conn),
@@ -3239,7 +3199,7 @@ impl Node {
             let (waypoints, first_hops) =
                 self.plan_circuit_path(dest_peer, min_hops, connected).await;
 
-            // No route: bounded route search (RouteSearch) is not implemented yet.
+            // No route to try.
             if first_hops.is_empty() {
                 log::info!("try_connect_to_peer: no route to {:?}", dest_peer);
                 return Ok(None);
@@ -3505,28 +3465,15 @@ impl Node {
                 .await
                 .insert(circuit_id, connect_tx);
 
-            // Send STREAM_BEGIN.
-            {
-                let stream_begin = RelayCell {
-                    command,
-                    stream_id: 0,
-                    data: payload.clone(),
-                };
-                let mut circuits = self.circuits.outbound.lock().await;
-                let circuit = match circuits.get_mut(&circuit_id) {
-                    Some(c) => c,
-                    None => return Err(Error::Protocol("circuit gone during stream setup".into())),
-                };
-                // With the client's proof, STREAM_BEGIN and READY span
-                // several cells.
-                let (fh, cid, cells) = circuit.send_relay_message(&stream_begin)?;
-                drop(circuits);
-
-                for cell in &cells {
-                    self.send_to_peer_critical(&fh, &encode_circuit_relay_cell(cid, cell))
-                        .await?;
-                }
-            }
+            // Send STREAM_BEGIN. With the client's proof, STREAM_BEGIN and
+            // READY span several cells.
+            let stream_begin = RelayCell {
+                command,
+                stream_id: 0,
+                data: payload.clone(),
+            };
+            self.send_on_circuit(circuit_id, &stream_begin, sender::Queue::Critical)
+                .await?;
 
             // Wait for StreamConnected or StreamRefused.
             match tokio::time::timeout(Duration::from_millis(timeout_ms), connect_rx).await {

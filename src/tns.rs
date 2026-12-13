@@ -12,7 +12,6 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use rand::RngCore;
 
 use crate::identity::Keypair;
 use crate::node::Node;
@@ -185,12 +184,6 @@ impl TnsCache {
         true
     }
 }
-/// Domain separator for the inner master signature that authenticates a record
-/// set to its namespace owner.
-const TNS_RECORD_DOMAIN: &[u8] = b"tarnet tns record v2";
-/// Version byte for the authenticity bundle wire format.
-const TNS_BUNDLE_VERSION: u8 = 2;
-
 // Wire tags
 const TAG_IDENTITY: u8 = 0;
 const TAG_ZONE: u8 = 1;
@@ -203,24 +196,10 @@ const TAG_PEER: u8 = 7;
 const TAG_SERVICE: u8 = 8;
 const TAG_VHOST: u8 = 9;
 
-fn encode_length_prefixed_string(buf: &mut Vec<u8>, tag: u8, s: &str) {
-    buf.push(tag);
-    let b = s.as_bytes();
-    buf.extend_from_slice(&(b.len() as u16).to_be_bytes());
-    buf.extend_from_slice(b);
-}
-
-fn decode_length_prefixed_string(rest: &[u8]) -> Result<(String, usize)> {
-    if rest.len() < 2 {
-        return Err(Error::Wire("truncated string".into()));
-    }
-    let len = u16::from_be_bytes([rest[0], rest[1]]) as usize;
-    if rest.len() < 2 + len {
-        return Err(Error::Wire("truncated string data".into()));
-    }
-    let s = String::from_utf8(rest[2..2 + len].to_vec())
-        .map_err(|_| Error::Wire("invalid UTF-8".into()))?;
-    Ok((s, 2 + len))
+/// Append a field with its `u16` byte-length prefix.
+fn put_field(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    buf.extend_from_slice(bytes);
 }
 
 pub fn tns_record_to_bytes(record: &TnsRecord) -> Vec<u8> {
@@ -243,10 +222,12 @@ pub fn tns_record_to_bytes(record: &TnsRecord) -> Vec<u8> {
             buf.extend_from_slice(hash);
         }
         TnsRecord::Text(s) => {
-            encode_length_prefixed_string(&mut buf, TAG_TEXT, s);
+            buf.push(TAG_TEXT);
+            put_field(&mut buf, s.as_bytes());
         }
         TnsRecord::Alias(s) => {
-            encode_length_prefixed_string(&mut buf, TAG_ALIAS, s);
+            buf.push(TAG_ALIAS);
+            put_field(&mut buf, s.as_bytes());
         }
         TnsRecord::IntroductionPoint {
             relay_peer_id,
@@ -257,9 +238,7 @@ pub fn tns_record_to_bytes(record: &TnsRecord) -> Vec<u8> {
             buf.push(TAG_INTRO_POINT);
             buf.extend_from_slice(relay_peer_id.as_bytes());
             buf.push(*kem_algo);
-            let pk_len = kem_pubkey.len() as u16;
-            buf.extend_from_slice(&pk_len.to_be_bytes());
-            buf.extend_from_slice(kem_pubkey);
+            put_field(&mut buf, kem_pubkey);
             offer.encode(&mut buf);
         }
         TnsRecord::Peer {
@@ -270,162 +249,79 @@ pub fn tns_record_to_bytes(record: &TnsRecord) -> Vec<u8> {
         } => {
             buf.push(TAG_PEER);
             buf.push(*signing_algo);
-            let pk_len = signing_pubkey.len() as u16;
-            buf.extend_from_slice(&pk_len.to_be_bytes());
-            buf.extend_from_slice(signing_pubkey);
+            put_field(&mut buf, signing_pubkey);
             buf.extend_from_slice(peer_id.as_bytes());
-            let sig_len = signature.len() as u16;
-            buf.extend_from_slice(&sig_len.to_be_bytes());
-            buf.extend_from_slice(signature);
+            put_field(&mut buf, signature);
         }
         TnsRecord::Service { port, weight, meta } => {
             buf.push(TAG_SERVICE);
-            let port_b = port.as_bytes();
-            buf.extend_from_slice(&(port_b.len() as u16).to_be_bytes());
-            buf.extend_from_slice(port_b);
+            put_field(&mut buf, port.as_bytes());
             buf.extend_from_slice(&weight.to_be_bytes());
-            buf.extend_from_slice(&(meta.len() as u16).to_be_bytes());
-            buf.extend_from_slice(meta);
+            put_field(&mut buf, meta);
         }
     }
     buf
 }
 
+/// A `u16`-length-prefixed field.
+fn read_field(r: &mut crate::codec::Reader) -> Result<Vec<u8>> {
+    let len = r.read_u16()? as usize;
+    r.read_bytes(len)
+}
+
+/// A `u16`-length-prefixed UTF-8 string.
+fn read_string(r: &mut crate::codec::Reader, bad_utf8: &str) -> Result<String> {
+    String::from_utf8(read_field(r)?).map_err(|_| Error::Wire(bad_utf8.into()))
+}
+
+/// Decode one record, returning it and the bytes it took. Bytes after it
+/// are left alone: the record set's frame says where a record ends.
 pub fn tns_record_from_bytes(data: &[u8]) -> Result<(TnsRecord, usize)> {
-    if data.is_empty() {
+    let Some((&tag, body)) = data.split_first() else {
         return Err(Error::Wire("TNSrecord: empty".into()));
-    }
-    let tag = data[0];
-    let rest = &data[1..];
-    match tag {
-        TAG_IDENTITY => {
-            if rest.len() < 32 {
-                return Err(Error::Wire("TNSIdentity: too short".into()));
+    };
+    let mut r = crate::codec::Reader::new(body);
+    let record = decode_body(tag, &mut r).map_err(|e| match e {
+        Error::Protocol(m) => Error::Wire(format!("TNSrecord: {m}")),
+        e => e,
+    })?;
+    Ok((record, 1 + r.pos))
+}
+
+fn decode_body(tag: u8, r: &mut crate::codec::Reader) -> Result<TnsRecord> {
+    Ok(match tag {
+        TAG_IDENTITY | TAG_ZONE | TAG_VHOST => {
+            let sid = ServiceId(r.read_array::<32>()?);
+            match tag {
+                TAG_IDENTITY => TnsRecord::Identity(sid),
+                TAG_ZONE => TnsRecord::Zone(sid),
+                _ => TnsRecord::VHost(sid),
             }
-            let mut id = [0u8; 32];
-            id.copy_from_slice(&rest[..32]);
-            Ok((TnsRecord::Identity(ServiceId(id)), 1 + 32))
         }
-        TAG_ZONE => {
-            if rest.len() < 32 {
-                return Err(Error::Wire("TNSZone: too short".into()));
-            }
-            let mut id = [0u8; 32];
-            id.copy_from_slice(&rest[..32]);
-            Ok((TnsRecord::Zone(ServiceId(id)), 1 + 32))
-        }
-        TAG_VHOST => {
-            if rest.len() < 32 {
-                return Err(Error::Wire("TNSVHost: too short".into()));
-            }
-            let mut id = [0u8; 32];
-            id.copy_from_slice(&rest[..32]);
-            Ok((TnsRecord::VHost(ServiceId(id)), 1 + 32))
-        }
-        TAG_CONTENT_REF => {
-            if rest.len() < 64 {
-                return Err(Error::Wire("TNSContentRef: too short".into()));
-            }
-            let mut hash = [0u8; 64];
-            hash.copy_from_slice(&rest[..64]);
-            Ok((TnsRecord::ContentRef(hash), 1 + 64))
-        }
-        TAG_TEXT => {
-            let (s, consumed) = decode_length_prefixed_string(rest)?;
-            Ok((TnsRecord::Text(s), 1 + consumed))
-        }
-        TAG_ALIAS => {
-            let (s, consumed) = decode_length_prefixed_string(rest)?;
-            Ok((TnsRecord::Alias(s), 1 + consumed))
-        }
-        TAG_INTRO_POINT => {
-            if rest.len() < 32 + 1 + 2 {
-                return Err(Error::Wire("TNSIntroPoint: too short".into()));
-            }
-            let mut relay = [0u8; 32];
-            relay.copy_from_slice(&rest[..32]);
-            let kem_algo = rest[32];
-            let pk_len = u16::from_be_bytes([rest[33], rest[34]]) as usize;
-            if rest.len() < 32 + 1 + 2 + pk_len {
-                return Err(Error::Wire("TNSIntroPoint: KEM pubkey truncated".into()));
-            }
-            let kem_pubkey = rest[35..35 + pk_len].to_vec();
-            let (offer, after) = tarnet_api::suite::Offer::decode(&rest[35 + pk_len..])
-                .map_err(|e| Error::Wire(format!("TNSIntroPoint: {e}")))?;
-            let offer_len = rest.len() - 35 - pk_len - after.len();
-            Ok((
-                TnsRecord::IntroductionPoint {
-                    relay_peer_id: PeerId(relay),
-                    kem_algo,
-                    kem_pubkey,
-                    offer,
-                },
-                1 + 32 + 1 + 2 + pk_len + offer_len,
-            ))
-        }
-        TAG_PEER => {
-            // signing_algo(1) || pk_len(2) || signing_pubkey(pk_len) || peer_id(32) || sig_len(2) || signature(sig_len)
-            if rest.len() < 1 + 2 {
-                return Err(Error::Wire("TNSPeer: too short".into()));
-            }
-            let signing_algo = rest[0];
-            let pk_len = u16::from_be_bytes([rest[1], rest[2]]) as usize;
-            let min = 1 + 2 + pk_len + 32 + 2;
-            if rest.len() < min {
-                return Err(Error::Wire("TNSPeer: signing pubkey truncated".into()));
-            }
-            let signing_pubkey = rest[3..3 + pk_len].to_vec();
-            let offset = 3 + pk_len;
-            let mut peer_id = [0u8; 32];
-            peer_id.copy_from_slice(&rest[offset..offset + 32]);
-            let sig_offset = offset + 32;
-            if rest.len() < sig_offset + 2 {
-                return Err(Error::Wire("TNSPeer: sig_len truncated".into()));
-            }
-            let sig_len = u16::from_be_bytes([rest[sig_offset], rest[sig_offset + 1]]) as usize;
-            let sig_start = sig_offset + 2;
-            if rest.len() < sig_start + sig_len {
-                return Err(Error::Wire("TNSPeer: signature truncated".into()));
-            }
-            let signature = rest[sig_start..sig_start + sig_len].to_vec();
-            let total = 1 + 1 + 2 + pk_len + 32 + 2 + sig_len;
-            Ok((
-                TnsRecord::Peer {
-                    signing_algo,
-                    signing_pubkey,
-                    peer_id: PeerId(peer_id),
-                    signature,
-                },
-                total,
-            ))
-        }
-        TAG_SERVICE => {
-            // port_len(2) || port(utf8) || weight(2) || meta_len(2) || meta
-            if rest.len() < 2 {
-                return Err(Error::Wire("TNSService: too short".into()));
-            }
-            let port_len = u16::from_be_bytes([rest[0], rest[1]]) as usize;
-            if rest.len() < 2 + port_len + 2 + 2 {
-                return Err(Error::Wire("TNSService: port truncated".into()));
-            }
-            let port = String::from_utf8(rest[2..2 + port_len].to_vec())
-                .map_err(|_| Error::Wire("TNSService: invalid UTF-8 port".into()))?;
-            let mut off = 2 + port_len;
-            let weight = u16::from_be_bytes([rest[off], rest[off + 1]]);
-            off += 2;
-            let meta_len = u16::from_be_bytes([rest[off], rest[off + 1]]) as usize;
-            off += 2;
-            if rest.len() < off + meta_len {
-                return Err(Error::Wire("TNSService: meta truncated".into()));
-            }
-            let meta = rest[off..off + meta_len].to_vec();
-            Ok((
-                TnsRecord::Service { port, weight, meta },
-                1 + off + meta_len,
-            ))
-        }
-        _ => Err(Error::Wire(format!("TNSrecord: unknown tag {}", tag))),
-    }
+        TAG_CONTENT_REF => TnsRecord::ContentRef(r.read_array::<64>()?),
+        TAG_TEXT => TnsRecord::Text(read_string(r, "invalid UTF-8")?),
+        TAG_ALIAS => TnsRecord::Alias(read_string(r, "invalid UTF-8")?),
+        TAG_INTRO_POINT => TnsRecord::IntroductionPoint {
+            relay_peer_id: PeerId(r.read_array::<32>()?),
+            kem_algo: r.read_u8()?,
+            kem_pubkey: read_field(r)?,
+            offer: r.read_offer()?,
+        },
+        // signing_algo(1) || pk_len(2) || signing_pubkey || peer_id(32) || sig_len(2) || signature
+        TAG_PEER => TnsRecord::Peer {
+            signing_algo: r.read_u8()?,
+            signing_pubkey: read_field(r)?,
+            peer_id: PeerId(r.read_array::<32>()?),
+            signature: read_field(r)?,
+        },
+        // port_len(2) || port(utf8) || weight(2) || meta_len(2) || meta
+        TAG_SERVICE => TnsRecord::Service {
+            port: read_string(r, "TNSService: invalid UTF-8 port")?,
+            weight: r.read_u16()?,
+            meta: read_field(r)?,
+        },
+        _ => return Err(Error::Wire(format!("TNSrecord: unknown tag {}", tag))),
+    })
 }
 
 // ── Record Set Serialization ──
@@ -489,16 +385,6 @@ fn is_known_tag(tag: u8) -> bool {
 
 // ── Key Derivation ──
 
-/// Shared-namespace location used by closed resource pools: a name every
-/// member computes alone, so `H`. Published TNS labels use
-/// `label_lookup_keys` and blinded keys instead.
-pub fn tns_dht_key(zone: &ServiceId, label: &str) -> DhtId {
-    DhtId(crate::dht::h64(
-        "tarnet pool location v1",
-        &[zone.as_bytes(), &(label.len() as u16).to_be_bytes(), label.as_bytes()],
-    ))
-}
-
 /// Independent lookup locations for a published label. The zone keys must
 /// first be authenticated against the SID using the ZoneKey descriptor.
 pub fn label_lookup_keys(zone: &publication::ZoneKeys, label: &str) -> Result<Vec<DhtId>> {
@@ -510,200 +396,6 @@ pub fn label_lookup_keys(zone: &publication::ZoneKeys, label: &str) -> Result<Ve
 /// Derive the opaque wire port for a VHost endpoint (canonical, shared with the
 /// listen side via the API crate). See [`tarnet_api::service::vhost_wire_port`].
 pub use tarnet_api::service::vhost_wire_port;
-
-/// Mint a fresh **disposable** DHT signing key for a record.
-///
-/// This key signs the DHT record but is NOT a trust root — authenticity is the
-/// inner master signature in the bundle. Its only jobs are (a) carrying a signer
-/// pubkey that reveals nothing about the zone owner and (b) preventing anyone
-/// else from overwriting this record at the storage layer.
-///
-/// It MUST be post-quantum (default FalconEd25519 scheme): the disposable pubkey
-/// is published in clear, so a non-PQ key would let a quantum adversary forge its
-/// signature and overwrite the legitimate record with junk — a denial-of-
-/// resolution. Falcon has no deterministic keygen from a seed, so this is random
-/// per publish; republishes therefore land in new slots (bounded by TTL/LRU) and
-/// readers dedup by author taking the max sequence.
-pub(crate) fn disposable_record_key() -> Keypair {
-    Keypair::generate_disposable()
-}
-
-// ── Confidentiality layer (seal/unseal) ──
-//
-// AEAD under a key derived from the *public* name (namespace + label). This hides
-// the record from storage nodes and the network; it is NOT authentication —
-// anyone who knows the name derives the same key. Authentication is the inner
-// master signature (see the bundle layer below).
-
-const POOL_SALT_LEN: usize = 32;
-
-/// The key sealing one pool record under `suite`, from the name and a fresh
-/// salt: each seal has its own key, so the zero nonce is safe.
-fn pool_seal_key(suite: crate::suite::Choice, namespace: &ServiceId, label: &str, salt: &[u8]) -> zeroize::Zeroizing<[u8; 32]> {
-    use crate::suite::HashOps as _;
-    let name_key = suite.hash.kdf(
-        "tarnet pool encryption v1",
-        &[namespace.as_bytes(), &(label.len() as u16).to_be_bytes(), label.as_bytes()],
-    );
-    suite.hash.kdf("tarnet pool seal v1", &[&*name_key, salt])
-}
-
-fn pool_seal_aad(namespace: &ServiceId, label: &str, pair: &[u8]) -> Vec<u8> {
-    tns_dht_key(namespace, label).as_bytes().iter().chain(pair).copied().collect()
-}
-
-/// Seal plaintext under the name-derived key and `suite`. Returns
-/// `hash(u16) || cipher(u16) || salt(32) || aead`.
-pub(crate) fn seal_with(suite: crate::suite::Choice, namespace: &ServiceId, label: &str, plaintext: &[u8]) -> Vec<u8> {
-    use crate::suite::CipherOps as _;
-    let pair = suite.to_bytes();
-    let mut salt = [0u8; POOL_SALT_LEN];
-    rand::rngs::OsRng.fill_bytes(&mut salt);
-    let key = pool_seal_key(suite, namespace, label, &salt);
-    let ct = suite
-        .cipher
-        .seal(&key, &crate::suite::ZERO_NONCE, &pool_seal_aad(namespace, label, &pair), plaintext);
-    let mut blob = Vec::with_capacity(4 + POOL_SALT_LEN + ct.len());
-    blob.extend_from_slice(&pair);
-    blob.extend_from_slice(&salt);
-    blob.extend_from_slice(&ct);
-    blob
-}
-
-/// Reverse of [`seal`]; refuses a pair our policy refuses.
-pub(crate) fn unseal(namespace: &ServiceId, label: &str, blob: &[u8]) -> Result<Vec<u8>> {
-    use crate::suite::CipherOps as _;
-    let ((hash, cipher), rest) = crate::suite::Choice::decode_raw(blob)
-        .ok_or_else(|| Error::Wire("pool record too short".into()))?;
-    let suite = crate::suite::policy()
-        .accept(hash, cipher)
-        .ok_or_else(|| Error::Crypto(format!("pool record under hash {hash:#06x}, cipher {cipher:#06x}, which we refuse")))?;
-    let (salt, ct) = rest
-        .split_at_checked(POOL_SALT_LEN)
-        .ok_or_else(|| Error::Wire("pool record too short".into()))?;
-    let key = pool_seal_key(suite, namespace, label, salt);
-    suite
-        .cipher
-        .open(&key, &crate::suite::ZERO_NONCE, &pool_seal_aad(namespace, label, &blob[..4]), ct)
-        .ok_or_else(|| Error::Crypto("pool record AEAD decryption failed".into()))
-}
-
-// ── Authenticity layer (bundle) ──
-//
-// The bundle carries the namespace owner's master public key and a signature
-// over the record set, *inside* the sealed blob. The resolver checks the
-// signature to authenticate; storage nodes never see the master pubkey in clear.
-// No homomorphic key-blinding is used, so this is fully PQ (the master signature
-// is Falcon when the zone is PQ).
-
-/// Canonical message the master signature covers. Binds namespace + label +
-/// sequence so a record can't be replayed into another name or rolled within one.
-fn bundle_signable(namespace: &ServiceId, label: &str, sequence: u64, records_ser: &[u8], ext: &tarnet_api::ext::Ext) -> Vec<u8> {
-    let mut m = Vec::with_capacity(TNS_RECORD_DOMAIN.len() + 32 + 2 + label.len() + 8 + 4 + records_ser.len() + ext.encoded_len());
-    m.extend_from_slice(TNS_RECORD_DOMAIN);
-    m.extend_from_slice(namespace.as_bytes());
-    m.extend_from_slice(&(label.len() as u16).to_be_bytes());
-    m.extend_from_slice(label.as_bytes());
-    m.extend_from_slice(&sequence.to_be_bytes());
-    m.extend_from_slice(&(records_ser.len() as u32).to_be_bytes());
-    m.extend_from_slice(records_ser);
-    ext.encode(&mut m);
-    m
-}
-
-/// Build the self-authenticating bundle (plaintext, before [`seal`]):
-/// `ver(1) || algo(1) || pk_len(2) || master_pubkey || seq(8) || recs_len(4) ||
-///  records || ext || sig_len(2) || master_sig`. The signature covers `ext`.
-pub(crate) fn build_bundle(
-    owner: &Keypair,
-    namespace: &ServiceId,
-    label: &str,
-    sequence: u64,
-    records: &[TnsRecord],
-) -> Vec<u8> {
-    let records_ser = serialize_record_set(records);
-    let pubkey = owner.identity.signing.signing_pubkey_bytes();
-    let algo = owner.identity.signing_algo() as u8;
-    let ext = tarnet_api::ext::Ext::new();
-    let sig = owner.identity.sign(&bundle_signable(namespace, label, sequence, &records_ser, &ext));
-
-    let mut b = Vec::with_capacity(1 + 1 + 2 + pubkey.len() + 8 + 4 + records_ser.len() + 2 + sig.len());
-    b.push(TNS_BUNDLE_VERSION);
-    b.push(algo);
-    b.extend_from_slice(&(pubkey.len() as u16).to_be_bytes());
-    b.extend_from_slice(&pubkey);
-    b.extend_from_slice(&sequence.to_be_bytes());
-    b.extend_from_slice(&(records_ser.len() as u32).to_be_bytes());
-    b.extend_from_slice(&records_ser);
-    ext.encode(&mut b);
-    b.extend_from_slice(&(sig.len() as u16).to_be_bytes());
-    b.extend_from_slice(&sig);
-    b
-}
-
-/// The rooted reference a bundle's author signs with, if it is one (to
-/// fetch its certificate before [`open_bundle`]).
-pub(crate) fn bundle_signer_ref(plaintext: &[u8]) -> Option<tarnet_api::bundle::RootedRef> {
-    if plaintext.len() < 4 || plaintext[0] != TNS_BUNDLE_VERSION {
-        return None;
-    }
-    let pk_len = u16::from_be_bytes([plaintext[2], plaintext[3]]) as usize;
-    tarnet_api::bundle::RootedRef::parse(plaintext.get(4..4 + pk_len)?)
-}
-
-/// Parse and verify a bundle. Returns `(records, sequence, author)` only if the
-/// inner master signature is valid. When `require_owner` is true (single-owner
-/// TNS zones), the author's ServiceId must equal `namespace`; pools pass false
-/// (any member who knows the pool key may write, bound to the pool root).
-pub(crate) fn open_bundle(
-    certs: &crate::identity::CertStore,
-    namespace: &ServiceId,
-    label: &str,
-    plaintext: &[u8],
-    require_owner: bool,
-) -> Option<(Vec<TnsRecord>, u64, ServiceId)> {
-    // ver(1) || algo(1) || pk_len(2)
-    if plaintext.len() < 4 || plaintext[0] != TNS_BUNDLE_VERSION {
-        return None;
-    }
-    let algo_byte = plaintext[1];
-    let pk_len = u16::from_be_bytes([plaintext[2], plaintext[3]]) as usize;
-    let mut off = 4;
-    if plaintext.len() < off + pk_len + 8 + 4 {
-        return None;
-    }
-    let pubkey = &plaintext[off..off + pk_len];
-    off += pk_len;
-    let sequence = u64::from_be_bytes(plaintext[off..off + 8].try_into().ok()?);
-    off += 8;
-    let recs_len = u32::from_be_bytes(plaintext[off..off + 4].try_into().ok()?) as usize;
-    off += 4;
-    if plaintext.len() < off + recs_len + 2 {
-        return None;
-    }
-    let records_ser = &plaintext[off..off + recs_len];
-    off += recs_len;
-    let (ext, rest) = tarnet_api::ext::Ext::decode(&plaintext[off..], &[]).ok()?;
-    off = plaintext.len() - rest.len();
-    let sig_len = u16::from_be_bytes(plaintext.get(off..off + 2)?.try_into().ok()?) as usize;
-    off += 2;
-    if plaintext.len() != off + sig_len {
-        return None;
-    }
-    let sig = &plaintext[off..off + sig_len];
-
-    let signable = bundle_signable(namespace, label, sequence, records_ser, &ext);
-    // The author is whoever holds the key; owners are checked below.
-    if !crate::identity::verify_signed(certs, crate::identity::SignedBy::AnyIdentity, Some(algo_byte), pubkey, &signable, sig) {
-        return None;
-    }
-    let author = ServiceId::from_signing_pubkey(pubkey);
-    if require_owner && author != *namespace {
-        return None;
-    }
-    let records = deserialize_record_set(records_ser).ok()?;
-    Some((records, sequence, author))
-}
 
 // ── Resolution ──
 
@@ -743,6 +435,30 @@ pub async fn resolve(node: &Node, zone: ServiceId, name: &str) -> TnsResolution 
 pub async fn resolve_name(node: &Node, name: &str) -> TnsResolution {
     let local_zone = node.default_service_id().await;
     resolve(node, local_zone, name).await
+}
+
+/// The target of the first Alias record in a set.
+fn alias_of(records: &[TnsRecord]) -> Option<String> {
+    records.iter().find_map(|r| match r {
+        TnsRecord::Alias(s) => Some(s.clone()),
+        _ => None,
+    })
+}
+
+/// The serving identity of the first VHost record in a set.
+fn vhost_of(records: &[TnsRecord]) -> Option<ServiceId> {
+    records.iter().find_map(|r| match r {
+        TnsRecord::VHost(sid) => Some(*sid),
+        _ => None,
+    })
+}
+
+/// The zone the first Zone record in a set delegates to.
+fn zone_of(records: &[TnsRecord]) -> Option<ServiceId> {
+    records.iter().find_map(|r| match r {
+        TnsRecord::Zone(sid) => Some(*sid),
+        _ => None,
+    })
 }
 
 async fn resolve_inner(node: &Node, zone: ServiceId, name: &str, depth: usize) -> TnsResolution {
@@ -788,10 +504,7 @@ async fn resolve_inner(node: &Node, zone: ServiceId, name: &str, depth: usize) -
         }
 
         // Check for Alias — follow at both terminal and non-terminal positions.
-        if let Some(alias_target) = records.iter().find_map(|r| match r {
-            TnsRecord::Alias(s) => Some(s.clone()),
-            _ => None,
-        }) {
+        if let Some(alias_target) = alias_of(&records) {
             // Build the remaining labels that still need resolving.
             let remaining: Vec<&str> = labels[label_idx + 1..].iter().rev().copied().collect();
             let new_name = if remaining.is_empty() {
@@ -810,10 +523,7 @@ async fn resolve_inner(node: &Node, zone: ServiceId, name: &str, depth: usize) -
             // SID together with the canonical label — `label`, the record's
             // authoritative position in `current_zone`, regardless of the path
             // (alias / delegation / raw-SID) the connector took to reach it.
-            if let Some(serving) = records.iter().find_map(|r| match r {
-                TnsRecord::VHost(sid) => Some(*sid),
-                _ => None,
-            }) {
+            if let Some(serving) = vhost_of(&records) {
                 return TnsResolution::VHost {
                     serving,
                     canonical_label: label.to_string(),
@@ -826,10 +536,7 @@ async fn resolve_inner(node: &Node, zone: ServiceId, name: &str, depth: usize) -
             // petnames like `lacia.self` resolve to lacia's Identity record
             // published at @ by expose, mirroring how DNS follows NS
             // delegations to find apex A records.
-            if let Some(zone_sid) = records.iter().find_map(|r| match r {
-                TnsRecord::Zone(sid) => Some(*sid),
-                _ => None,
-            }) {
+            if let Some(zone_sid) = zone_of(&records) {
                 return match Box::pin(resolve_inner(node, zone_sid, "@", current_depth)).await {
                     // No apex records — return the Zone records as-is.
                     TnsResolution::NotFound => TnsResolution::Records(records),
@@ -841,10 +548,7 @@ async fn resolve_inner(node: &Node, zone: ServiceId, name: &str, depth: usize) -
 
         // Non-terminal: we need a Zone.
         // Look for Zone delegation.
-        if let Some(next_zone) = records.iter().find_map(|r| match r {
-            TnsRecord::Zone(sid) => Some(*sid),
-            _ => None,
-        }) {
+        if let Some(next_zone) = zone_of(&records) {
             current_zone = next_zone;
             label_idx += 1;
         } else {
@@ -1069,15 +773,10 @@ async fn fetch_pointed_cert(node: &Node, zone: &ServiceId, pointer: &crate::dht:
     if node.certs().current(zone).is_some_and(|c| c.id() == pointer.cert_id) {
         return;
     }
-    let mut bytes = Vec::with_capacity(pointer.len as usize);
-    for handle in &pointer.chunks {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let Some(chunk) = node.dht_get_content(handle, left).await else {
-            return;
-        };
-        bytes.extend_from_slice(&chunk);
-    }
-    if bytes.len() != pointer.len as usize || tarnet_api::cert::cert_id(&bytes) != pointer.cert_id {
+    let Some(bytes) = node.fetch_pointed_bytes(pointer, deadline).await else {
+        return;
+    };
+    if tarnet_api::cert::cert_id(&bytes) != pointer.cert_id {
         return;
     }
     let certs = node.certs().clone();
@@ -1164,23 +863,14 @@ pub fn validate_records(records: &[TnsRecord]) -> Result<()> {
         return Err(Error::Protocol("record set too large".into()));
     }
 
-    let has_zone = records.iter().any(|r| matches!(r, TnsRecord::Zone(_)));
-    if has_zone {
-        let non_supplemental_count = records.iter().filter(|r| !is_supplemental(r)).count();
-        if non_supplemental_count > 1 {
-            return Err(Error::Protocol(
-                "Zone record must be the sole non-supplemental record at a label".into(),
-            ));
-        }
-    }
-
-    let has_vhost = records.iter().any(|r| matches!(r, TnsRecord::VHost(_)));
-    if has_vhost {
-        let non_supplemental_count = records.iter().filter(|r| !is_supplemental(r)).count();
-        if non_supplemental_count > 1 {
-            return Err(Error::Protocol(
-                "VHost record must be the sole non-supplemental record at a label".into(),
-            ));
+    for (is_kind, name) in [
+        (zone_of(records).is_some(), "Zone"),
+        (vhost_of(records).is_some(), "VHost"),
+    ] {
+        if is_kind && records.iter().filter(|r| !is_supplemental(r)).count() > 1 {
+            return Err(Error::Protocol(format!(
+                "{name} record must be the sole non-supplemental record at a label"
+            )));
         }
     }
 
@@ -1284,8 +974,6 @@ pub fn verify_peer_record(
 
     Ok(*peer_id)
 }
-
-// ── Publishing ──
 
 // ── Opaque per-label publication ──
 
@@ -1485,7 +1173,7 @@ mod tests {
         for lane in 0..publication::LANES {
             let (_, key) = publication::label_key(&zone, label, lane).unwrap();
             for r in node.dht_held(&key).await {
-                if let Some(o) = publication::open(node.certs(), &zone, label, lane, &r) {
+                if let Ok(o) = publication::open_or_need(node.certs(), &zone, label, lane, &r) {
                     if best.as_ref().map_or(true, |(_, old)| o.sequence > *old) {
                         best = Some((o.records, o.sequence));
                     }
@@ -1707,34 +1395,33 @@ mod tests {
         assert!(cache.accept_version(sid, "ssh", 8));
     }
 
-    #[test]
-    fn record_roundtrip_identity() {
-        let sid = ServiceId::from_signing_pubkey(&[0xAA; 32]);
-        let record = TnsRecord::Identity(sid);
+    /// Encode and decode `record`: it comes back equal, using all its bytes.
+    fn rt(record: TnsRecord) -> TnsRecord {
         let bytes = tns_record_to_bytes(&record);
         let (parsed, consumed) = tns_record_from_bytes(&bytes).unwrap();
         assert_eq!(parsed, record);
         assert_eq!(consumed, bytes.len());
+        parsed
+    }
+
+    /// The bytes of an Identity record for a key made of `fill`.
+    fn identity_bytes(fill: u8) -> Vec<u8> {
+        tns_record_to_bytes(&TnsRecord::Identity(ServiceId::from_signing_pubkey(&[fill; 32])))
+    }
+
+    #[test]
+    fn record_roundtrip_identity() {
+        rt(TnsRecord::Identity(ServiceId::from_signing_pubkey(&[0xAA; 32])));
     }
 
     #[test]
     fn record_roundtrip_zone() {
-        let sid = ServiceId::from_signing_pubkey(&[0xBB; 32]);
-        let record = TnsRecord::Zone(sid);
-        let bytes = tns_record_to_bytes(&record);
-        let (parsed, consumed) = tns_record_from_bytes(&bytes).unwrap();
-        assert_eq!(parsed, record);
-        assert_eq!(consumed, bytes.len());
+        rt(TnsRecord::Zone(ServiceId::from_signing_pubkey(&[0xBB; 32])));
     }
 
     #[test]
     fn record_roundtrip_vhost() {
-        let sid = ServiceId::from_signing_pubkey(&[0xCD; 32]);
-        let record = TnsRecord::VHost(sid);
-        let bytes = tns_record_to_bytes(&record);
-        let (parsed, consumed) = tns_record_from_bytes(&bytes).unwrap();
-        assert_eq!(parsed, record);
-        assert_eq!(consumed, bytes.len());
+        rt(TnsRecord::VHost(ServiceId::from_signing_pubkey(&[0xCD; 32])));
     }
 
     #[test]
@@ -1795,55 +1482,35 @@ mod tests {
 
     #[test]
     fn record_roundtrip_content_ref() {
-        let record = TnsRecord::ContentRef([0xCC; 64]);
-        let bytes = tns_record_to_bytes(&record);
-        let (parsed, consumed) = tns_record_from_bytes(&bytes).unwrap();
-        assert_eq!(parsed, record);
-        assert_eq!(consumed, bytes.len());
+        rt(TnsRecord::ContentRef([0xCC; 64]));
     }
 
     #[test]
     fn record_roundtrip_text() {
-        let record = TnsRecord::Text("hello world".into());
-        let bytes = tns_record_to_bytes(&record);
-        let (parsed, consumed) = tns_record_from_bytes(&bytes).unwrap();
-        assert_eq!(parsed, record);
-        assert_eq!(consumed, bytes.len());
+        rt(TnsRecord::Text("hello world".into()));
     }
 
     #[test]
     fn record_roundtrip_service() {
-        let record = TnsRecord::Service {
+        rt(TnsRecord::Service {
             port: "payment".into(),
             weight: 7,
             meta: b"llama-3.1-8b".to_vec(),
-        };
-        let bytes = tns_record_to_bytes(&record);
-        let (parsed, consumed) = tns_record_from_bytes(&bytes).unwrap();
-        assert_eq!(parsed, record);
-        assert_eq!(consumed, bytes.len());
+        });
     }
 
     #[test]
     fn record_roundtrip_service_empty_meta() {
-        let record = TnsRecord::Service {
+        rt(TnsRecord::Service {
             port: "".into(),
             weight: 0,
             meta: Vec::new(),
-        };
-        let bytes = tns_record_to_bytes(&record);
-        let (parsed, consumed) = tns_record_from_bytes(&bytes).unwrap();
-        assert_eq!(parsed, record);
-        assert_eq!(consumed, bytes.len());
+        });
     }
 
     #[test]
     fn record_roundtrip_alias() {
-        let record = TnsRecord::Alias("www.other".into());
-        let bytes = tns_record_to_bytes(&record);
-        let (parsed, consumed) = tns_record_from_bytes(&bytes).unwrap();
-        assert_eq!(parsed, record);
-        assert_eq!(consumed, bytes.len());
+        rt(TnsRecord::Alias("www.other".into()));
     }
 
     #[test]
@@ -1856,56 +1523,6 @@ mod tests {
         let bytes = serialize_record_set(&records);
         let parsed = deserialize_record_set(&bytes).unwrap();
         assert_eq!(parsed, records);
-    }
-
-    #[test]
-    fn encrypt_decrypt_roundtrip() {
-        let zone = ServiceId::from_signing_pubkey(&[0x42; 32]);
-        let label = "www";
-        let records = vec![
-            TnsRecord::Identity(ServiceId::from_signing_pubkey(&[1; 32])),
-            TnsRecord::Identity(ServiceId::from_signing_pubkey(&[2; 32])),
-        ];
-        let blob = seal_with(crate::suite::policy().preferred(), &zone, label, &serialize_record_set(&records));
-        let decrypted = deserialize_record_set(&unseal(&zone, label, &blob).unwrap()).unwrap();
-        assert_eq!(decrypted, records);
-    }
-
-    #[test]
-    fn bundle_authenticates_owner_and_binding() {
-        let owner = Keypair::generate_light_identity();
-        let attacker = Keypair::generate_light_identity();
-        let certs = crate::identity::CertStore::new();
-        for kp in [&owner, &attacker] {
-            certs.insert(&kp.identity.signing.cert().unwrap().bytes).unwrap();
-        }
-        let zone = owner.identity.service_id();
-        let label = "www";
-        let recs = vec![TnsRecord::Text("ok".into())];
-        let b = build_bundle(&owner, &zone, label, 7, &recs);
-
-        // Valid: right owner, right (zone,label).
-        let (got, seq, author) = open_bundle(&certs, &zone, label, &b, true).unwrap();
-        assert_eq!(got, recs);
-        assert_eq!(seq, 7);
-        assert_eq!(author, zone);
-
-        // Cross-label and cross-zone replay are rejected (signature binds both).
-        assert!(open_bundle(&certs, &zone, "mail", &b, true).is_none());
-        let other = ServiceId::from_signing_pubkey(&[0x99; 32]);
-        assert!(open_bundle(&certs, &other, label, &b, true).is_none());
-
-        // Tamper: flip a byte in the records region → signature fails.
-        let mut tampered = b.clone();
-        let n = tampered.len();
-        tampered[n / 2] ^= 0xFF;
-        assert!(open_bundle(&certs, &zone, label, &tampered, true).is_none());
-
-        // A bundle signed by a NON-owner for `zone` is rejected under require_owner
-        // (the forgery hole), but accepted in pool mode (any member may write).
-        let evil = build_bundle(&attacker, &zone, label, 8, &recs);
-        assert!(open_bundle(&certs, &zone, label, &evil, true).is_none());
-        assert!(open_bundle(&certs, &zone, label, &evil, false).is_some());
     }
 
     #[test]
@@ -2006,64 +1623,6 @@ mod tests {
                 other => panic!("expected mail to survive, got {:?}", other),
             }
         });
-    }
-
-    #[test]
-    fn wrong_zone_cannot_decrypt() {
-        let zone = ServiceId::from_signing_pubkey(&[0x42; 32]);
-        let wrong_zone = ServiceId::from_signing_pubkey(&[0x43; 32]);
-        let label = "www";
-        let records = vec![TnsRecord::Identity(ServiceId::from_signing_pubkey(
-            &[1; 32],
-        ))];
-        let blob = seal_with(crate::suite::policy().preferred(), &zone, label, &serialize_record_set(&records));
-        assert!(unseal(&wrong_zone, label, &blob).is_err());
-    }
-
-    #[test]
-    fn wrong_label_cannot_decrypt() {
-        let zone = ServiceId::from_signing_pubkey(&[0x42; 32]);
-        let records = vec![TnsRecord::Identity(ServiceId::from_signing_pubkey(
-            &[1; 32],
-        ))];
-        let blob = seal_with(crate::suite::policy().preferred(), &zone, "www", &serialize_record_set(&records));
-        assert!(unseal(&zone, "mail", &blob).is_err());
-    }
-
-    #[test]
-    fn pool_seal_names_its_pair() {
-        use crate::suite::{CipherId, Choice, HashId};
-        let zone = ServiceId([5; 32]);
-        for &hash in HashId::ALL {
-            for &cipher in CipherId::ALL {
-                let suite = Choice { hash, cipher };
-                let blob = seal_with(suite, &zone, "svc", b"members");
-                assert_eq!(&blob[..4], &suite.to_bytes());
-                assert_eq!(unseal(&zone, "svc", &blob).unwrap(), b"members");
-                let mut relabelled = blob.clone();
-                relabelled[3] ^= 1;
-                assert!(unseal(&zone, "svc", &relabelled).is_err());
-            }
-        }
-    }
-
-    #[test]
-    fn dht_key_deterministic() {
-        let zone = ServiceId::from_signing_pubkey(&[0x42; 32]);
-        assert_eq!(tns_dht_key(&zone, "www"), tns_dht_key(&zone, "www"));
-    }
-
-    #[test]
-    fn dht_key_differs_by_label() {
-        let zone = ServiceId::from_signing_pubkey(&[0x42; 32]);
-        assert_ne!(tns_dht_key(&zone, "www"), tns_dht_key(&zone, "mail"));
-    }
-
-    #[test]
-    fn dht_key_differs_by_zone() {
-        let zone1 = ServiceId::from_signing_pubkey(&[0x42; 32]);
-        let zone2 = ServiceId::from_signing_pubkey(&[0x43; 32]);
-        assert_ne!(tns_dht_key(&zone1, "www"), tns_dht_key(&zone2, "www"));
     }
 
     #[test]
@@ -2601,9 +2160,7 @@ mod tests {
         let db = StateDb::open(&path).unwrap();
 
         // Create an unpublished label "@"
-        let at_bytes = tns_record_to_bytes(&TnsRecord::Identity(ServiceId::from_signing_pubkey(
-            &[0x01; 32],
-        )));
+        let at_bytes = identity_bytes(0x01);
         db.label_set("", "@", &[at_bytes], false).unwrap();
 
         // Publishing an alias to "@" should fail — "@" is unpublished.
@@ -2611,9 +2168,7 @@ mod tests {
         assert!(validate_published_aliases(&records, &db, "").is_err());
 
         // Now publish "@"
-        let at_bytes = tns_record_to_bytes(&TnsRecord::Identity(ServiceId::from_signing_pubkey(
-            &[0x01; 32],
-        )));
+        let at_bytes = identity_bytes(0x01);
         db.label_set("", "@", &[at_bytes], true).unwrap();
 
         // Same alias should now pass.
@@ -2642,9 +2197,7 @@ mod tests {
         ));
         let db = StateDb::open(&path).unwrap();
 
-        let at_bytes = tns_record_to_bytes(&TnsRecord::Identity(ServiceId::from_signing_pubkey(
-            &[0x01; 32],
-        )));
+        let at_bytes = identity_bytes(0x01);
         db.label_set("", "@", &[at_bytes], false).unwrap();
 
         // validate_published_aliases rejects this...
@@ -2874,9 +2427,7 @@ mod tests {
         ));
         let db = StateDb::open(&path).unwrap();
 
-        let rec1 = tns_record_to_bytes(&TnsRecord::Identity(ServiceId::from_signing_pubkey(
-            &[1; 32],
-        )));
+        let rec1 = identity_bytes(1);
         let rec2 = tns_record_to_bytes(&TnsRecord::Text("hello".into()));
         db.label_set("", "multi", &[rec1.clone(), rec2.clone()], true)
             .unwrap();
@@ -2910,12 +2461,8 @@ mod tests {
         ));
         let db = StateDb::open(&path).unwrap();
 
-        let rec1 = tns_record_to_bytes(&TnsRecord::Identity(ServiceId::from_signing_pubkey(
-            &[1; 32],
-        )));
-        let rec2 = tns_record_to_bytes(&TnsRecord::Identity(ServiceId::from_signing_pubkey(
-            &[2; 32],
-        )));
+        let rec1 = identity_bytes(1);
+        let rec2 = identity_bytes(2);
         db.label_set("", "x", &[rec1], false).unwrap();
         db.label_set("", "x", &[rec2.clone()], true).unwrap();
 
@@ -2940,9 +2487,7 @@ mod tests {
         ));
         let db = StateDb::open(&path).unwrap();
 
-        let rec = tns_record_to_bytes(&TnsRecord::Identity(ServiceId::from_signing_pubkey(
-            &[1; 32],
-        )));
+        let rec = identity_bytes(1);
         db.label_set("", "del", &[rec.clone(), rec], false).unwrap();
         db.label_remove("", "del").unwrap();
         assert!(db.label_get("", "del").unwrap().is_none());
@@ -2963,11 +2508,7 @@ mod tests {
     fn record_roundtrip_peer_throwaway() {
         let kp = Keypair::generate_throwaway();
         let peer_id = kp.peer_id();
-        let record = build_peer_record(&kp, &peer_id);
-        let bytes = tns_record_to_bytes(&record);
-        let (parsed, consumed) = tns_record_from_bytes(&bytes).unwrap();
-        assert_eq!(parsed, record);
-        assert_eq!(consumed, bytes.len());
+        let parsed = rt(build_peer_record(&kp, &peer_id));
 
         // Verification should pass
         let service_id = kp.identity.service_id();
@@ -2979,11 +2520,7 @@ mod tests {
     fn record_roundtrip_peer_rooted() {
         let kp = Keypair::generate_light_identity();
         let peer_id = kp.peer_id();
-        let record = build_peer_record(&kp, &peer_id);
-        let bytes = tns_record_to_bytes(&record);
-        let (parsed, consumed) = tns_record_from_bytes(&bytes).unwrap();
-        assert_eq!(parsed, record);
-        assert_eq!(consumed, bytes.len());
+        let parsed = rt(build_peer_record(&kp, &peer_id));
 
         // Verification should pass
         let service_id = kp.identity.service_id();

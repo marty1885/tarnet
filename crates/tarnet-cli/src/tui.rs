@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::DefaultTerminal;
+use tarnet_api::{hex, hex_decode};
 use tarnet_api::service::{ServiceApi, TnsRecord, TnsResolution};
 use tarnet_api::types::{
     ContentHandle, IdentityScheme, KemAlgo, LinkStatus, NodeStatus, PeerId, PeerStatus,
@@ -1164,21 +1165,15 @@ fn describe_privacy(privacy: PrivacyLevel, hops: u8) -> String {
     format!("{inbound}, {outbound}")
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// Parse a 64-byte content handle from 128 hex characters.
 fn parse_handle(text: &str) -> Result<[u8; 64], String> {
     let text = text.trim();
     if text.len() != 128 || !text.is_ascii() {
         return Err(format!("expected 128 hex chars, got {}", text.len()));
     }
+    let bytes = hex_decode(text).ok_or_else(|| "not valid hex".to_string())?;
     let mut out = [0u8; 64];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16)
-            .map_err(|_| "not valid hex".to_string())?;
-    }
+    out.copy_from_slice(&bytes);
     Ok(out)
 }
 

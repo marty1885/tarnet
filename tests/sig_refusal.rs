@@ -6,12 +6,12 @@
 //!
 //! The refuse list is process-wide, so this is its own test binary.
 
-use std::sync::Arc;
 use std::time::Duration;
 
+mod common;
+use common::*;
+
 use tarnet::identity::{policy, Keypair};
-use tarnet::node::Node;
-use tarnet::transport::tcp::TcpDiscovery;
 use tarnet_api::bundle::algo;
 use tarnet_api::service::{ListenerOptions, PortMode};
 use tarnet_api::types::{IdentityScheme, PrivacyLevel};
@@ -31,70 +31,18 @@ fn refusing_the_default_everyday_key_moves_new_identities_on() {
 
 static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-struct TestNode {
-    node: Arc<Node>,
-    addr: String,
-}
-
-async fn spawn_node(bootstrap: Vec<String>) -> TestNode {
-    let keypair = Keypair::generate();
-    assert!(keypair.sign(b"size").len() > 10_000, "machine didn't move to its SLH-DSA backup");
-    let node = Arc::new(Node::new(keypair));
-    let disc = TcpDiscovery::bind(&["127.0.0.1:0".into()]).await.unwrap();
-    let addr = disc.local_addrs()[0].to_string();
-    let n = node.clone();
-    tokio::spawn(async move {
-        n.run(Box::new(disc), bootstrap, vec![]).await.ok();
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    TestNode { node, addr }
-}
-
-async fn wait_for<F, Fut>(timeout: Duration, mut f: F) -> bool
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let deadline = tokio::time::Instant::now() + timeout;
-    while tokio::time::Instant::now() < deadline {
-        if f().await {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    false
-}
-
 async fn spawn_chain(count: usize) -> Vec<TestNode> {
-    let mut nodes = vec![spawn_node(vec![]).await];
-    for i in 1..count {
-        let bootstrap = vec![nodes[i - 1].addr.clone()];
-        nodes.push(spawn_node(bootstrap).await);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    for i in 0..count - 1 {
-        let (a, b) = (nodes[i].node.clone(), nodes[i + 1].node.peer_id());
-        let linked = wait_for(Duration::from_secs(20), || {
-            let a = a.clone();
-            async move { a.connected_peers().await.contains(&b) }
-        })
-        .await;
-        assert!(linked, "node {i} never linked to node {}", i + 1);
-    }
-    nodes
-}
-
-async fn wait_route(node: &Node, peer: tarnet::types::PeerId) -> bool {
-    wait_for(Duration::from_secs(30), || {
-        let entries = node.routing_entries();
-        async move { entries.await.iter().any(|(d, _, _)| *d == peer) }
+    spawn_chain_with(count, || {
+        let keypair = Keypair::generate();
+        assert!(keypair.sign(b"size").len() > 10_000, "machine didn't move to its SLH-DSA backup");
+        keypair
     })
     .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_ml_dsa_refused_still_carries_the_network() {
-    let _ = env_logger::builder().is_test(true).try_init();
+    init_log();
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     policy::set_refused(&["ml-dsa-44".into(), "ml-dsa-65".into(), "ml-dsa-87".into()]).unwrap();
     let d = policy::defaults().expect("refusing all ML-DSA leaves defaults");
@@ -103,10 +51,10 @@ async fn every_ml_dsa_refused_still_carries_the_network() {
     let nodes = spawn_chain(5).await;
     let (client, host) = (&nodes[0].node, &nodes[4].node);
     for n in &nodes[..4] {
-        assert!(wait_route(host, n.node.peer_id()).await, "host has no route");
+        assert!(wait_route(host, n.node.peer_id(), Duration::from_secs(30)).await, "host has no route");
     }
     for n in &nodes[1..] {
-        assert!(wait_route(client, n.node.peer_id()).await, "client has no route");
+        assert!(wait_route(client, n.node.peer_id(), Duration::from_secs(30)).await, "client has no route");
     }
 
     // A multi-hop circuit (CREATED and EXTENDED carry SLH-DSA signatures)

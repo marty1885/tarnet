@@ -1,7 +1,7 @@
 //! Tarnet frames over Bluetooth LE credit-based L2CAP channels.
 
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite},
     sync::Mutex,
 };
 
@@ -46,28 +46,14 @@ where
     C: Send + Sync,
 {
     async fn send(&self, data: &[u8]) -> Result<()> {
-        if data.len() > MTU {
-            return Err(Error::Wire("Bluetooth frame exceeds MTU".into()));
-        }
-
         let mut writer = self.writer.lock().await;
-        writer.write_u32(data.len() as u32).await?;
-        for chunk in data.chunks(64) {
-            writer.write_all(chunk).await?;
-        }
-        writer.flush().await?;
-        Ok(())
+        // Small writes: the controller's credit-based backpressure works per write.
+        super::write_frame(&mut *writer, data, MTU, 64).await
     }
 
     async fn recv(&self, buf: &mut [u8]) -> Result<usize> {
         let mut reader = self.reader.lock().await;
-        let len = reader.read_u32().await? as usize;
-        if len > MTU || len > buf.len() {
-            return Err(Error::Wire("Bluetooth frame exceeds receive limit".into()));
-        }
-
-        reader.read_exact(&mut buf[..len]).await?;
-        Ok(len)
+        super::read_frame(&mut *reader, buf, MTU).await
     }
 
     fn mtu(&self) -> usize {
@@ -96,6 +82,7 @@ fn bluetooth_error(error: impl std::fmt::Display) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
     async fn frames_survive_short_reads_and_writes() {

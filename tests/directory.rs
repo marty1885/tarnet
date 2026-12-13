@@ -10,14 +10,11 @@ use tarnet::node::{LandmarkConfig, Node};
 use tarnet::transport::firewall::{FirewallDiscovery, FirewallPolicy, LinkCut};
 use tarnet::transport::tcp::TcpDiscovery;
 use tarnet::types::PeerId;
-use tarnet_api::service::{Connection, ListenerOptions, PortMode};
+use tarnet_api::service::{Connection, ListenerOptions};
 use tarnet_api::types::ServiceId;
 
-const MODE: PortMode = PortMode::ReliableOrdered;
-
-fn init_log() {
-    let _ = env_logger::builder().is_test(true).try_init();
-}
+mod common;
+use common::{init_log, wait_for, TEST_MODE as MODE};
 
 /// Election and publishing fast enough for a test.
 fn fast_landmarks() -> LandmarkConfig {
@@ -71,21 +68,6 @@ async fn spawn(budget: usize, bootstrap: Vec<String>, opts: Opts) -> Spawned {
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     Spawned { node, addr }
-}
-
-async fn wait_for<F, Fut>(timeout: Duration, mut f: F) -> bool
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let deadline = tokio::time::Instant::now() + timeout;
-    while tokio::time::Instant::now() < deadline {
-        if f().await {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    false
 }
 
 /// Wait until every node is covered by a landmark and every node that

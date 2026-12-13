@@ -253,19 +253,21 @@ impl Tunnel {
     }
 }
 
-/// First byte of every tunnel plaintext: a channel message (wire-framed).
-pub const PAYLOAD_CHANNEL: u8 = 0;
+// Tunnel payload kind 0 is reserved (it carried tunnel channels); never
+// reassign it.
 /// First byte of every tunnel plaintext: raw application data.
 pub const PAYLOAD_APP: u8 = 1;
 /// First byte of every tunnel plaintext: an empty frame the initiator sends
 /// right after a key exchange, so the responder switches to the new keys
 /// even when no data is waiting ([`Tunnel::stage`]).
 pub const PAYLOAD_CONFIRM: u8 = 2;
+/// First byte of every tunnel plaintext: a WebRTC signaling message
+/// (`src/node/webrtc.rs`).
+pub const PAYLOAD_SIGNAL: u8 = 3;
 
 /// A tunnel plaintext: `kind(u8) || body`. The kind is explicit, so app data
-/// can never be read as a channel message, and a channel message type added
-/// later is dropped by old nodes instead of reaching the app as data. Kinds
-/// a node doesn't know are dropped.
+/// can never be read as signaling, and a kind added later is dropped by old
+/// nodes instead of reaching the app as data.
 pub fn frame_payload(kind: u8, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + body.len());
     out.push(kind);
@@ -316,10 +318,6 @@ impl TunnelTable {
             .filter(|t| t.needs_rekey())
             .map(|t| t.remote_peer)
             .collect()
-    }
-
-    pub fn len(&self) -> usize {
-        self.tunnels.len()
     }
 
     /// Look up a tunnel by remote peer.
@@ -426,7 +424,7 @@ mod tests {
         let first = PeerId([0; 32]);
         table.get_mut(&first).unwrap().encrypt(b"x").unwrap();
         table.add(Tunnel::new(PeerId([0xFF; 32]), SUITE, &[1; 32], &[0x5a; 32], false));
-        assert_eq!(table.len(), MAX_TUNNELS);
+        assert_eq!(table.tunnels.len(), MAX_TUNNELS);
         assert!(table.get(&first).is_some());
         assert!(table.get(&PeerId([0xFF; 32])).is_some());
     }

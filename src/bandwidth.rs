@@ -121,6 +121,7 @@ impl BandwidthLimiter {
     }
 
     /// Wait until `nbytes` worth of upload capacity is available.
+    #[cfg(test)]
     pub async fn acquire_upload(&self, nbytes: usize) {
         self.upload.acquire(nbytes).await;
     }
@@ -141,14 +142,10 @@ impl BandwidthLimiter {
         self.download.acquire(nbytes).await;
     }
 
-    /// Update rates at runtime (e.g. on config reload). 0 = unlimited.
-    /// Seamlessly transitions between unlimited and limited in either direction.
-    pub async fn update_rates(&self, upload_rate: u64, download_rate: u64) {
-        self.set_rates(upload_rate, download_rate);
-    }
-
-    /// Configure the shared limiter without replacing it. Every sender clone
-    /// observes the same configuration, including before node startup.
+    /// Configure the shared limiter without replacing it, at startup or at
+    /// runtime (e.g. on config reload). Every sender clone observes the same
+    /// configuration. 0 = unlimited; switching between unlimited and limited
+    /// is seamless in either direction.
     pub fn set_rates(&self, upload_rate: u64, download_rate: u64) {
         self.upload.update_rate(upload_rate);
         self.download.update_rate(download_rate);
@@ -340,7 +337,7 @@ mod tests {
         limiter.acquire_upload(1_000_000).await;
 
         // Switch to 10KB/s
-        limiter.update_rates(10_000, 0).await;
+        limiter.set_rates(10_000, 0);
 
         let start = tokio::time::Instant::now();
         limiter.acquire_upload(10_000).await;
@@ -361,7 +358,7 @@ mod tests {
         limiter.acquire_upload(10_000).await;
 
         // Switch to unlimited
-        limiter.update_rates(0, 0).await;
+        limiter.set_rates(0, 0);
 
         // Should be instant now
         let start = tokio::time::Instant::now();

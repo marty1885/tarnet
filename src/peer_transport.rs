@@ -5,30 +5,6 @@ use std::time::{Duration, Instant};
 use crate::link::PeerLink;
 use crate::types::{LinkId, PeerId};
 
-/// Score for a link, used to rank links to the same peer.
-/// Lower total score = better link.
-#[derive(Debug, Clone)]
-struct LinkScore {
-    /// Exponentially weighted moving average RTT in microseconds.
-    ewma_rtt_us: u64,
-    /// Loss rate as 0..255 (0 = no loss, 255 = total loss).
-    loss_rate: u8,
-}
-
-impl LinkScore {
-    fn new() -> Self {
-        Self {
-            ewma_rtt_us: 0,
-            loss_rate: 0,
-        }
-    }
-
-    /// Compute a comparable score. Lower is better.
-    fn score(&self) -> u64 {
-        self.ewma_rtt_us + (self.loss_rate as u64 * 10_000)
-    }
-}
-
 /// State of a link within the transport manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LinkState {
@@ -36,20 +12,14 @@ enum LinkState {
     Standby,
 }
 
-/// A scored link to a peer.
+/// A link to a peer.
 struct ScoredLink {
     link: Arc<PeerLink>,
-    score: LinkScore,
     state: LinkState,
     /// Last time we received any message on this link.
     last_recv: Instant,
     /// Whether this side initiated the connection (outbound).
     is_outbound: bool,
-    /// Whether this link can be evicted when at capacity.
-    /// Currently always true. Future: false for scarce/irreplaceable transports
-    /// (e.g. RS232, dedicated LAN) — based on replaceability, not trust, since
-    /// any physical link can be MITM'd.
-    evictable: bool,
     /// When this link was created (for age-based eviction scoring).
     created_at: Instant,
     /// The task reading this link: stopped when the link leaves the table,
@@ -131,11 +101,11 @@ fn next_heartbeat_delay() -> Duration {
     }
 }
 
-/// Manages multiple links to a single peer with scored failover.
+/// Manages multiple links to a single peer with failover.
 ///
 /// Tracks all links, picks the best one as active, and promotes the next-best
-/// when the active link dies. Among links with the same confirmation state
-/// and bandwidth class, a standby must beat the active score by more than 20%.
+/// when the active link dies. Links are ranked by confirmation state and
+/// bandwidth class; among equals the current active link stays.
 struct PeerTransport {
     links: BTreeMap<LinkId, ScoredLink>,
     active: Option<LinkId>,
@@ -165,11 +135,9 @@ impl PeerTransport {
             id,
             ScoredLink {
                 link,
-                score: LinkScore::new(),
                 state: LinkState::Standby,
                 last_recv: Instant::now(),
                 is_outbound,
-                evictable: true,
                 created_at: Instant::now(),
                 next_heartbeat_at: Instant::now() + next_heartbeat_delay(),
                 last_ping_at: None,
@@ -194,24 +162,6 @@ impl PeerTransport {
         self.active
             .and_then(|id| self.links.get(&id))
             .map(|sl| &sl.link)
-    }
-
-    /// Number of links to this peer.
-    fn link_count(&self) -> usize {
-        self.links.len()
-    }
-
-    /// Update scoring metrics for a link after keepalive pong.
-    // Observed RTT is display-only: peer batching/delay must not drive selection.
-    // Only tests feed scores; loss measurement is not implemented.
-    #[cfg(test)]
-    fn update_score(&mut self, id: LinkId, rtt_us: u64, loss_rate: u8) {
-        if let Some(sl) = self.links.get_mut(&id) {
-            // EWMA with alpha=0.25: new = 0.75*old + 0.25*sample
-            sl.score.ewma_rtt_us = (sl.score.ewma_rtt_us * 3 + rtt_us) / 4;
-            sl.score.loss_rate = loss_rate;
-        }
-        self.recompute_active();
     }
 
     /// Mark a specific link as having received a message.
@@ -299,18 +249,13 @@ impl PeerTransport {
         }
 
         // Prefer confirmed links, then prefer the bandwidth class used by routing.
-        // Scores and hysteresis only compare links within the same class.
+        // A tie keeps the current link, so equal links don't flap.
         let (&best_id, best) = self.links.iter()
-            .min_by_key(|(_, link)| (link.priority(), link.score.score()))
+            .min_by_key(|(_, link)| link.priority())
             .unwrap();
         let old_active = self.active;
-        if old_active == Some(best_id) {
-            return false;
-        }
         if let Some(current) = old_active.and_then(|id| self.links.get(&id)) {
-            if best.priority() == current.priority()
-                && u128::from(best.score.score()) * 5 >= u128::from(current.score.score()) * 4
-            {
+            if best.priority() == current.priority() {
                 return false;
             }
         }
@@ -499,18 +444,6 @@ impl LinkTable {
         self.peers.keys()
     }
 
-    /// Number of connected peers (not links).
-    #[allow(dead_code)]
-    pub fn len(&self) -> usize {
-        self.peers.len()
-    }
-
-    /// How many links exist to a given peer.
-    #[allow(dead_code)]
-    pub fn link_count(&self, peer: &PeerId) -> usize {
-        self.peers.get(peer).map(|pt| pt.link_count()).unwrap_or(0)
-    }
-
     /// Record that we received a message on a specific link. False if the
     /// link is no longer in the table (its message is stale).
     pub fn touch_recv(&mut self, peer: &PeerId, link_id: LinkId) -> bool {
@@ -631,7 +564,7 @@ impl LinkTable {
                             "inbound"
                         },
                         rtt_us: sl.link.observed_rtt_us(),
-                        loss_rate: sl.score.loss_rate,
+                        loss_rate: 0,
                         age_secs: sl.created_at.elapsed().as_secs(),
                         idle_secs: sl.last_recv.elapsed().as_secs(),
                         transport: sl.link.transport_name(),
@@ -654,7 +587,7 @@ impl LinkTable {
     /// Pick the best eviction candidate among links matching `outbound`.
     ///
     /// Eviction score = `circuit_count_for_peer + age_bucket`. Lower score = more evictable.
-    /// Only considers links with `evictable = true`. Returns None if no evictable link exists.
+    /// Returns None if there is no link on that side.
     ///
     /// `circuit_counts`: number of circuit table entries involving each peer (from CircuitTable).
     pub fn pick_eviction_candidate(
@@ -668,7 +601,7 @@ impl LinkTable {
             let peer_circuits = circuit_counts.get(&peer).copied().unwrap_or(0) as u64;
 
             for (&link_id, sl) in &pt.links {
-                if sl.is_outbound != outbound || !sl.evictable {
+                if sl.is_outbound != outbound {
                     continue;
                 }
 
@@ -1063,7 +996,7 @@ mod tests {
 
         let mut pt = PeerTransport::new();
         assert!(pt.add_link(0, link_a.clone())); // first link becomes active
-        assert!(!pt.add_link(1, link_b.clone())); // equal score, no promotion (hysteresis)
+        assert!(!pt.add_link(1, link_b.clone())); // equal priority, no promotion
 
         // Active should still be the first link
         assert!(Arc::ptr_eq(pt.active_link().unwrap(), &link_a));
@@ -1106,44 +1039,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hysteresis_prevents_flapping() {
+    async fn equal_priority_keeps_the_current_link() {
         let (link_a, _) = make_test_link_pair().await;
         let (link_b, _) = make_test_link_pair().await;
 
         let mut pt = PeerTransport::new();
-        let id0 = 0;
-        pt.add_link(id0, link_a.clone());
-        let id1 = 1;
-        pt.add_link(id1, link_b);
+        pt.add_link(0, link_a.clone());
+        pt.add_link(1, link_b);
 
-        // Converge both links to similar scores via multiple rounds.
-        // Update id1 first each round (it starts at 0, so giving it a high
-        // score first ensures it never steals active from id0).
         for _ in 0..20 {
-            pt.update_score(id1, 900, 0);
-            pt.update_score(id0, 1000, 0);
+            pt.touch_recv(1);
+            assert!(!pt.recompute_active());
         }
-        // After convergence: id0 ≈ 1000, id1 ≈ 900.
-        // link_b is 10% better — within hysteresis band (needs >20%).
         assert!(Arc::ptr_eq(pt.active_link().unwrap(), &link_a));
     }
 
     #[tokio::test]
-    async fn significant_score_difference_triggers_promotion() {
-        let (link_a, _) = make_test_link_pair().await;
+    async fn better_priority_triggers_promotion() {
+        let (slow, _) = make_test_link_pair_with_bandwidth(Some(512)).await;
         let (link_b, _) = make_test_link_pair().await;
 
         let mut pt = PeerTransport::new();
-        let id0 = 0;
-        pt.add_link(id0, link_a);
-        let id1 = 1;
-        pt.add_link(id1, link_b.clone());
+        pt.add_link(0, slow);
+        // The fast link outranks the slow active one at once.
+        assert!(pt.add_link(1, link_b.clone()));
 
-        // Give link_b a much better score (>20% better)
-        pt.update_score(id0, 10000, 0);
-        pt.update_score(id1, 1000, 0);
-
-        // Now link_b should be promoted
         assert!(Arc::ptr_eq(pt.active_link().unwrap(), &link_b));
     }
 
@@ -1190,7 +1110,7 @@ mod tests {
         assert!(is_first);
         let (_, is_first) = table.insert(peer, link_b);
         assert!(!is_first);
-        assert_eq!(table.link_count(&peer), 2);
+        assert_eq!(table.peers[&peer].links.len(), 2);
     }
 
     #[tokio::test]
@@ -1238,6 +1158,6 @@ mod tests {
 
         let entries: Vec<_> = table.iter().collect();
         assert_eq!(entries.len(), 1); // one peer, one best link
-        assert!(Arc::ptr_eq(entries[0].1, &link_a)); // first-added wins at equal score
+        assert!(Arc::ptr_eq(entries[0].1, &link_a)); // first-added wins at equal priority
     }
 }

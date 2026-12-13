@@ -22,27 +22,42 @@ impl<'a> Reader<'a> {
     /// lists the entry types this release understands; an unknown critical
     /// entry refuses the message.
     pub(crate) fn read_ext(&mut self, known: &[u16]) -> Result<tarnet_api::ext::Ext> {
-        let (ext, rest) = tarnet_api::ext::Ext::decode(&self.data[self.pos..], known)
-            .map_err(|e| Error::Wire(e.to_string()))?;
-        self.pos = self.data.len() - rest.len();
-        Ok(ext)
+        self.decode_tail(|d| tarnet_api::ext::Ext::decode(d, known))
     }
 
     /// An extension block decoded without enforcing criticality (forwarders
     /// and storage); see [`Ext::decode_lenient`](tarnet_api::ext::Ext::decode_lenient).
     pub(crate) fn read_ext_lenient(&mut self) -> Result<tarnet_api::ext::Ext> {
-        let (ext, rest) = tarnet_api::ext::Ext::decode_lenient(&self.data[self.pos..])
-            .map_err(|e| Error::Wire(e.to_string()))?;
-        self.pos = self.data.len() - rest.len();
-        Ok(ext)
+        self.decode_tail(tarnet_api::ext::Ext::decode_lenient)
     }
 
     /// A hash and cipher offer (`docs/spec/agility.md`, "Live exchanges").
     pub(crate) fn read_offer(&mut self) -> Result<tarnet_api::suite::Offer> {
-        let (offer, rest) = tarnet_api::suite::Offer::decode(&self.data[self.pos..])
-            .map_err(|e| Error::Wire(e.to_string()))?;
+        self.decode_tail(tarnet_api::suite::Offer::decode)
+    }
+
+    /// Decode one value from the unread bytes with `f` (which returns the
+    /// value and what it left over), mapping its error to [`Error::Wire`]
+    /// and advancing past what it consumed.
+    fn decode_tail<T, E: std::fmt::Display>(
+        &mut self,
+        f: impl FnOnce(&'a [u8]) -> std::result::Result<(T, &'a [u8]), E>,
+    ) -> Result<T> {
+        let (v, rest) = f(&self.data[self.pos..]).map_err(|e| Error::Wire(e.to_string()))?;
         self.pos = self.data.len() - rest.len();
-        Ok(offer)
+        Ok(v)
+    }
+
+    /// The next `n` bytes, or an error (without allocating) if fewer remain.
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|&end| end <= self.data.len())
+            .ok_or_else(|| Error::Protocol("unexpected end of data".into()))?;
+        let v = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(v)
     }
 
     /// The message ends here: bytes left over are an error. Every decoder
@@ -59,58 +74,34 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn read_u8(&mut self) -> Result<u8> {
-        if self.pos >= self.data.len() {
-            return Err(Error::Protocol("unexpected end of data".into()));
-        }
-        let v = self.data[self.pos];
-        self.pos += 1;
-        Ok(v)
+        Ok(self.take(1)?[0])
     }
 
     pub(crate) fn read_u16(&mut self) -> Result<u16> {
-        if self.pos + 2 > self.data.len() {
-            return Err(Error::Protocol("unexpected end of data".into()));
-        }
-        let v = u16::from_be_bytes(self.data[self.pos..self.pos + 2].try_into().unwrap());
-        self.pos += 2;
-        Ok(v)
+        Ok(u16::from_be_bytes(self.take(2)?.try_into().unwrap()))
     }
 
     pub(crate) fn read_u32(&mut self) -> Result<u32> {
-        if self.pos + 4 > self.data.len() {
-            return Err(Error::Protocol("unexpected end of data".into()));
-        }
-        let v = u32::from_be_bytes(self.data[self.pos..self.pos + 4].try_into().unwrap());
-        self.pos += 4;
-        Ok(v)
+        Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
     }
 
     pub(crate) fn read_u64(&mut self) -> Result<u64> {
-        if self.pos + 8 > self.data.len() {
-            return Err(Error::Protocol("unexpected end of data".into()));
-        }
-        let v = u64::from_be_bytes(self.data[self.pos..self.pos + 8].try_into().unwrap());
-        self.pos += 8;
-        Ok(v)
+        Ok(u64::from_be_bytes(self.take(8)?.try_into().unwrap()))
     }
 
     pub(crate) fn read_array<const N: usize>(&mut self) -> Result<[u8; N]> {
-        if self.pos + N > self.data.len() {
-            return Err(Error::Protocol("unexpected end of data".into()));
-        }
-        let mut arr = [0u8; N];
-        arr.copy_from_slice(&self.data[self.pos..self.pos + N]);
-        self.pos += N;
-        Ok(arr)
+        Ok(self.take(N)?.try_into().unwrap())
     }
 
     pub(crate) fn read_bytes(&mut self, n: usize) -> Result<Vec<u8>> {
-        if n > self.remaining() {
-            return Err(Error::Protocol("unexpected end of data".into()));
-        }
-        let v = self.data[self.pos..self.pos + n].to_vec();
-        self.pos += n;
-        Ok(v)
+        Ok(self.take(n)?.to_vec())
+    }
+
+    /// A length-prefixed byte field: [`read_len`](Self::read_len), then that
+    /// many bytes. The reader of [`write_vec`].
+    pub(crate) fn read_vec(&mut self) -> Result<Vec<u8>> {
+        let n = self.read_len()?;
+        self.read_bytes(n)
     }
 
     /// A length prefix for a variable-size field: `u32`, at most one
@@ -141,17 +132,23 @@ impl Reader<'_> {
     }
 }
 
-/// Write a peer list as [`Reader::read_peers`] reads it, losslessly (up
-/// to the u8 count). Writer limits belong where lists are built, not here: a
-/// node that decodes and re-encodes a message (a forwarder, or a verifier
-/// rebuilding signed bytes) must reproduce what a newer node sent, even if
-/// its list is longer than this release would build.
 /// Write a variable-size field's length prefix (`u32`; see
 /// [`Reader::read_len`]).
 pub(crate) fn write_len(buf: &mut Vec<u8>, n: usize) {
     buf.extend_from_slice(&(n as u32).to_be_bytes());
 }
 
+/// Write a length-prefixed byte field as [`Reader::read_vec`] reads it.
+pub(crate) fn write_vec(buf: &mut Vec<u8>, bytes: &[u8]) {
+    write_len(buf, bytes.len());
+    buf.extend_from_slice(bytes);
+}
+
+/// Write a peer list as [`Reader::read_peers`] reads it, losslessly (up
+/// to the u8 count). Writer limits belong where lists are built, not here: a
+/// node that decodes and re-encodes a message (a forwarder, or a verifier
+/// rebuilding signed bytes) must reproduce what a newer node sent, even if
+/// its list is longer than this release would build.
 pub(crate) fn write_peers(buf: &mut Vec<u8>, peers: &[PeerId]) {
     let peers = &peers[..peers.len().min(u8::MAX as usize)];
     buf.push(peers.len() as u8);

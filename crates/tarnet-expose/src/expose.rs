@@ -9,7 +9,6 @@ use tarnet_api::service::{
     ServiceApi, TnsRecord,
 };
 use tarnet_api::types::{PrivacyLevel, ServiceId};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 
@@ -607,48 +606,7 @@ pub async fn pipe_tcp(
         service_name, local_addr
     );
 
-    let (mut tcp_read, mut tcp_write) = tcp_stream.into_split();
-    let conn = Arc::new(conn);
-
-    let svc = service_name.to_string();
-    let conn_upload = conn.clone();
-    let mut upload = tokio::spawn(async move {
-        let mut buf = vec![0u8; 8192];
-        loop {
-            match tcp_read.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if conn_upload.send(&buf[..n]).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    let svc2 = svc.clone();
-    let mut download = tokio::spawn(async move {
-        loop {
-            match conn.recv().await {
-                Ok(payload) => {
-                    if let Err(e) = tcp_write.write_all(&payload).await {
-                        debug!("TCP write error for '{}': {}", svc2, e);
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    });
-
-    // Tear down as soon as either direction ends rather than waiting for both.
-    // When the backend EOFs (upload ends), aborting download drops the Connection
-    // promptly, which triggers a StreamEnd back to the initiator so it can reset
-    // the client. Waiting on join!() here would hang until the client also closed.
-    tokio::select! {
-        _ = &mut upload => { download.abort(); }
-        _ = &mut download => { upload.abort(); }
-    }
+    tarnet_api::service::splice_tcp(tcp_stream, conn).await;
 }
 
 /// Pipe a circuit connection to a local UDP backend.

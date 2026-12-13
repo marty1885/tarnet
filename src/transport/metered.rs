@@ -49,6 +49,12 @@ impl MeteredTransport {
     async fn received(&self, bytes: usize) {
         self.stats
             .record_link_recv(self.peer.lock().unwrap().as_ref(), bytes as u64);
+        self.download_paused(bytes).await;
+    }
+
+    /// Wait for download budget with the link's liveness clock paused, so
+    /// throttling our own delivery doesn't read as the peer going silent.
+    async fn download_paused(&self, bytes: usize) {
         self.activity.lock().unwrap().paused = Some(Instant::now());
         let _pause = ReceivePause(&self.activity);
         self.budget.acquire_download(bytes).await;
@@ -102,9 +108,7 @@ impl Transport for MeteredTransport {
     }
     async fn deliver_frame(&self, bytes: usize, authenticated: bool) {
         if authenticated {
-            self.activity.lock().unwrap().paused = Some(Instant::now());
-            let _pause = ReceivePause(&self.activity);
-            self.budget.acquire_download(bytes).await;
+            self.download_paused(bytes).await;
         } else {
             self.budget.acquire_download(bytes).await;
         }

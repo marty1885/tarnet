@@ -516,6 +516,12 @@ impl CertStore {
         found
     }
 
+    /// Whether the store holds the certificate a reference names as the
+    /// identity's current one.
+    pub fn holds(&self, r: &RootedRef) -> bool {
+        matches!(self.lookup(r), Lookup::Found(_))
+    }
+
     /// Accept a certificate that may be older than the identity's current
     /// one, for checking stored application signatures. A certificate at
     /// or above the floor is inserted as usual. One below it is kept
@@ -575,6 +581,12 @@ impl CertStore {
             }
             _ => Lookup::Missing,
         }
+    }
+
+    /// [`holds`](Self::holds), counting a replaced certificate too (see
+    /// [`lookup_historic`](Self::lookup_historic)).
+    pub fn holds_historic(&self, r: &RootedRef) -> bool {
+        matches!(self.lookup_historic(r), Lookup::Found(_))
     }
 
     /// An identity's current certificate, if cached.
@@ -657,7 +669,7 @@ mod tests {
         let c2 = kp2.signing.cert().unwrap().bytes.clone();
         store.insert(&c2).unwrap();
         assert!(matches!(store.lookup(&r1), Lookup::Missing));
-        assert!(matches!(store.lookup_historic(&r1), Lookup::Found(_)));
+        assert!(store.holds_historic(&r1));
         assert!(historic(&store));
         assert!(!crate::identity::verify_signed(&store, by, None, &signer, msg, &sig));
 
@@ -758,7 +770,7 @@ mod tests {
         let r = RootedRef::parse(&kp.identity.signing.signing_pubkey_bytes()).unwrap();
         assert!(matches!(store.lookup(&r), Lookup::Missing));
         store.insert(&c1).unwrap();
-        assert!(matches!(store.lookup(&r), Lookup::Found(_)));
+        assert!(store.holds(&r));
 
         // A newer certificate replaces it; the old one is then stale.
         let kp2 = kp.identity.recertify(&[algo::MLDSA87], 1).unwrap();
@@ -794,7 +806,7 @@ mod tests {
         assert!(matches!(store.lookup(&r2), Lookup::Missing));
         assert!(!store.is_superseded(&r2), "a newer certificate must be fetched, not refused");
         store.insert(&kp2.signing.cert().unwrap().bytes).unwrap();
-        assert!(matches!(store.lookup(&r2), Lookup::Found(_)));
+        assert!(store.holds(&r2));
     }
 
     #[test]

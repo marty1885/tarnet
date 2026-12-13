@@ -246,13 +246,9 @@ impl CircuitTable {
         self.entries.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
-    }
-
-    /// Iterate over all entries.
-    pub fn entries_iter(&self) -> impl Iterator<Item = (&CircuitKey, &CircuitAction)> {
-        self.entries.iter()
     }
 
     /// Count forwarding entries (we're a relay, not the endpoint).
@@ -311,7 +307,7 @@ impl CircuitTable {
 #[repr(u8)]
 pub enum RelayCellCommand {
     Data = 0x01,
-    // 0x02 is reserved (an old SENDME); never reassign it.
+    // 0x02 is reserved and must never be reassigned.
     StreamBegin = 0x03,
     StreamEnd = 0x04,
     Extend = 0x05,
@@ -490,6 +486,7 @@ impl RelayCell {
     /// Parse an opened single-cell message.
     /// A piece of a multi-cell message is an error here; receivers that may
     /// get one feed [`RelayPiece`]s to a [`RelayAssembler`].
+    #[cfg(test)]
     pub fn from_cell(cell: &[u8; CELL_BODY_SIZE]) -> Result<Self> {
         let piece = RelayPiece::from_cell(cell)?;
         if piece.more || piece.command == RelayCellCommand::Continue {
@@ -719,6 +716,7 @@ impl std::fmt::Debug for RelayAssembler {
 }
 
 impl RelayAssembler {
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.partials.is_empty()
     }
@@ -994,11 +992,9 @@ fn pieces_slot(pieces: &[RelayPiece]) -> Option<RelaySlot> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CircuitState {
     /// Building: extending toward waypoints via DV routing.
-    Extending { hops_built: usize },
+    Extending,
     /// Ready for use.
     Ready,
-    /// Destroyed.
-    Destroyed,
 }
 
 /// A circuit we initiated (outbound).
@@ -1065,43 +1061,15 @@ impl OutboundCircuit {
         self.layers.len() - 1
     }
 
-    /// Send a relay cell through this circuit. Returns (first_hop, circuit_id, encrypted_cell).
+    /// Send a single-cell relay message to the circuit's last hop. Returns
+    /// (first_hop, circuit_id, encrypted_cell).
     pub fn send_relay_cell(
         &mut self,
         relay_cell: &RelayCell,
     ) -> (PeerId, CircuitId, [u8; CELL_SIZE]) {
         let last = self.last();
-        self.send_to_hop(relay_cell, last)
-    }
-
-    /// Send a DATA cell through this circuit without constructing a RelayCell.
-    pub fn send_data_cell(&mut self, data: &[u8]) -> (PeerId, CircuitId, [u8; CELL_SIZE]) {
-        let body = write_cell_body(RelayCellCommand::Data, 0, data);
-        let last = self.last();
-        let cell = self.layers.seal_to(last, &body);
+        let cell = self.layers.seal_to(last, &relay_cell.to_cell());
         (self.first_hop, self.first_hop_circuit_id, cell)
-    }
-
-    /// Receive and decrypt a relay cell from this circuit's last hop.
-    pub fn recv_relay_cell(&mut self, cell: &[u8; CELL_SIZE]) -> Result<RelayCell> {
-        let last = self.last();
-        self.recv_from_hop(cell, last)
-    }
-
-    /// Send a relay message of any size to a hop, as one cell or several.
-    /// Returns (first_hop, circuit_id, encrypted cells in sending order).
-    pub fn send_message_to_hop(
-        &mut self,
-        relay_cell: &RelayCell,
-        hop_index: usize,
-    ) -> Result<(PeerId, CircuitId, Vec<[u8; CELL_SIZE]>)> {
-        let pieces = relay_cell.pieces()?;
-        self.sent.record(hop_index, &pieces, Instant::now());
-        let cells = pieces
-            .iter()
-            .map(|piece| self.layers.seal_to(hop_index, &piece.to_cell()))
-            .collect();
-        Ok((self.first_hop, self.first_hop_circuit_id, cells))
     }
 
     /// Answer a repair only from the hop the cached message was sent to.
@@ -1115,13 +1083,21 @@ impl OutboundCircuit {
         (self.first_hop, self.first_hop_circuit_id, cells)
     }
 
-    /// Send a relay message of any size to the circuit's last hop.
+    /// Send a relay message of any size to the circuit's last hop, as one
+    /// cell or several. Returns (first_hop, circuit_id, encrypted cells in
+    /// sending order).
     pub fn send_relay_message(
         &mut self,
         relay_cell: &RelayCell,
     ) -> Result<(PeerId, CircuitId, Vec<[u8; CELL_SIZE]>)> {
         let last = self.last();
-        self.send_message_to_hop(relay_cell, last)
+        let pieces = relay_cell.pieces()?;
+        self.sent.record(last, &pieces, Instant::now());
+        let cells = pieces
+            .iter()
+            .map(|piece| self.layers.seal_to(last, &piece.to_cell()))
+            .collect();
+        Ok((self.first_hop, self.first_hop_circuit_id, cells))
     }
 
     /// Receive a message from the last hop, or a single-cell repair from
@@ -1135,48 +1111,7 @@ impl OutboundCircuit {
         }
         Ok((origin, self.assembler.push(piece)))
     }
-
-    /// Send a single-cell relay message to a specific hop (0 = first hop).
-    pub fn send_to_hop(
-        &mut self,
-        relay_cell: &RelayCell,
-        hop_index: usize,
-    ) -> (PeerId, CircuitId, [u8; CELL_SIZE]) {
-        let cell = self.layers.seal_to(hop_index, &relay_cell.to_cell());
-        (self.first_hop, self.first_hop_circuit_id, cell)
-    }
-
-    /// Receive a single-cell relay message sealed by a specific hop.
-    pub fn recv_from_hop(&mut self, cell: &[u8; CELL_SIZE], hop_index: usize) -> Result<RelayCell> {
-        let piece = self.recv_piece_from_hop(cell, hop_index)?;
-        if piece.more || piece.command == RelayCellCommand::Continue {
-            return Err(Error::Wire("relay cell is part of a multi-cell message".into()));
-        }
-        Ok(RelayCell {
-            command: piece.command,
-            stream_id: piece.stream_id,
-            data: piece.data,
-        })
-    }
-
-    fn recv_piece_from_hop(&mut self, cell: &[u8; CELL_SIZE], hop_index: usize) -> Result<RelayPiece> {
-        let (origin, body) = self
-            .layers
-            .open(cell)
-            .ok_or_else(|| Error::Crypto("backward cell failed to open or was replayed".into()))?;
-        if origin != hop_index {
-            return Err(Error::Protocol(format!(
-                "cell from hop {} where hop {} was expected",
-                origin, hop_index
-            )));
-        }
-        RelayPiece::from_cell(&body)
-    }
 }
-
-// ---------------------------------------------------------------------------
-// Congestion window (AIMD)
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // EXTEND / EXTENDED payload helpers

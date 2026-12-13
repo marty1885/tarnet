@@ -1,6 +1,37 @@
 use super::*;
 
 impl Node {
+    /// Write-through: save identity `label` as the store now holds it.
+    /// No-op for a node without a database.
+    async fn persist_identity(&self, label: &str) {
+        let Some(db) = &self.db else { return };
+        let pi = {
+            let is = self.identity_store.lock().await;
+            let Some(id) = is.get(label) else { return };
+            PersistedIdentity::from_keypair(
+                label,
+                &id.keypair,
+                id.privacy,
+                id.outbound_hops,
+                label == "default",
+            )
+        };
+        if let Err(e) = db.save_identity(&pi) {
+            log::error!("Failed to persist identity '{}' to disk: {}", label, e);
+        }
+    }
+
+    /// Publish the hidden service of `sid`; on success record the publish
+    /// time, else warn that `what` failed and will be retried.
+    async fn publish_hidden_tracked(&self, sid: tarnet_api::types::ServiceId, intro_points: u8, what: &str) {
+        match self.publish_hidden_service(sid, intro_points as usize).await {
+            Ok(()) => {
+                self.hidden.last_publish.lock().await.insert(sid, Instant::now());
+            }
+            Err(e) => log::warn!("{what} failed (will retry): {e}"),
+        }
+    }
+
     /// Resolve an authenticated retirement handoff without changing any saved reference.
     pub async fn identity_successor(
         &self,
@@ -61,46 +92,16 @@ impl Node {
             .create_with(label, Keypair { identity: kp }, privacy, outbound_hops)
             .map_err(|e| Error::Protocol(e.to_string()))?;
 
-        // Write-through: persist the new identity
-        if let Some(db) = &self.db {
-            let is = self.identity_store.lock().await;
-            if let Some(id_entry) = is.get(label) {
-                let id_kp = &id_entry.keypair;
-                let pi = PersistedIdentity::from_keypair(
-                    label,
-                    id_kp,
-                    privacy,
-                    outbound_hops,
-                    label == "default",
-                );
-                drop(is);
-                if let Err(e) = db.save_identity(&pi) {
-                    log::error!("Failed to persist new identity '{}' to disk: {}", label, e);
-                }
-            }
-        }
+        self.persist_identity(label).await;
 
         match privacy {
             tarnet_api::types::PrivacyLevel::Hidden { intro_points } => {
-                match self
-                    .publish_hidden_service(sid, intro_points as usize)
-                    .await
-                {
-                    Ok(()) => {
-                        self.hidden
-                            .last_publish
-                            .lock()
-                            .await
-                            .insert(sid, Instant::now());
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "Immediate hidden service publish for '{}' failed (will retry): {}",
-                            label,
-                            e
-                        );
-                    }
-                }
+                self.publish_hidden_tracked(
+                    sid,
+                    intro_points,
+                    &format!("Immediate hidden service publish for '{label}'"),
+                )
+                .await;
             }
             tarnet_api::types::PrivacyLevel::Public => {
                 if let Err(e) = self.publish_peer_record(sid).await {
@@ -157,24 +158,7 @@ impl Node {
             .update(label, privacy, outbound_hops)
             .map_err(|e| Error::Protocol(e.to_string()))?;
 
-        // Write-through: persist updated identity
-        if let Some(db) = &self.db {
-            let is = self.identity_store.lock().await;
-            if let Some(id_entry) = is.get(label) {
-                let id_kp = &id_entry.keypair;
-                let pi = PersistedIdentity::from_keypair(
-                    label,
-                    id_kp,
-                    privacy,
-                    outbound_hops,
-                    label == "default",
-                );
-                drop(is);
-                if let Err(e) = db.save_identity(&pi) {
-                    log::error!("Failed to persist updated identity '{}' to disk: {}", label, e);
-                }
-            }
-        }
+        self.persist_identity(label).await;
 
         // Resolve ServiceId for this identity
         let sid = self
@@ -189,24 +173,12 @@ impl Node {
             match (old_privacy, privacy) {
                 // Public → Hidden: publish intro points
                 (PL::Public, PL::Hidden { intro_points }) => {
-                    match self
-                        .publish_hidden_service(sid, intro_points as usize)
-                        .await
-                    {
-                        Ok(()) => {
-                            self.hidden
-                                .last_publish
-                                .lock()
-                                .await
-                                .insert(sid, Instant::now());
-                        }
-                        Err(e) => {
-                            log::warn!(
-                                "Hidden service publish after update of '{}' failed (will retry): {}",
-                                label, e
-                            );
-                        }
-                    }
+                    self.publish_hidden_tracked(
+                        sid,
+                        intro_points,
+                        &format!("Hidden service publish after update of '{label}'"),
+                    )
+                    .await;
                 }
                 // Hidden → Public: tear down intro points, publish peer record
                 (PL::Hidden { .. }, PL::Public) => {
@@ -228,22 +200,12 @@ impl Node {
                     },
                 ) if old_n != new_n => {
                     self.teardown_hidden_service(&sid).await;
-                    match self.publish_hidden_service(sid, new_n as usize).await {
-                        Ok(()) => {
-                            self.hidden
-                                .last_publish
-                                .lock()
-                                .await
-                                .insert(sid, Instant::now());
-                        }
-                        Err(e) => {
-                            log::warn!(
-                                "Hidden service re-publish for '{}' failed (will retry): {}",
-                                label,
-                                e
-                            );
-                        }
-                    }
+                    self.publish_hidden_tracked(
+                        sid,
+                        new_n,
+                        &format!("Hidden service re-publish for '{label}'"),
+                    )
+                    .await;
                 }
                 _ => {} // No transition needed
             }
@@ -613,7 +575,7 @@ mod lifecycle_tests {
     use tarnet_api::types::{IdentityScheme, PrivacyLevel, ServiceId};
 
     fn temp_db(name: &str) -> (Arc<crate::state::StateDb>, std::path::PathBuf) {
-        let path = std::env::temp_dir().join(format!("tarnet-{}-{}.sqlite3", name, rand::random::<u64>()));
+        let path = crate::state::temp_db_path(name);
         (Arc::new(crate::state::StateDb::open(&path).unwrap()), path)
     }
 

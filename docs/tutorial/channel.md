@@ -21,7 +21,7 @@ At the link layer, multiple transports to the same peer (e.g., TCP and WebRTC) c
 
 ## Reliability over circuits
 
-Circuit connections use the same `Channel` sequencing, acknowledgements, deduplication, and retransmission machinery as tunnel channels. A circuit is a datagram carrier: its crypto handles authenticity, nonce uniqueness, and replay protection, not delivery or ordering. Links carry opaque cells over whichever transport is available and do not track end-to-end acknowledgements.
+Circuit connections use the `Channel` sequencing, acknowledgements, deduplication, and retransmission machinery. A circuit is a datagram carrier: its crypto handles authenticity, nonce uniqueness, and replay protection, not delivery or ordering. Links carry opaque cells over whichever transport is available and do not track end-to-end acknowledgements.
 
 Each reliable channel retains its unacknowledged packets within a bounded sending window. An acknowledgement includes a cumulative sequence position and selective acknowledgements for out-of-order packets. If an acknowledgement is lost, a duplicate packet is acknowledged again without being delivered twice. Retransmissions keep their channel sequence number but are encrypted as new circuit cells with fresh crypto nonces.
 

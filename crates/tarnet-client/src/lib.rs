@@ -34,42 +34,14 @@ use tarnet_api::types::{
     ContentHandle, DhtId, IdentityScheme, KemAlgo, PeerId, PrivacyLevel, ServiceId, SigningAlgo,
 };
 
+/// How long an ordinary request waits for the daemon's reply.
+const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// A connect can spend minutes resolving and authenticating on a slow link.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Per-connection data channel: conn_id -> sender.
 type ConnDataMap = Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>;
-
-/// Fallback for when the daemon can't return status (old daemon, connection error).
-fn default_node_status() -> tarnet_api::types::NodeStatus {
-    tarnet_api::types::NodeStatus {
-        peer_id: PeerId([0; 32]),
-        uptime_secs: 0,
-        peers: Vec::new(),
-        routes: Vec::new(),
-        dht: tarnet_api::types::DhtStatus {
-            stored_keys: 0,
-            stored_records: 0,
-            local_watches: 0,
-            remote_watches: 0,
-            nse: 0,
-        },
-        circuits: tarnet_api::types::CircuitStatus {
-            relay_forwards: 0,
-            relay_endpoints: 0,
-            outbound_circuits: 0,
-            rendezvous_points: 0,
-            intro_points: 0,
-        },
-        traffic: tarnet_api::types::TrafficStatus {
-            bytes_up: Default::default(),
-            bytes_down: Default::default(),
-            packets_up: Default::default(),
-            packets_down: Default::default(),
-            cells_relayed: Default::default(),
-        },
-    }
-}
 
 /// IPC client that implements ServiceApi by talking to tarnetd over a Unix socket.
 pub struct IpcServiceApi {
@@ -189,8 +161,7 @@ impl IpcServiceApi {
 
     /// Send a request and wait for the response (30s timeout).
     async fn request(&self, method: u16, payload: &[u8]) -> ApiResult<(u8, Vec<u8>)> {
-        self.request_with_timeout(method, payload, std::time::Duration::from_secs(30))
-            .await
+        self.request_with_timeout(method, payload, DEFAULT_TIMEOUT).await
     }
 
     /// Send a request and wait for the response with a custom timeout.
@@ -292,8 +263,74 @@ impl IpcServiceApi {
 
     /// Ask the daemon to reload its configuration.
     pub async fn reload(&self) -> ApiResult<()> {
-        let (status, resp) = self.request(METHOD_RELOAD, &[]).await?;
-        Self::check_status(status, &resp)
+        self.call_raw(METHOD_RELOAD, &[], DEFAULT_TIMEOUT).await?;
+        Ok(())
+    }
+
+    /// Send a raw payload and return the response payload of an OK reply.
+    /// A not-found or error status becomes the matching `ApiError`.
+    async fn call_raw(
+        &self,
+        method: u16,
+        payload: &[u8],
+        timeout: std::time::Duration,
+    ) -> ApiResult<Vec<u8>> {
+        let (status, resp) = self.request_with_timeout(method, payload, timeout).await?;
+        Self::check_status(status, &resp)?;
+        Ok(resp)
+    }
+
+    /// Encode `req`, call `method`, decode the reply.
+    async fn call<Q: serde::Serialize + ?Sized, R: serde::de::DeserializeOwned>(
+        &self,
+        method: u16,
+        req: &Q,
+    ) -> ApiResult<R> {
+        self.call_with_timeout(method, req, DEFAULT_TIMEOUT).await
+    }
+
+    async fn call_with_timeout<Q: serde::Serialize + ?Sized, R: serde::de::DeserializeOwned>(
+        &self,
+        method: u16,
+        req: &Q,
+        timeout: std::time::Duration,
+    ) -> ApiResult<R> {
+        decode_payload(&self.call_raw(method, &encode_payload(req), timeout).await?)
+    }
+
+    /// Like `call`, for a reply with no payload to decode.
+    async fn call_unit<Q: serde::Serialize + ?Sized>(&self, method: u16, req: &Q) -> ApiResult<()> {
+        self.call_raw(method, &encode_payload(req), DEFAULT_TIMEOUT).await?;
+        Ok(())
+    }
+
+    /// Call a method that takes no request payload and decode the reply.
+    async fn query<R: serde::de::DeserializeOwned>(&self, method: u16) -> ApiResult<R> {
+        decode_payload(&self.call_raw(method, &[], DEFAULT_TIMEOUT).await?)
+    }
+
+    /// A lookup that waits `wait_secs` on the daemon: any failure (transport,
+    /// status, decode) reads as "nothing found".
+    async fn call_or_none<Q: serde::Serialize + ?Sized, R: serde::de::DeserializeOwned>(
+        &self,
+        method: u16,
+        req: &Q,
+        wait_secs: u32,
+    ) -> Option<R> {
+        let timeout = std::time::Duration::from_secs(wait_secs as u64 + 5);
+        self.call_with_timeout(method, req, timeout).await.ok()
+    }
+
+    /// Call a method that answers with a `ConnectResp` and wrap it as a `Connection`.
+    async fn open_connection<Q: serde::Serialize + ?Sized>(
+        &self,
+        method: u16,
+        req: &Q,
+        timeout: std::time::Duration,
+    ) -> ApiResult<Connection> {
+        let r: ConnectResp = self.call_with_timeout(method, req, timeout).await?;
+        self.make_ipc_connection(r.conn_id, r.remote_service_id, r.mode, r.port)
+            .await
     }
 
     fn check_status(status: u8, payload: &[u8]) -> ApiResult<()> {
@@ -319,11 +356,9 @@ impl ServiceApi for IpcServiceApi {
     }
 
     async fn default_service_id(&self) -> ServiceId {
-        match self.request(METHOD_DEFAULT_SERVICE_ID, &[]).await {
-            Ok((STATUS_OK, payload)) => {
-                decode_payload::<ServiceId>(&payload).unwrap_or(ServiceId::LOCAL)
-            }
-            _ => {
+        match self.query(METHOD_DEFAULT_SERVICE_ID).await {
+            Ok(sid) => sid,
+            Err(_) => {
                 log::error!("Failed to get default ServiceId from daemon");
                 ServiceId::LOCAL
             }
@@ -331,10 +366,7 @@ impl ServiceApi for IpcServiceApi {
     }
 
     async fn resolve_identity(&self, label_or_sid: &str) -> ApiResult<ServiceId> {
-        let payload = encode_payload(&label_or_sid.to_string());
-        let (status, resp) = self.request(METHOD_RESOLVE_IDENTITY, &payload).await?;
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
+        self.call(METHOD_RESOLVE_IDENTITY, &label_or_sid.to_string()).await
     }
 
     // ── Circuit connections ──
@@ -345,12 +377,12 @@ impl ServiceApi for IpcServiceApi {
         mode: PortMode,
         port: &str,
     ) -> ApiResult<Connection> {
-        let payload = encode_payload(&(service_id, mode, port.to_string()));
-        let (status, resp) = self.request_with_timeout(METHOD_CONNECT, &payload, CONNECT_TIMEOUT).await?;
-        Self::check_status(status, &resp)?;
-        let r: ConnectResp = decode_payload(&resp)?;
-        self.make_ipc_connection(r.conn_id, r.remote_service_id, r.mode, r.port)
-            .await
+        self.open_connection(
+            METHOD_CONNECT,
+            &(service_id, mode, port.to_string()),
+            CONNECT_TIMEOUT,
+        )
+        .await
     }
 
     async fn listen(
@@ -360,39 +392,30 @@ impl ServiceApi for IpcServiceApi {
         port: &str,
         options: ListenerOptions,
     ) -> ApiResult<Listener> {
-        let payload = encode_payload(&ListenReq {
+        let req = ListenReq {
             service_id,
             mode,
             port: port.to_string(),
             options,
-        });
-        let (status, resp) = self.request(METHOD_LISTEN, &payload).await?;
-        Self::check_status(status, &resp)?;
-        Ok(decode_payload::<ListenResp>(&resp)?.listener)
+        };
+        Ok(self.call::<_, ListenResp>(METHOD_LISTEN, &req).await?.listener)
     }
 
     async fn accept(&self, listener: &Listener) -> ApiResult<Connection> {
         // Accept blocks until a connection arrives — use a very long timeout
         // so we don't time out waiting for incoming connections.
-        let (status, resp) = self
-            .request_with_timeout(
-                METHOD_ACCEPT,
-                &encode_payload(&AcceptReq {
-                    listener_id: listener.id,
-                }),
-                std::time::Duration::from_secs(3600),
-            )
-            .await?;
-        Self::check_status(status, &resp)?;
-        let r: ConnectResp = decode_payload(&resp)?;
-        self.make_ipc_connection(r.conn_id, r.remote_service_id, r.mode, r.port)
-            .await
+        self.open_connection(
+            METHOD_ACCEPT,
+            &AcceptReq {
+                listener_id: listener.id,
+            },
+            std::time::Duration::from_secs(3600),
+        )
+        .await
     }
 
     async fn close_listener(&self, listener: &Listener) -> ApiResult<()> {
-        let payload = encode_payload(&listener.id);
-        let (status, resp) = self.request(METHOD_LISTENER_CLOSE, &payload).await?;
-        Self::check_status(status, &resp)
+        self.call_unit(METHOD_LISTENER_CLOSE, &listener.id).await
     }
 
     async fn listen_hidden(
@@ -403,38 +426,27 @@ impl ServiceApi for IpcServiceApi {
         num_intro_points: usize,
         options: ListenerOptions,
     ) -> ApiResult<Listener> {
-        let payload = encode_payload(&ListenHiddenReq {
+        let req = ListenHiddenReq {
             service_id,
             mode,
             port: port.to_string(),
             num_intro_points: num_intro_points as u16,
             options,
-        });
-        let (status, resp) = self.request(METHOD_LISTEN_HIDDEN, &payload).await?;
-        Self::check_status(status, &resp)?;
-        Ok(decode_payload::<ListenResp>(&resp)?.listener)
+        };
+        Ok(self.call::<_, ListenResp>(METHOD_LISTEN_HIDDEN, &req).await?.listener)
     }
 
     // ── DHT: content-addressed ──
 
     async fn dht_put(&self, value: &[u8]) -> ApiResult<ContentHandle> {
-        let payload = encode_payload(&serde_bytes::ByteBuf::from(value.to_vec()));
-        let (status, resp) = self.request(METHOD_DHT_PUT_CONTENT, &payload).await?;
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
+        self.call(METHOD_DHT_PUT_CONTENT, &serde_bytes::ByteBuf::from(value.to_vec()))
+            .await
     }
 
     async fn dht_get(&self, key: &ContentHandle, timeout_secs: u32) -> Option<Vec<u8>> {
-        let payload = encode_payload(&(*key, timeout_secs));
-        let timeout = std::time::Duration::from_secs(timeout_secs as u64 + 5);
-        let (status, resp) = self
-            .request_with_timeout(METHOD_DHT_GET_CONTENT, &payload, timeout)
-            .await
-            .ok()?;
-        if status == STATUS_NOT_FOUND || status != STATUS_OK {
-            return None;
-        }
-        let data: serde_bytes::ByteBuf = decode_payload(&resp).ok()?;
+        let data: serde_bytes::ByteBuf = self
+            .call_or_none(METHOD_DHT_GET_CONTENT, &(*key, timeout_secs), timeout_secs)
+            .await?;
         Some(data.into_vec())
     }
 
@@ -445,10 +457,7 @@ impl ServiceApi for IpcServiceApi {
             ttl_secs,
             value: value.to_vec(),
         };
-        let payload = encode_payload(&req);
-        let (status, resp) = self.request(METHOD_DHT_PUT_SIGNED, &payload).await?;
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
+        self.call(METHOD_DHT_PUT_SIGNED, &req).await
     }
 
     async fn dht_put_signed_as(&self, identity: ServiceId, value: &[u8], ttl_secs: u32) -> ApiResult<ContentHandle> {
@@ -457,9 +466,7 @@ impl ServiceApi for IpcServiceApi {
             ttl_secs,
             value: value.to_vec(),
         };
-        let (status, resp) = self.request(METHOD_DHT_PUT_SIGNED_AS, &encode_payload(&req)).await?;
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
+        self.call(METHOD_DHT_PUT_SIGNED_AS, &req).await
     }
 
     async fn connect_as(
@@ -478,13 +485,7 @@ impl ServiceApi for IpcServiceApi {
             port: port.to_string(),
             source,
         };
-        let (status, resp) = self
-            .request_with_timeout(METHOD_CONNECT_AS, &encode_payload(&req), CONNECT_TIMEOUT)
-            .await?;
-        Self::check_status(status, &resp)?;
-        let r: ConnectResp = decode_payload(&resp)?;
-        self.make_ipc_connection(r.conn_id, r.remote_service_id, r.mode, r.port)
-            .await
+        self.open_connection(METHOD_CONNECT_AS, &req, CONNECT_TIMEOUT).await
     }
 
     async fn identity_sign(
@@ -498,9 +499,7 @@ impl ServiceApi for IpcServiceApi {
             context: context.to_vec(),
             msg: msg.to_vec(),
         };
-        let (status, resp) = self.request(METHOD_IDENTITY_SIGN, &encode_payload(&req)).await?;
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
+        self.call(METHOD_IDENTITY_SIGN, &req).await
     }
 
     async fn identity_verify(
@@ -516,28 +515,21 @@ impl ServiceApi for IpcServiceApi {
             msg: msg.to_vec(),
             signature: signature.clone(),
         };
-        let (status, resp) = self.request(METHOD_IDENTITY_VERIFY, &encode_payload(&req)).await?;
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
+        self.call(METHOD_IDENTITY_VERIFY, &req).await
     }
 
     async fn identity_certificate(&self, identity: ServiceId, cert_id: [u8; 32]) -> ApiResult<Option<Vec<u8>>> {
         let req = IdentityCertificateReq { identity, cert_id };
-        let (status, resp) = self.request(METHOD_IDENTITY_CERTIFICATE, &encode_payload(&req)).await?;
-        if status == STATUS_NOT_FOUND {
-            return Ok(None);
+        match self.call::<_, serde_bytes::ByteBuf>(METHOD_IDENTITY_CERTIFICATE, &req).await {
+            Ok(bytes) => Ok(Some(bytes.into_vec())),
+            Err(ApiError::NotFound) => Ok(None),
+            Err(e) => Err(e),
         }
-        Self::check_status(status, &resp)?;
-        let bytes: serde_bytes::ByteBuf = decode_payload(&resp)?;
-        Ok(Some(bytes.into_vec()))
     }
 
     async fn import_certificate(&self, certificate: &[u8]) -> ApiResult<ServiceId> {
-        let (status, resp) = self
-            .request(METHOD_IMPORT_CERTIFICATE, &encode_payload(&serde_bytes::Bytes::new(certificate)))
-            .await?;
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
+        self.call(METHOD_IMPORT_CERTIFICATE, serde_bytes::Bytes::new(certificate))
+            .await
     }
 
     async fn identity_kem_decap(
@@ -555,49 +547,29 @@ impl ServiceApi for IpcServiceApi {
             context: context.to_vec(),
             ciphertext: ciphertext.to_vec(),
         };
-        let (status, resp) = self.request(METHOD_IDENTITY_KEM_DECAP, &encode_payload(&req)).await?;
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
+        self.call(METHOD_IDENTITY_KEM_DECAP, &req).await
     }
 
     async fn identity_kem_pubkey(&self, identity: ServiceId, kem: tarnet_api::types::KemAlgo) -> ApiResult<Vec<u8>> {
         let req = IdentityKemPubkeyReq { identity, kem: kem.as_u8() };
-        let (status, resp) = self.request(METHOD_IDENTITY_KEM_PUBKEY, &encode_payload(&req)).await?;
-        Self::check_status(status, &resp)?;
-        let pk: serde_bytes::ByteBuf = decode_payload(&resp)?;
+        let pk: serde_bytes::ByteBuf = self.call(METHOD_IDENTITY_KEM_PUBKEY, &req).await?;
         Ok(pk.into_vec())
     }
 
     async fn create_ephemeral_identity(&self, options: tarnet_api::service::EphemeralOptions) -> ApiResult<ServiceId> {
-        let (status, resp) = self
-            .request_with_timeout(METHOD_CREATE_EPHEMERAL, &encode_payload(&options), std::time::Duration::from_secs(30))
-            .await?;
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
+        self.call_with_timeout(METHOD_CREATE_EPHEMERAL, &options, std::time::Duration::from_secs(30))
+            .await
     }
 
     async fn drop_ephemeral_identity(&self, identity: ServiceId) -> ApiResult<()> {
-        let (status, resp) = self.request(METHOD_DROP_EPHEMERAL, &encode_payload(&identity)).await?;
-        Self::check_status(status, &resp)
+        self.call_unit(METHOD_DROP_EPHEMERAL, &identity).await
     }
 
     async fn dht_get_signed(&self, key: &ContentHandle, timeout_secs: u32) -> Vec<DhtEntry> {
-        let payload = encode_payload(&(*key, timeout_secs));
-        let timeout = std::time::Duration::from_secs(timeout_secs as u64 + 5);
-        let (status, resp) = match self
-            .request_with_timeout(METHOD_DHT_GET_SIGNED, &payload, timeout)
+        let entries: Vec<SignedContentEntry> = self
+            .call_or_none(METHOD_DHT_GET_SIGNED, &(*key, timeout_secs), timeout_secs)
             .await
-        {
-            Ok(r) => r,
-            Err(_) => return Vec::new(),
-        };
-        if status != STATUS_OK {
-            return Vec::new();
-        }
-        let entries: Vec<SignedContentEntry> = match decode_payload(&resp) {
-            Ok(v) => v,
-            Err(_) => return Vec::new(),
-        };
+            .unwrap_or_default();
         entries
             .into_iter()
             .map(|e| DhtEntry {
@@ -610,71 +582,39 @@ impl ServiceApi for IpcServiceApi {
     // ── DHT: hello records ──
 
     async fn lookup_hello(&self, peer_id: &PeerId, timeout_secs: u32) -> Option<HelloInfo> {
-        let payload = encode_payload(&(*peer_id, timeout_secs));
-        let timeout = std::time::Duration::from_secs(timeout_secs as u64 + 5);
-        let (status, resp) = self
-            .request_with_timeout(METHOD_LOOKUP_HELLO, &payload, timeout)
+        self.call_or_none(METHOD_LOOKUP_HELLO, &(*peer_id, timeout_secs), timeout_secs)
             .await
-            .ok()?;
-        if status != STATUS_OK {
-            return None;
-        }
-        decode_payload(&resp).ok()
     }
 
     // ── DHT: watches ──
 
     async fn dht_watch(&self, key: &DhtId, expiration_secs: u32) {
-        let payload = encode_payload(&(*key, expiration_secs));
-        let _ = self.request(METHOD_DHT_WATCH, &payload).await;
+        let _ = self.call_unit(METHOD_DHT_WATCH, &(*key, expiration_secs)).await;
     }
 
     async fn dht_unwatch(&self, key: &DhtId) {
-        let payload = encode_payload(key);
-        let _ = self.request(METHOD_DHT_UNWATCH, &payload).await;
+        let _ = self.call_unit(METHOD_DHT_UNWATCH, key).await;
     }
 
     // ── Status ──
 
     async fn connected_peers(&self) -> Vec<PeerId> {
-        let (status, resp) = match self.request(METHOD_CONNECTED_PEERS, &[]).await {
-            Ok(r) => r,
-            Err(_) => return Vec::new(),
-        };
-        if status != STATUS_OK {
-            return Vec::new();
-        }
-        decode_payload(&resp).unwrap_or_default()
+        self.query(METHOD_CONNECTED_PEERS).await.unwrap_or_default()
     }
 
     async fn routing_entries(&self) -> Vec<(PeerId, PeerId, u32)> {
-        let (status, resp) = match self.request(METHOD_ROUTING_ENTRIES, &[]).await {
-            Ok(r) => r,
-            Err(_) => return Vec::new(),
-        };
-        if status != STATUS_OK {
-            return Vec::new();
-        }
-        decode_payload(&resp).unwrap_or_default()
+        self.query(METHOD_ROUTING_ENTRIES).await.unwrap_or_default()
     }
 
     async fn node_status(&self) -> tarnet_api::types::NodeStatus {
-        let (status, resp) = match self.request(METHOD_NODE_STATUS, &[]).await {
-            Ok(r) => r,
-            Err(_) => return default_node_status(),
-        };
-        if status != STATUS_OK {
-            return default_node_status();
-        }
-        decode_payload(&resp).unwrap_or_else(|_| default_node_status())
+        self.query(METHOD_NODE_STATUS).await.unwrap_or_default()
     }
 
     // ── Event stream ──
 
     async fn subscribe_events(&self) -> ApiResult<mpsc::Receiver<NodeEvent>> {
         // The daemon sends raw overlay events only to clients that ask.
-        let (status, resp) = self.request(METHOD_SUBSCRIBE_RAW, &[]).await?;
-        Self::check_status(status, &resp)?;
+        self.call_raw(METHOD_SUBSCRIBE_RAW, &[], DEFAULT_TIMEOUT).await?;
         let mut rx = self.event_tx.subscribe();
         let (tx, out_rx) = mpsc::channel(256);
         tokio::spawn(async move {
@@ -696,30 +636,20 @@ impl ServiceApi for IpcServiceApi {
         records: Vec<TnsRecord>,
     ) -> ApiResult<()> {
         let id_str: Option<String> = identity.map(|s| s.to_string());
-        let payload = encode_payload(&(id_str, label.to_string(), records));
-        let (status, resp) = self.request(METHOD_TNS_PUBLISH, &payload).await?;
-        Self::check_status(status, &resp)
+        self.call_unit(METHOD_TNS_PUBLISH, &(id_str, label.to_string(), records))
+            .await
     }
 
     async fn tns_resolve(&self, zone: ServiceId, name: &str) -> ApiResult<TnsResolution> {
-        let payload = encode_payload(&(zone, name.to_string()));
-        let (status, resp) = self.request(METHOD_TNS_RESOLVE, &payload).await?;
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
+        self.call(METHOD_TNS_RESOLVE, &(zone, name.to_string())).await
     }
 
     async fn tns_lookup_label(&self, zone: ServiceId, name: &str) -> ApiResult<Vec<TnsRecord>> {
-        let payload = encode_payload(&(zone, name.to_string()));
-        let (status, resp) = self.request(METHOD_TNS_LOOKUP_LABEL, &payload).await?;
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
+        self.call(METHOD_TNS_LOOKUP_LABEL, &(zone, name.to_string())).await
     }
 
     async fn tns_resolve_name(&self, name: &str) -> ApiResult<TnsResolution> {
-        let payload = encode_payload(&name.to_string());
-        let (status, resp) = self.request(METHOD_TNS_RESOLVE_NAME, &payload).await?;
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
+        self.call(METHOD_TNS_RESOLVE_NAME, &name.to_string()).await
     }
 
     async fn tns_set_label(
@@ -730,9 +660,8 @@ impl ServiceApi for IpcServiceApi {
         publish: bool,
     ) -> ApiResult<()> {
         let id_str: Option<String> = identity.map(|s| s.to_string());
-        let payload = encode_payload(&(id_str, label.to_string(), records, publish));
-        let (status, resp) = self.request(METHOD_TNS_SET_LABEL, &payload).await?;
-        Self::check_status(status, &resp)
+        self.call_unit(METHOD_TNS_SET_LABEL, &(id_str, label.to_string(), records, publish))
+            .await
     }
 
     async fn tns_get_label(
@@ -741,20 +670,17 @@ impl ServiceApi for IpcServiceApi {
         label: &str,
     ) -> ApiResult<Option<(Vec<TnsRecord>, bool)>> {
         let id_str: Option<String> = identity.map(|s| s.to_string());
-        let payload = encode_payload(&(id_str, label.to_string()));
-        let (status, resp) = self.request(METHOD_TNS_GET_LABEL, &payload).await?;
-        if status == STATUS_NOT_FOUND {
-            return Ok(None);
+        match self.call(METHOD_TNS_GET_LABEL, &(id_str, label.to_string())).await {
+            Ok(found) => Ok(found),
+            Err(ApiError::NotFound) => Ok(None),
+            Err(e) => Err(e),
         }
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
     }
 
     async fn tns_remove_label(&self, identity: Option<&str>, label: &str) -> ApiResult<()> {
         let id_str: Option<String> = identity.map(|s| s.to_string());
-        let payload = encode_payload(&(id_str, label.to_string()));
-        let (status, resp) = self.request(METHOD_TNS_REMOVE_LABEL, &payload).await?;
-        Self::check_status(status, &resp)
+        self.call_unit(METHOD_TNS_REMOVE_LABEL, &(id_str, label.to_string()))
+            .await
     }
 
     async fn tns_list_labels(
@@ -762,10 +688,7 @@ impl ServiceApi for IpcServiceApi {
         identity: Option<&str>,
     ) -> ApiResult<Vec<(String, Vec<TnsRecord>, bool)>> {
         let id_str: Option<String> = identity.map(|s| s.to_string());
-        let payload = encode_payload(&id_str);
-        let (status, resp) = self.request(METHOD_TNS_LIST_LABELS, &payload).await?;
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
+        self.call(METHOD_TNS_LIST_LABELS, &id_str).await
     }
 
     // ── Identity management ──
@@ -777,10 +700,11 @@ impl ServiceApi for IpcServiceApi {
         outbound_hops: u8,
         scheme: IdentityScheme,
     ) -> ApiResult<ServiceId> {
-        let payload = encode_payload(&(label.to_string(), privacy, outbound_hops, scheme as u8));
-        let (status, resp) = self.request(METHOD_CREATE_IDENTITY, &payload).await?;
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
+        self.call(
+            METHOD_CREATE_IDENTITY,
+            &(label.to_string(), privacy, outbound_hops, scheme as u8),
+        )
+        .await
     }
 
     async fn create_identity_with_keys(
@@ -791,10 +715,11 @@ impl ServiceApi for IpcServiceApi {
         roots: &[u32],
         signing: &[u32],
     ) -> ApiResult<ServiceId> {
-        let payload = encode_payload(&(label.to_string(), privacy, outbound_hops, roots.to_vec(), signing.to_vec()));
-        let (status, resp) = self.request(METHOD_CREATE_IDENTITY_WITH_KEYS, &payload).await?;
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
+        self.call(
+            METHOD_CREATE_IDENTITY_WITH_KEYS,
+            &(label.to_string(), privacy, outbound_hops, roots.to_vec(), signing.to_vec()),
+        )
+        .await
     }
 
     async fn list_identities(
@@ -810,9 +735,7 @@ impl ServiceApi for IpcServiceApi {
             Vec<KemAlgo>,
         )>,
     > {
-        let (status, resp) = self.request(METHOD_LIST_IDENTITIES, &[]).await?;
-        Self::check_status(status, &resp)?;
-        let entries: Vec<IdentityEntry> = decode_payload(&resp)?;
+        let entries: Vec<IdentityEntry> = self.query(METHOD_LIST_IDENTITIES).await?;
         // An entry naming an id this client doesn't know is left out.
         Ok(entries
             .into_iter()
@@ -831,10 +754,7 @@ impl ServiceApi for IpcServiceApi {
     }
 
     async fn delete_identity(&self, label: &str) -> ApiResult<()> {
-        let payload = encode_payload(&label.to_string());
-        let (status, resp) = self.request(METHOD_DELETE_IDENTITY, &payload).await?;
-        Self::check_status(status, &resp)?;
-        Ok(())
+        self.call_unit(METHOD_DELETE_IDENTITY, &label.to_string()).await
     }
 
     async fn update_identity(
@@ -843,18 +763,14 @@ impl ServiceApi for IpcServiceApi {
         privacy: PrivacyLevel,
         outbound_hops: u8,
     ) -> ApiResult<(PrivacyLevel, u8)> {
-        let payload = encode_payload(&(label.to_string(), privacy, outbound_hops));
-        let (status, resp) = self.request(METHOD_UPDATE_IDENTITY, &payload).await?;
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
+        self.call(METHOD_UPDATE_IDENTITY, &(label.to_string(), privacy, outbound_hops))
+            .await
     }
 
     // ── Daemon info ──
 
     async fn socks_addr(&self) -> ApiResult<Vec<std::net::SocketAddr>> {
-        let (status, resp) = self.request(METHOD_SOCKS_ADDR, &[]).await?;
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
+        self.query(METHOD_SOCKS_ADDR).await
     }
 
     // ── Unified connect ──
@@ -875,22 +791,16 @@ impl ServiceApi for IpcServiceApi {
             port: port.to_string(),
             source,
         };
-        let (status, resp) = self
-            .request_with_timeout(METHOD_CONNECT_TO_AS, &encode_payload(&req), CONNECT_TIMEOUT)
-            .await?;
-        Self::check_status(status, &resp)?;
-        let r: ConnectResp = decode_payload(&resp)?;
-        self.make_ipc_connection(r.conn_id, r.remote_service_id, r.mode, r.port)
-            .await
+        self.open_connection(METHOD_CONNECT_TO_AS, &req, CONNECT_TIMEOUT).await
     }
 
     async fn connect_to(&self, target: &str, mode: PortMode, port: &str) -> ApiResult<Connection> {
-        let payload = encode_payload(&(target.to_string(), mode, port.to_string()));
-        let (status, resp) = self.request_with_timeout(METHOD_CONNECT_TO, &payload, CONNECT_TIMEOUT).await?;
-        Self::check_status(status, &resp)?;
-        let r: ConnectResp = decode_payload(&resp)?;
-        self.make_ipc_connection(r.conn_id, r.remote_service_id, r.mode, r.port)
-            .await
+        self.open_connection(
+            METHOD_CONNECT_TO,
+            &(target.to_string(), mode, port.to_string()),
+            CONNECT_TIMEOUT,
+        )
+        .await
     }
 
     // ── Low-level overlay/tunnel ──
@@ -900,16 +810,11 @@ impl ServiceApi for IpcServiceApi {
             dest: *dest,
             data: data.to_vec(),
         };
-        let payload = encode_payload(&req);
-        let (status, resp) = self.request(METHOD_SEND_DATA, &payload).await?;
-        Self::check_status(status, &resp)
+        self.call_unit(METHOD_SEND_DATA, &req).await
     }
 
     async fn create_tunnel(&self, dest: PeerId) -> ApiResult<PeerId> {
-        let payload = encode_payload(&dest);
-        let (status, resp) = self.request(METHOD_CREATE_TUNNEL, &payload).await?;
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
+        self.call(METHOD_CREATE_TUNNEL, &dest).await
     }
 
     async fn send_tunnel_data(&self, dest: &PeerId, data: &[u8]) -> ApiResult<()> {
@@ -917,30 +822,21 @@ impl ServiceApi for IpcServiceApi {
             dest: *dest,
             data: data.to_vec(),
         };
-        let payload = encode_payload(&req);
-        let (status, resp) = self.request(METHOD_SEND_TUNNEL_DATA, &payload).await?;
-        Self::check_status(status, &resp)
+        self.call_unit(METHOD_SEND_TUNNEL_DATA, &req).await
     }
 
     // ── Resource pools ──
 
     async fn pool_join(&self, name: &str, kind: PoolKind) -> ApiResult<ServiceId> {
-        let payload = encode_payload(&(name.to_string(), kind));
-        let (status, resp) = self.request(METHOD_POOL_JOIN, &payload).await?;
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
+        self.call(METHOD_POOL_JOIN, &(name.to_string(), kind)).await
     }
 
     async fn pool_leave(&self, name: &str) -> ApiResult<()> {
-        let payload = encode_payload(&name.to_string());
-        let (status, resp) = self.request(METHOD_POOL_LEAVE, &payload).await?;
-        Self::check_status(status, &resp)
+        self.call_unit(METHOD_POOL_LEAVE, &name.to_string()).await
     }
 
     async fn pool_list(&self) -> ApiResult<Vec<(String, ServiceId)>> {
-        let (status, resp) = self.request(METHOD_POOL_LIST, &[]).await?;
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
+        self.query(METHOD_POOL_LIST).await
     }
 
     async fn pool_register(
@@ -952,22 +848,15 @@ impl ServiceApi for IpcServiceApi {
         opts: PoolRegisterOptions,
     ) -> ApiResult<PoolClaim> {
         let id_str: Option<String> = identity.map(|s| s.to_string());
-        let payload = encode_payload(&(
-            pool.to_string(),
-            service.to_string(),
-            id_str,
-            port.to_string(),
-            opts,
-        ));
-        let (status, resp) = self.request(METHOD_POOL_REGISTER, &payload).await?;
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
+        self.call(
+            METHOD_POOL_REGISTER,
+            &(pool.to_string(), service.to_string(), id_str, port.to_string(), opts),
+        )
+        .await
     }
 
     async fn pool_withdraw(&self, claim: PoolClaim) -> ApiResult<()> {
-        let payload = encode_payload(&claim);
-        let (status, resp) = self.request(METHOD_POOL_WITHDRAW, &payload).await?;
-        Self::check_status(status, &resp)
+        self.call_unit(METHOD_POOL_WITHDRAW, &claim).await
     }
 
     async fn pool_resolve(
@@ -976,17 +865,15 @@ impl ServiceApi for IpcServiceApi {
         service: &str,
         timeout_secs: u32,
     ) -> ApiResult<Vec<PoolEndpoint>> {
-        let payload = encode_payload(&(pool.to_string(), service.to_string(), timeout_secs));
-        let (status, resp) = self.request(METHOD_POOL_RESOLVE, &payload).await?;
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
+        self.call(
+            METHOD_POOL_RESOLVE,
+            &(pool.to_string(), service.to_string(), timeout_secs),
+        )
+        .await
     }
 
     async fn pool_catalog(&self, pool: &str, timeout_secs: u32) -> ApiResult<Vec<String>> {
-        let payload = encode_payload(&(pool.to_string(), timeout_secs));
-        let (status, resp) = self.request(METHOD_POOL_CATALOG, &payload).await?;
-        Self::check_status(status, &resp)?;
-        decode_payload(&resp)
+        self.call(METHOD_POOL_CATALOG, &(pool.to_string(), timeout_secs)).await
     }
 }
 

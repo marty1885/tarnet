@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::sync::Mutex as StdMutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -69,7 +69,7 @@ impl PersistedRecord {
             sequence: record.sequence,
             signer: *record.signer.as_bytes(),
             ttl_secs,
-            expires_at_unix: unix_now_secs().saturating_add(ttl_secs),
+            expires_at_unix: crate::dht::unix_secs().saturating_add(ttl_secs),
             source: match source {
                 RecordSource::Local => None,
                 RecordSource::Peer(p) => Some(*p.as_bytes()),
@@ -88,7 +88,7 @@ impl PersistedRecord {
     /// downtime is unknown and the record is dropped; it never gets more than
     /// the TTL it had when written.
     pub fn into_stored(self) -> Option<(DhtRecord, RecordSource)> {
-        let now = unix_now_secs();
+        let now = crate::dht::unix_secs();
         let written = self.expires_at_unix.saturating_sub(self.ttl_secs);
         if now < written || self.expires_at_unix <= now {
             return None;
@@ -168,9 +168,9 @@ pub struct StateDb {
 // We protect it with std::sync::Mutex, so StateDb is Send + Sync.
 unsafe impl Sync for StateDb {}
 
-/// Layout version stored in `PRAGMA user_version` (1 = wire v13). A later
-/// layout raises it and migrates up from each older one; this release
-/// refuses a database with a higher one.
+/// Layout version stored in `PRAGMA user_version` (1 = wire v13; wire v12
+/// databases are 0 and are upgraded on open). A later layout raises it and
+/// migrates up from each older one; this release refuses a higher one.
 const SCHEMA_VERSION: u32 = 1;
 
 /// Replaced certificates kept per identity for republishing.
@@ -199,8 +199,7 @@ impl StateDb {
         }
         conn.busy_timeout(Duration::from_secs(5))
             .map_err(sqlite_err)?;
-        // A database a newer release laid out is refused before anything
-        // migrates it down (and drops what this release doesn't know).
+        // A database a newer release laid out is refused untouched.
         let version: u32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(sqlite_err)?;
@@ -272,8 +271,8 @@ impl StateDb {
              DROP TABLE IF EXISTS tns_zone_records;",
         )
         .map_err(sqlite_err)?;
+        // Upgrades a wire v12 database (user_version 0) to this layout.
         ensure_dht_records_table(&conn).map_err(sqlite_err)?;
-        // Set once the migrations above succeeded.
         conn.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(sqlite_err)?;
         // Old roots exposed every record value to their storage nodes. Never
         // reload or republish that cache after the opaque-label wire break.
@@ -293,19 +292,16 @@ impl StateDb {
         label: &str,
         retired: bool,
     ) -> Result<()> {
-        let conn = self.lock()?;
         if retired {
-            conn.execute(
+            self.exec(
                 "INSERT OR IGNORE INTO tns_tombstones(sid, label) VALUES(?1, ?2)",
                 params![sid.as_bytes().as_slice(), label],
-            )
-            .map_err(sqlite_err)?;
+            )?;
         } else {
-            conn.execute(
+            self.exec(
                 "DELETE FROM tns_tombstones WHERE sid = ?1 AND label = ?2",
                 params![sid.as_bytes().as_slice(), label],
-            )
-            .map_err(sqlite_err)?;
+            )?;
         }
         Ok(())
     }
@@ -315,17 +311,17 @@ impl StateDb {
     pub(crate) fn save_replaced_cert(&self, sid: &tarnet_api::types::ServiceId, bytes: &[u8]) -> Result<()> {
         let id = tarnet_api::cert::cert_id(bytes);
         let conn = self.lock()?;
-        conn.execute(
+        exec_on(
+            &conn,
             "INSERT OR IGNORE INTO replaced_certs(sid, cert_id, bytes) VALUES(?1, ?2, ?3)",
             params![sid.as_bytes().as_slice(), id.as_slice(), bytes],
-        )
-        .map_err(sqlite_err)?;
-        conn.execute(
+        )?;
+        exec_on(
+            &conn,
             "DELETE FROM replaced_certs WHERE sid = ?1 AND rowid NOT IN
                  (SELECT rowid FROM replaced_certs WHERE sid = ?1 ORDER BY rowid DESC LIMIT ?2)",
             params![sid.as_bytes().as_slice(), MAX_REPLACED_CERTS as i64],
-        )
-        .map_err(sqlite_err)?;
+        )?;
         Ok(())
     }
 
@@ -360,29 +356,26 @@ impl StateDb {
                 .map_err(sqlite_err)?;
             }
         }
-        tx.execute(
+        exec_on(
+            &tx,
             "DELETE FROM cert_floors WHERE sid NOT IN
                  (SELECT sid FROM cert_floors ORDER BY updated DESC LIMIT ?1)",
             params![MAX_CERT_FLOORS as i64],
-        )
-        .map_err(sqlite_err)?;
+        )?;
         tx.commit().map_err(sqlite_err)
     }
 
     /// Persisted certificate floors, most recently updated first.
     pub(crate) fn cert_floors(&self) -> Result<Vec<crate::identity::certs::FloorRow>> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare("SELECT sid, seq, cert_id, revoked_below FROM cert_floors ORDER BY updated DESC")
-            .map_err(sqlite_err)?;
-        let rows = stmt
-            .query_map([], |row| {
+        let rows = self.query_all(
+            "SELECT sid, seq, cert_id, revoked_below FROM cert_floors ORDER BY updated DESC",
+            [],
+            |row| {
                 Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?, row.get::<_, Vec<u8>>(2)?, row.get::<_, i64>(3)?))
-            })
-            .map_err(sqlite_err)?;
+            },
+        )?;
         let mut out = Vec::new();
-        for row in rows {
-            let (sid, seq, id, revoked) = row.map_err(sqlite_err)?;
+        for (sid, seq, id, revoked) in rows {
             // Skip a corrupt row rather than fail startup.
             let (Ok(sid), Ok(cert_id)) = (<[u8; 32]>::try_from(sid), <[u8; 32]>::try_from(id)) else {
                 continue;
@@ -399,26 +392,19 @@ impl StateDb {
 
     /// Certificates identity `sid` replaced, oldest first.
     pub(crate) fn replaced_certs(&self, sid: &tarnet_api::types::ServiceId) -> Result<Vec<Vec<u8>>> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare("SELECT bytes FROM replaced_certs WHERE sid = ?1 ORDER BY rowid")
-            .map_err(sqlite_err)?;
-        let rows = stmt
-            .query_map(params![sid.as_bytes().as_slice()], |row| row.get(0))
-            .map_err(sqlite_err)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sqlite_err)
+        self.query_all(
+            "SELECT bytes FROM replaced_certs WHERE sid = ?1 ORDER BY rowid",
+            params![sid.as_bytes().as_slice()],
+            |row| row.get(0),
+        )
     }
 
     pub(crate) fn tns_tombstones(&self, sid: &tarnet_api::types::ServiceId) -> Result<Vec<String>> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare("SELECT label FROM tns_tombstones WHERE sid = ?1")
-            .map_err(sqlite_err)?;
-        let rows = stmt
-            .query_map(params![sid.as_bytes().as_slice()], |row| row.get(0))
-            .map_err(sqlite_err)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sqlite_err)
+        self.query_all(
+            "SELECT label FROM tns_tombstones WHERE sid = ?1",
+            params![sid.as_bytes().as_slice()],
+            |row| row.get(0),
+        )
     }
 
     /// Delete everything filed under identity `sid`: its TNS labels and
@@ -426,18 +412,13 @@ impl StateDb {
     pub fn delete_identity_state(&self, sid: &tarnet_api::types::ServiceId) -> Result<()> {
         let key = tarnet_api::types::encode_base32(sid.as_bytes());
         let conn = self.lock()?;
-        conn.execute("DELETE FROM tns_records WHERE identity = ?1", params![key])
-            .map_err(sqlite_err)?;
-        conn.execute("DELETE FROM tns_labels WHERE identity = ?1", params![key])
-            .map_err(sqlite_err)?;
-        conn.execute("DELETE FROM tns_tombstones WHERE sid = ?1", params![sid.as_bytes().as_slice()])
-            .map_err(sqlite_err)?;
-        conn.execute("DELETE FROM replaced_certs WHERE sid = ?1", params![sid.as_bytes().as_slice()])
-            .map_err(sqlite_err)?;
+        exec_on(&conn, "DELETE FROM tns_records WHERE identity = ?1", params![key])?;
+        exec_on(&conn, "DELETE FROM tns_labels WHERE identity = ?1", params![key])?;
+        exec_on(&conn, "DELETE FROM tns_tombstones WHERE sid = ?1", params![sid.as_bytes().as_slice()])?;
+        exec_on(&conn, "DELETE FROM replaced_certs WHERE sid = ?1", params![sid.as_bytes().as_slice()])?;
         // The in-memory floor stays (it guards verification); the disk keeps
         // no trace of a deleted identity.
-        conn.execute("DELETE FROM cert_floors WHERE sid = ?1", params![sid.as_bytes().as_slice()])
-            .map_err(sqlite_err)?;
+        exec_on(&conn, "DELETE FROM cert_floors WHERE sid = ?1", params![sid.as_bytes().as_slice()])?;
         Ok(())
     }
 
@@ -458,53 +439,30 @@ impl StateDb {
         let conn = self.lock()?;
         let mut deleted = 0;
         // Labels: "" files the default identity's (it can't be deleted).
-        let label_keys: Vec<String> = conn
-            .prepare("SELECT DISTINCT identity FROM tns_labels")
-            .map_err(sqlite_err)?
-            .query_map([], |row| row.get(0))
-            .map_err(sqlite_err)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(sqlite_err)?;
+        let label_keys: Vec<String> =
+            query_rows(&conn, "SELECT DISTINCT identity FROM tns_labels", [], |row| row.get(0))?;
         for key in label_keys.iter().filter(|k| !k.is_empty() && !keys.contains(*k)) {
-            conn.execute("DELETE FROM tns_records WHERE identity = ?1", params![key])
-                .map_err(sqlite_err)?;
-            deleted += conn
-                .execute("DELETE FROM tns_labels WHERE identity = ?1", params![key])
-                .map_err(sqlite_err)?;
+            exec_on(&conn, "DELETE FROM tns_records WHERE identity = ?1", params![key])?;
+            deleted += exec_on(&conn, "DELETE FROM tns_labels WHERE identity = ?1", params![key])?;
         }
-        let tomb_sids: Vec<Vec<u8>> = conn
-            .prepare("SELECT DISTINCT sid FROM tns_tombstones")
-            .map_err(sqlite_err)?
-            .query_map([], |row| row.get(0))
-            .map_err(sqlite_err)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(sqlite_err)?;
+        let tomb_sids: Vec<Vec<u8>> =
+            query_rows(&conn, "SELECT DISTINCT sid FROM tns_tombstones", [], |row| row.get(0))?;
         for sid in tomb_sids.iter().filter(|s| <[u8; 32]>::try_from(s.as_slice()).map_or(true, |a| !sids.contains(&a))) {
-            deleted += conn
-                .execute("DELETE FROM tns_tombstones WHERE sid = ?1", params![sid])
-                .map_err(sqlite_err)?;
+            deleted += exec_on(&conn, "DELETE FROM tns_tombstones WHERE sid = ?1", params![sid])?;
         }
-        let archived_sids: Vec<Vec<u8>> = conn
-            .prepare("SELECT DISTINCT sid FROM replaced_certs")
-            .map_err(sqlite_err)?
-            .query_map([], |row| row.get(0))
-            .map_err(sqlite_err)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(sqlite_err)?;
+        let archived_sids: Vec<Vec<u8>> =
+            query_rows(&conn, "SELECT DISTINCT sid FROM replaced_certs", [], |row| row.get(0))?;
         for sid in archived_sids.iter().filter(|s| <[u8; 32]>::try_from(s.as_slice()).map_or(true, |a| !sids.contains(&a))) {
-            deleted += conn
-                .execute("DELETE FROM replaced_certs WHERE sid = ?1", params![sid])
-                .map_err(sqlite_err)?;
+            deleted += exec_on(&conn, "DELETE FROM replaced_certs WHERE sid = ?1", params![sid])?;
         }
         // Own signed records (not replicas, not unsigned content, not the
         // disposable-key TNS and pool candidates, which expire in minutes).
-        let own_rows: Vec<(Vec<u8>, Vec<u8>, i64)> = conn
-            .prepare("SELECT key, signer, record_type FROM dht_records WHERE source IS NULL")
-            .map_err(sqlite_err)?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .map_err(sqlite_err)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(sqlite_err)?;
+        let own_rows: Vec<(Vec<u8>, Vec<u8>, i64)> = query_rows(
+            &conn,
+            "SELECT key, signer, record_type FROM dht_records WHERE source IS NULL",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
         for (key, signer, record_type) in own_rows {
             let identity_bound = matches!(
                 RecordType::from_u8(record_type as u8),
@@ -512,9 +470,7 @@ impl StateDb {
             );
             let gone = <[u8; 32]>::try_from(signer.as_slice()).map_or(true, |s| !signers.contains(&s));
             if identity_bound && gone {
-                deleted += conn
-                    .execute("DELETE FROM dht_records WHERE key = ?1 AND signer = ?2", params![key, signer])
-                    .map_err(sqlite_err)?;
+                deleted += exec_on(&conn, "DELETE FROM dht_records WHERE key = ?1 AND signer = ?2", params![key, signer])?;
             }
         }
         Ok(deleted)
@@ -532,40 +488,30 @@ impl StateDb {
 
     pub fn get_metadata(&self, key: &str) -> Result<Option<u64>> {
         let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached("SELECT value FROM metadata WHERE key = ?1")
-            .map_err(sqlite_err)?;
-        stmt.query_row(params![key], |row| row.get::<_, u64>(0))
-            .optional()
-            .map_err(sqlite_err)
+        query_opt(&conn, "SELECT value FROM metadata WHERE key = ?1", params![key], |row| {
+            row.get::<_, u64>(0)
+        })
     }
 
     pub fn set_metadata(&self, key: &str, value: u64) -> Result<()> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached(
-                "INSERT INTO metadata(key, value) VALUES(?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            )
-            .map_err(sqlite_err)?;
-        stmt.execute(params![key, value]).map_err(sqlite_err)?;
+        self.exec(
+            "INSERT INTO metadata(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
         Ok(())
     }
 
     // ── Identities ──
 
     pub fn load_identities(&self) -> Result<Vec<PersistedIdentity>> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT label, identity_scheme, signing_key_material, kem_key_material,
-                        signing_algo, kem_algo, privacy_type, privacy_param,
-                        outbound_hops, is_default
-                 FROM identities ORDER BY label ASC",
-            )
-            .map_err(sqlite_err)?;
-        let rows = stmt
-            .query_map([], |row| {
+        self.query_all(
+            "SELECT label, identity_scheme, signing_key_material, kem_key_material,
+                    signing_algo, kem_algo, privacy_type, privacy_param,
+                    outbound_hops, is_default
+             FROM identities ORDER BY label ASC",
+            [],
+            |row| {
                 let privacy_type: u8 = row.get(6)?;
                 let privacy_param: u8 = row.get(7)?;
                 let privacy = match privacy_type {
@@ -592,12 +538,8 @@ impl StateDb {
                     outbound_hops: row.get(8)?,
                     is_default: row.get(9)?,
                 })
-            })
-            .map_err(sqlite_err)?;
-        let result = rows
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sqlite_err);
-        result
+            },
+        )
     }
 
     pub fn save_identity(&self, id: &PersistedIdentity) -> Result<()> {
@@ -605,47 +547,39 @@ impl StateDb {
             PrivacyLevel::Public => (0, 0),
             PrivacyLevel::Hidden { intro_points } => (1, intro_points),
         };
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached(
-                "INSERT INTO identities(label, identity_scheme, signing_key_material, kem_key_material,
-                                        signing_algo, kem_algo, privacy_type, privacy_param,
-                                        outbound_hops, is_default)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                 ON CONFLICT(label) DO UPDATE SET
-                     identity_scheme = excluded.identity_scheme,
-                     signing_key_material = excluded.signing_key_material,
-                     kem_key_material = excluded.kem_key_material,
-                     signing_algo = excluded.signing_algo,
-                     kem_algo = excluded.kem_algo,
-                     privacy_type = excluded.privacy_type,
-                     privacy_param = excluded.privacy_param,
-                     outbound_hops = excluded.outbound_hops,
-                     is_default = excluded.is_default",
-            )
-            .map_err(sqlite_err)?;
-        stmt.execute(params![
-            id.label,
-            id.scheme,
-            &id.signing_key_material,
-            &id.kem_key_material,
-            id.signing_algo,
-            id.kem_algo,
-            privacy_type,
-            privacy_param,
-            id.outbound_hops,
-            id.is_default,
-        ])
-        .map_err(sqlite_err)?;
+        self.exec(
+            "INSERT INTO identities(label, identity_scheme, signing_key_material, kem_key_material,
+                                    signing_algo, kem_algo, privacy_type, privacy_param,
+                                    outbound_hops, is_default)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(label) DO UPDATE SET
+                 identity_scheme = excluded.identity_scheme,
+                 signing_key_material = excluded.signing_key_material,
+                 kem_key_material = excluded.kem_key_material,
+                 signing_algo = excluded.signing_algo,
+                 kem_algo = excluded.kem_algo,
+                 privacy_type = excluded.privacy_type,
+                 privacy_param = excluded.privacy_param,
+                 outbound_hops = excluded.outbound_hops,
+                 is_default = excluded.is_default",
+            params![
+                id.label,
+                id.scheme,
+                &id.signing_key_material,
+                &id.kem_key_material,
+                id.signing_algo,
+                id.kem_algo,
+                privacy_type,
+                privacy_param,
+                id.outbound_hops,
+                id.is_default,
+            ],
+        )?;
         Ok(())
     }
 
     pub fn delete_identity(&self, label: &str) -> Result<()> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached("DELETE FROM identities WHERE label = ?1")
-            .map_err(sqlite_err)?;
-        stmt.execute(params![label]).map_err(sqlite_err)?;
+        self.exec("DELETE FROM identities WHERE label = ?1", params![label])?;
         Ok(())
     }
 
@@ -653,63 +587,39 @@ impl StateDb {
 
     /// Load all joined pools as (name, kind_tag, key_blob). kind_tag 0 = Closed.
     pub fn load_pools(&self) -> Result<Vec<(String, u8, Vec<u8>)>> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached("SELECT name, kind, key FROM pools")
-            .map_err(sqlite_err)?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)? as u8,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            })
-            .map_err(sqlite_err)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(sqlite_err)?);
-        }
-        Ok(out)
+        self.query_all("SELECT name, kind, key FROM pools", [], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)? as u8,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        })
     }
 
     pub fn save_pool(&self, name: &str, kind: u8, key: &[u8]) -> Result<()> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached(
-                "INSERT INTO pools(name, kind, key) VALUES(?1, ?2, ?3)
-                 ON CONFLICT(name) DO UPDATE SET kind = excluded.kind, key = excluded.key",
-            )
-            .map_err(sqlite_err)?;
-        stmt.execute(params![name, kind as i64, key])
-            .map_err(sqlite_err)?;
+        self.exec(
+            "INSERT INTO pools(name, kind, key) VALUES(?1, ?2, ?3)
+             ON CONFLICT(name) DO UPDATE SET kind = excluded.kind, key = excluded.key",
+            params![name, kind as i64, key],
+        )?;
         Ok(())
     }
 
     pub fn delete_pool(&self, name: &str) -> Result<()> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached("DELETE FROM pools WHERE name = ?1")
-            .map_err(sqlite_err)?;
-        stmt.execute(params![name]).map_err(sqlite_err)?;
+        self.exec("DELETE FROM pools WHERE name = ?1", params![name])?;
         Ok(())
     }
 
     // ── DHT Records ──
 
     pub fn load_dht_records(&self) -> Result<Vec<PersistedRecord>> {
-        let conn = self.lock()?;
-        let now = unix_now_secs();
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT key, signer, record_type, sequence, ttl_secs, expires_at_unix, source,
-                        value, signature, signer_algo, signer_pubkey, ext
-                 FROM dht_records
-                 WHERE expires_at_unix > ?1",
-            )
-            .map_err(sqlite_err)?;
-        let rows = stmt
-            .query_map(params![now], |row| {
+        self.query_all(
+            "SELECT key, signer, record_type, sequence, ttl_secs, expires_at_unix, source,
+                    value, signature, signer_algo, signer_pubkey, ext
+             FROM dht_records
+             WHERE expires_at_unix > ?1",
+            params![crate::dht::unix_secs()],
+            |row| {
                 Ok(PersistedRecord {
                     key: vec_to_array::<64>(row.get::<_, Vec<u8>>(0)?)?,
                     signer: vec_to_array::<32>(row.get::<_, Vec<u8>>(1)?)?,
@@ -727,59 +637,49 @@ impl StateDb {
                     signer_pubkey: row.get(10)?,
                     ext: row.get(11)?,
                 })
-            })
-            .map_err(sqlite_err)?;
-        let result = rows
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sqlite_err);
-        result
+            },
+        )
     }
 
     /// Write a record's row, replacing whatever its signer had at its key.
     pub fn upsert_dht_record(&self, record: &PersistedRecord) -> Result<()> {
-        let conn = self.lock()?;
-        conn.prepare_cached(
+        self.exec(
             "INSERT OR REPLACE INTO dht_records(key, signer, record_type, sequence, ttl_secs,
                                                 expires_at_unix, source, value, signature,
                                                 signer_algo, signer_pubkey, ext)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-        )
-        .map_err(sqlite_err)?
-        .execute(params![
-            &record.key[..],
-            &record.signer[..],
-            record.record_type,
-            record.sequence,
-            record.ttl_secs,
-            record.expires_at_unix,
-            record.source.as_ref().map(|p| &p[..]),
-            &record.value,
-            &record.signature,
-            record.signer_algo,
-            &record.signer_pubkey,
-            &record.ext,
-        ])
-        .map_err(sqlite_err)?;
+            params![
+                &record.key[..],
+                &record.signer[..],
+                record.record_type,
+                record.sequence,
+                record.ttl_secs,
+                record.expires_at_unix,
+                record.source.as_ref().map(|p| &p[..]),
+                &record.value,
+                &record.signature,
+                record.signer_algo,
+                &record.signer_pubkey,
+                &record.ext,
+            ],
+        )?;
         Ok(())
     }
 
     /// Delete the row of a record the store no longer holds.
     pub fn delete_dht_record(&self, key: &[u8; 64], signer: &[u8; 32]) -> Result<()> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached("DELETE FROM dht_records WHERE key = ?1 AND signer = ?2")
-            .map_err(sqlite_err)?;
-        stmt.execute(params![&key[..], &signer[..]])
-            .map_err(sqlite_err)?;
+        self.exec(
+            "DELETE FROM dht_records WHERE key = ?1 AND signer = ?2",
+            params![&key[..], &signer[..]],
+        )?;
         Ok(())
     }
 
     pub fn delete_expired_dht_records(&self) -> Result<()> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached("DELETE FROM dht_records WHERE expires_at_unix <= ?1")
-            .map_err(sqlite_err)?;
-        stmt.execute(params![unix_now_secs()]).map_err(sqlite_err)?;
+        self.exec(
+            "DELETE FROM dht_records WHERE expires_at_unix <= ?1",
+            params![crate::dht::unix_secs()],
+        )?;
         Ok(())
     }
 
@@ -795,17 +695,17 @@ impl StateDb {
         let conn = self.lock()?;
         conn.execute_batch("BEGIN").map_err(sqlite_err)?;
         let result = (|| {
-            conn.prepare_cached(
+            exec_on(
+                &conn,
                 "INSERT INTO tns_labels(identity, label, publish) VALUES(?1, ?2, ?3)
                  ON CONFLICT(identity, label) DO UPDATE SET publish = excluded.publish",
-            )
-            .map_err(sqlite_err)?
-            .execute(params![identity, label, publish as i32])
-            .map_err(sqlite_err)?;
-            conn.prepare_cached("DELETE FROM tns_records WHERE identity = ?1 AND label = ?2")
-                .map_err(sqlite_err)?
-                .execute(params![identity, label])
-                .map_err(sqlite_err)?;
+                params![identity, label, publish as i32],
+            )?;
+            exec_on(
+                &conn,
+                "DELETE FROM tns_records WHERE identity = ?1 AND label = ?2",
+                params![identity, label],
+            )?;
             let mut ins = conn
                 .prepare_cached(
                     "INSERT INTO tns_records(identity, label, record) VALUES(?1, ?2, ?3)",
@@ -827,64 +727,47 @@ impl StateDb {
 
     pub fn label_get(&self, identity: &str, label: &str) -> Result<Option<(Vec<Vec<u8>>, bool)>> {
         let conn = self.lock()?;
-        let publish: Option<bool> = {
-            let mut stmt = conn
-                .prepare_cached("SELECT publish FROM tns_labels WHERE identity = ?1 AND label = ?2")
-                .map_err(sqlite_err)?;
-            stmt.query_row(params![identity, label], |row| {
-                let v: i32 = row.get(0)?;
-                Ok(v != 0)
-            })
-            .optional()
-            .map_err(sqlite_err)?
+        let publish = query_opt(
+            &conn,
+            "SELECT publish FROM tns_labels WHERE identity = ?1 AND label = ?2",
+            params![identity, label],
+            |row| Ok(row.get::<_, i32>(0)? != 0),
+        )?;
+        let Some(publish) = publish else {
+            return Ok(None);
         };
-        let publish = match publish {
-            Some(p) => p,
-            None => return Ok(None),
-        };
-        let mut stmt = conn
-            .prepare_cached("SELECT record FROM tns_records WHERE identity = ?1 AND label = ?2")
-            .map_err(sqlite_err)?;
-        let rows = stmt
-            .query_map(params![identity, label], |row| row.get::<_, Vec<u8>>(0))
-            .map_err(sqlite_err)?;
-        let records = rows
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sqlite_err)?;
+        let records = query_rows(
+            &conn,
+            "SELECT record FROM tns_records WHERE identity = ?1 AND label = ?2",
+            params![identity, label],
+            |row| row.get::<_, Vec<u8>>(0),
+        )?;
         Ok(Some((records, publish)))
     }
 
     pub fn label_remove(&self, identity: &str, label: &str) -> Result<()> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached("DELETE FROM tns_labels WHERE identity = ?1 AND label = ?2")
-            .map_err(sqlite_err)?;
-        stmt.execute(params![identity, label]).map_err(sqlite_err)?;
+        self.exec(
+            "DELETE FROM tns_labels WHERE identity = ?1 AND label = ?2",
+            params![identity, label],
+        )?;
         Ok(())
     }
 
     pub fn label_list(&self, identity: &str) -> Result<Vec<(String, Vec<Vec<u8>>, bool)>> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT l.label, l.publish, r.record
-                 FROM tns_labels l
-                 LEFT JOIN tns_records r ON r.identity = l.identity AND r.label = l.label
-                 WHERE l.identity = ?1
-                 ORDER BY l.label",
-            )
-            .map_err(sqlite_err)?;
-        let mapped = stmt
-            .query_map(params![identity], |row| {
+        let rows = self.query_all(
+            "SELECT l.label, l.publish, r.record
+             FROM tns_labels l
+             LEFT JOIN tns_records r ON r.identity = l.identity AND r.label = l.label
+             WHERE l.identity = ?1
+             ORDER BY l.label",
+            params![identity],
+            |row| {
                 let label: String = row.get(0)?;
                 let publish: i32 = row.get(1)?;
                 let record: Option<Vec<u8>> = row.get(2)?;
                 Ok((label, publish != 0, record))
-            })
-            .map_err(sqlite_err)?;
-        let rows = mapped
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sqlite_err)?;
+            },
+        )?;
 
         let mut result: Vec<(String, Vec<Vec<u8>>, bool)> = Vec::new();
         for (label, publish, record) in rows {
@@ -906,6 +789,21 @@ impl StateDb {
             .map_err(|e| Error::Protocol(format!("state db lock: {}", e)))
     }
 
+    /// Run one statement; returns the rows it changed.
+    fn exec(&self, sql: &str, params: impl rusqlite::Params) -> Result<usize> {
+        exec_on(&*self.lock()?, sql, params)
+    }
+
+    /// Run one query and collect every row through `f`.
+    fn query_all<T>(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+        f: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
+        query_rows(&*self.lock()?, sql, params, f)
+    }
+
     /// Expose the inner connection for test assertions.
     #[cfg(test)]
     pub fn lock_for_test(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -917,11 +815,46 @@ fn sqlite_err(err: rusqlite::Error) -> Error {
     Error::Protocol(format!("sqlite error: {}", err))
 }
 
-fn unix_now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+fn exec_on(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<usize> {
+    conn.prepare_cached(sql)
+        .map_err(sqlite_err)?
+        .execute(params)
+        .map_err(sqlite_err)
+}
+
+fn query_rows<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    f: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    let mut stmt = conn.prepare_cached(sql).map_err(sqlite_err)?;
+    let rows = stmt.query_map(params, f).map_err(sqlite_err)?;
+    let out = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sqlite_err);
+    out
+}
+
+fn query_opt<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    f: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Option<T>> {
+    conn.prepare_cached(sql)
+        .map_err(sqlite_err)?
+        .query_row(params, f)
+        .optional()
+        .map_err(sqlite_err)
+}
+
+/// A unique temp path for a test database.
+#[cfg(test)]
+pub(crate) fn temp_db_path(tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("tarnet-{}-{}.sqlite3", tag, nanos))
 }
 
 /// Columns of `dht_records`, in order.
@@ -978,6 +911,9 @@ fn ensure_dht_records_table(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Create `dht_records`. One row per (key, signer): every record type keeps
+/// at most one version per signer at a key, and unsigned content (zero
+/// signer) is self-certifying, one valid blob per key.
 fn create_dht_records_table(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS dht_records (
@@ -1014,7 +950,6 @@ fn vec_to_array<const N: usize>(value: Vec<u8>) -> rusqlite::Result<[u8; N]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     #[test]
     fn state_db_roundtrip() {
@@ -1055,7 +990,7 @@ mod tests {
             sequence: 3,
             signer: [2u8; 32],
             ttl_secs: 42,
-            expires_at_unix: unix_now_secs() + 42,
+            expires_at_unix: crate::dht::unix_secs() + 42,
             source: None,
             value: b"value".to_vec(),
             signature: vec![3u8; 64],
@@ -1097,7 +1032,7 @@ mod tests {
             sequence: 1,
             signer: [2u8; 32],
             ttl_secs: 100,
-            expires_at_unix: unix_now_secs() + 100,
+            expires_at_unix: crate::dht::unix_secs() + 100,
             source: None,
             value: b"v1".to_vec(),
             signature: vec![0; 64],
@@ -1140,7 +1075,7 @@ mod tests {
                 sequence: seq,
                 signer,
                 ttl_secs: 100,
-                expires_at_unix: unix_now_secs() + 100,
+                expires_at_unix: crate::dht::unix_secs() + 100,
                 source: None,
                 value,
                 signature: Vec::new(),
@@ -1170,7 +1105,7 @@ mod tests {
             sequence: 0,
             signer,
             ttl_secs: 1,
-            expires_at_unix: unix_now_secs().saturating_sub(1),
+            expires_at_unix: crate::dht::unix_secs().saturating_sub(1),
             source: None,
             value: b"expired".to_vec(),
             signature: Vec::new(),
@@ -1316,6 +1251,39 @@ mod tests {
     }
 
     #[test]
+    fn v12_database_is_upgraded_keeping_its_records() {
+        // A wire v12 database: user_version 0 and a records table without
+        // the `ext` column.
+        let path = temp_db_path("v12-upgrade");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE dht_records (
+                     key BLOB NOT NULL, signer BLOB NOT NULL,
+                     record_type INTEGER NOT NULL, sequence INTEGER NOT NULL,
+                     ttl_secs INTEGER NOT NULL, expires_at_unix INTEGER NOT NULL,
+                     source BLOB, value BLOB NOT NULL, signature BLOB NOT NULL,
+                     signer_algo INTEGER NOT NULL, signer_pubkey BLOB NOT NULL,
+                     PRIMARY KEY (key, signer));
+                 INSERT INTO dht_records VALUES
+                     (zeroblob(64), zeroblob(32), 1, 7, 60, 9999999999, NULL, X'AA', X'BB', 1, X'CC');",
+            )
+            .unwrap();
+        }
+        let db = StateDb::open(&path).unwrap();
+        let rows = db.load_dht_records().unwrap();
+        assert_eq!(rows.len(), 1, "the v12 row survives the layout change");
+        assert_eq!(rows[0].sequence, 7);
+        db.upsert_dht_record(&rows[0]).unwrap();
+        drop(db);
+        let conn = Connection::open(&path).unwrap();
+        let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        drop(conn);
+        cleanup(&path);
+    }
+
+    #[test]
     fn newer_schema_is_refused_untouched() {
         let path = temp_db_path("newer-schema");
         drop(StateDb::open(&path).unwrap());
@@ -1329,14 +1297,6 @@ mod tests {
         assert_eq!(v, SCHEMA_VERSION + 1);
         drop(conn);
         cleanup(&path);
-    }
-
-    fn temp_db_path(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("tarnet-{}-{}.sqlite3", tag, nanos))
     }
 
     fn cleanup(path: &Path) {

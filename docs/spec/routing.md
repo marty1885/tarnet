@@ -242,7 +242,7 @@ There is no global rekey sweep.
 * `Transport` gains a bandwidth hint (bytes/s, or unknown). The link measures
   RTT from keepalive probes and rekey exchanges.
 * Every retransmit timer (link handshake, rekey, tunnel key exchange, circuit
-  CREATE/EXTEND, ChannelOpen, channel RTO, directory lookups, route search) is
+  CREATE/EXTEND, stream RTO, directory lookups, route search) is
   `max(current floor, SRTT + 4·RTTVAR + k · tx_time(message))` on the link it
   depends on, where `tx_time = size / bandwidth`. Fast links keep today's
   behaviour; slow links stop resending before the first copy has finished
@@ -268,8 +268,8 @@ the measured rate if there is no hint. Messages are classified by wire type:
 | Class | Contents | Under pressure |
 |---|---|---|
 | Control | handshake, keepalives, routing updates and probes, rekey (and NACK records, which go ahead of everything) | never dropped; small and bounded by the protocols that send it |
-| Circuit control | CREATE / CREATED / DESTROY, tunnel key exchange, ChannelOpen / Close, and anything sent as critical | never dropped here; bounded by its own timeout |
-| Data | circuit cells, channel data and acks, overlay Data | fair-queued per flow, dropped by queueing delay |
+| Circuit control | CREATE / CREATED / DESTROY, tunnel key exchange, and anything sent as critical | never dropped here; bounded by its own timeout |
+| Data | circuit cells, overlay Data | fair-queued per flow, dropped by queueing delay |
 | Background | DHT puts, gets, watches, neighbour traffic | dropped first |
 
 * Higher classes are served first, except that background keeps a minimum
@@ -1276,14 +1276,7 @@ drops a type it doesn't know:
 | `0x0206` | DhtGetCancel | dht |
 | `0x0300` | TunnelKeyExchange | [identity](identity.md), "Tunnels" |
 | `0x0301` | TunnelKeyResponse | identity |
-| `0x0400` | ChannelOpen | `channel_id(u32) \|\| port(32) \|\| flags(u8) \|\| ext`; flags bit 0 reliable, bit 1 ordered, bits 2-3 refused, 4-7 ignored; `port = H("tarnet port v1", name)` |
-| `0x0401` | ChannelData | `channel_id(u32) \|\| seq(u32) \|\| data` |
-| `0x0402` | ChannelAck | `channel_id(u32) \|\| ack_seq(u32) \|\| count(u16) \|\| count × seq(u32) \|\| ext`; readers take up to 256 selective acks |
-| `0x0403` | ChannelClose | `channel_id(u32) \|\| reason(u8) \|\| ext` |
-
-Channel messages (`0x04xx`) travel inside tunnel frames of kind 0
-([identity](identity.md), "Tunnels"), each a whole wire message including
-its header.
+| `0x0400`–`0x0403` | reserved | tunnel channels before v13; never reassigned |
 | `0x0500` | Data | below |
 | `0x0501` | EncryptedData | below |
 | `0x0600` | CertRequest | [dht](dht.md) |
@@ -1403,9 +1396,9 @@ Data / EncryptedData (0x0500 / 0x0501)
   origin(32) || destination(32) || ttl(u8) ||
   hint_count(u8) || hint_count × peer(32) || ext || data
                      ext passed on unchanged. An EncryptedData plaintext is
-                     kind(u8) || body: 0 a wire-framed channel message
-                     (ChannelOpen/Data/Ack/Close), 1 application data;
-                     other kinds are dropped
+                     kind(u8) || body: 1 application data, 2 confirm,
+                     3 WebRTC signaling (0 reserved); other kinds are
+                     dropped
 
 CircuitCreate (0x0700)                                              wire v13
   circuit_id(u32) || destination(32) || hint_count(u8) || hint_count × peer(32) ||
@@ -1557,7 +1550,32 @@ offer   = n_hash(u8) || hash ids(u16 × n) || n_cipher(u8) || cipher ids(u16 × 
   0 and ignored.
 * `signaling_secret` is random; the WebRTC signaling port derived from it is
   `H("tarnet webrtc signaling port v2", secret)`, so only a node that has
-  seen the hello can address it.
+  seen the hello can address it (see "WebRTC signaling" below).
+
+#### WebRTC signaling
+
+Offers and answers travel as tunnel frames of kind 3
+([identity](identity.md), "Tunnels"):
+
+```
+port(32) || tag(u8) || session(u64) || sdp
+```
+
+`port` is the receiver's signaling port; a frame naming any other port is
+dropped. `tag` 1 is an offer, 2 an answer; unknown tags are ignored.
+`session` is random per attempt and pairs an answer with its offer. `sdp`
+is the complete SDP after ICE gathering (no trickle), gathering bounded to
+8 s.
+
+Loss is handled at the ends, with no per-message state in the tunnel:
+
+* The initiator resends its offer, backing off from 1 s to 8 s, until an
+  answer for the session arrives or 30 s pass.
+* The responder answers a session once and keeps the answer for 60 s,
+  repeating it for each resent offer; it holds at most 32 sessions at a
+  time.
+* A data channel that hasn't opened 60 s after signaling started is
+  cancelled.
 * `offer` lists the hashes, ciphers and KEMs the node accepts for circuit
   layers, best first. An initiator picks each waypoint's pair from it.
 * `transport` ids: `0x0000` TCP over IPv4, `0x0001` TCP over IPv6, `0x0002`
@@ -1599,10 +1617,9 @@ offer   = n_hash(u8) || hash ids(u16 × n) || n_cipher(u8) || cipher ids(u16 × 
   endpoint can't read (an unknown mode, an unknown critical extension) gets
   StreamRefused at once, so the client doesn't wait out its timeout.
 * **Advisory reasons.** CircuitDestroy (`circuit_id(u32) || reason(u8) ||
-  ext`) and ChannelClose (`channel_id(u32) || reason(u8) || ext`) carry a
-  reason byte: 0 = unspecified, the only value defined so far; a reader
-  treats an unknown value as 0. Relays pass DESTROY's reason and ext on
-  unchanged, so a later reason reaches the initiator. ChannelAck ends with an extension block.
+  ext`) carries a reason byte: 0 = unspecified, the only value defined so
+  far; a reader treats an unknown value as 0. Relays pass DESTROY's reason
+  and ext on unchanged, so a later reason reaches the initiator.
 * **Header version.** A receiver accepts a wire header whose version byte is
   at least `WIRE_VERSION_MIN`; a higher one is not refused (wire v13).
   Compatibility is decided by the link handshake's version range, not per
@@ -1640,9 +1657,9 @@ offer   = n_hash(u8) || hash ids(u16 × n) || n_cipher(u8) || cipher ids(u16 × 
     RendezvousJoin, StreamBegin, the client-auth proof (signed), the DHT
     walk header and record body (signed), every multi-hop message (the
     directory, path trace, route search and sample messages, Data and
-    EncryptedData), ChannelOpen, address records, and the TNS bundle.
+    EncryptedData), address records, and the TNS bundle.
     Messages small and frequent enough that two bytes matter (cells, link
-    frames, route updates, channel data and acks) don't. Link-local ones
+    frames, route updates) don't. Link-local ones
     change through the link version range; cells through the cell-crypto
     version.
   * **Forwarders keep `ext`.** A node passing a message on re-sends the

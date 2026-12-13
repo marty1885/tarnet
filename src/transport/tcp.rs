@@ -2,7 +2,6 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex};
 
@@ -51,30 +50,13 @@ impl Transport for TcpTransport {
     }
 
     async fn send(&self, data: &[u8]) -> Result<()> {
-        if data.len() > u32::MAX as usize {
-            return Err(Error::Wire("message too large".into()));
-        }
         let mut writer = self.writer.lock().await;
-        writer.write_all(&(data.len() as u32).to_be_bytes()).await?;
-        writer.write_all(data).await?;
-        writer.flush().await?;
-        Ok(())
+        super::write_frame(&mut *writer, data, u32::MAX as usize, usize::MAX).await
     }
 
     async fn recv(&self, buf: &mut [u8]) -> Result<usize> {
         let mut reader = self.reader.lock().await;
-        let mut len_bytes = [0u8; 4];
-        reader.read_exact(&mut len_bytes).await?;
-        let len = u32::from_be_bytes(len_bytes) as usize;
-        if len > buf.len() {
-            return Err(Error::Wire(format!(
-                "message {} bytes exceeds buffer {}",
-                len,
-                buf.len()
-            )));
-        }
-        reader.read_exact(&mut buf[..len]).await?;
-        Ok(len)
+        super::read_frame(&mut *reader, buf, u32::MAX as usize).await
     }
 
     fn mtu(&self) -> usize {

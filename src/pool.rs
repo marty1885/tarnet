@@ -17,8 +17,9 @@ use tarnet_api::types::{PeerId, ServiceId};
 
 use crate::identity::Keypair;
 use crate::node::Node;
-use crate::tns::{build_bundle, build_peer_record, disposable_record_key, open_bundle, tns_dht_key, unseal};
-use crate::types::Result;
+use crate::tns::publication::{self, SealDomain};
+use crate::tns::{build_peer_record, deserialize_record_set, serialize_record_set};
+use crate::types::{DhtId, Error, Result};
 
 /// Reserved label carrying the list of service names members offer (browse/enumerate).
 pub const CATALOG_LABEL: &str = "_catalog";
@@ -83,11 +84,6 @@ impl PoolStore {
         self.pools.get(name)
     }
 
-    /// Look up a pool by its derived root (used to recognize pool zones on resolve).
-    pub fn get_by_root(&self, root: &ServiceId) -> Option<&PoolEntry> {
-        self.pools.values().find(|e| &e.root == root)
-    }
-
     /// (local name, pool root) for every joined pool.
     pub fn list(&self) -> Vec<(String, ServiceId)> {
         self.pools
@@ -95,17 +91,198 @@ impl PoolStore {
             .map(|e| (e.name.clone(), e.root))
             .collect()
     }
-
-    /// All entries, for persistence.
-    pub fn entries(&self) -> impl Iterator<Item = &PoolEntry> {
-        self.pools.values()
-    }
 }
 
 impl Default for PoolStore {
     fn default() -> Self {
         Self::new()
     }
+}
+
+// ── Pool record layers ──
+//
+// A pool record is a bundle (authenticity: the member's master signature)
+// sealed under a key derived from the pool name (confidentiality).
+
+/// Domain separator for the inner master signature that authenticates a record
+/// set to its namespace owner.
+const TNS_RECORD_DOMAIN: &[u8] = b"tarnet tns record v2";
+/// Version byte for the authenticity bundle wire format.
+const TNS_BUNDLE_VERSION: u8 = 2;
+
+/// Shared-namespace location used by closed resource pools: a name every
+/// member computes alone, so `H`. Published TNS labels use
+/// `label_lookup_keys` and blinded keys instead.
+pub fn tns_dht_key(zone: &ServiceId, label: &str) -> DhtId {
+    DhtId(crate::dht::h64(
+        "tarnet pool location v1",
+        &[zone.as_bytes(), &(label.len() as u16).to_be_bytes(), label.as_bytes()],
+    ))
+}
+
+/// Mint a fresh **disposable** DHT signing key for a record.
+///
+/// This key signs the DHT record but is NOT a trust root — authenticity is the
+/// inner master signature in the bundle. Its only jobs are (a) carrying a signer
+/// pubkey that reveals nothing about the zone owner and (b) preventing anyone
+/// else from overwriting this record at the storage layer.
+///
+/// It MUST be post-quantum (default FalconEd25519 scheme): the disposable pubkey
+/// is published in clear, so a non-PQ key would let a quantum adversary forge its
+/// signature and overwrite the legitimate record with junk — a denial-of-
+/// resolution. Falcon has no deterministic keygen from a seed, so this is random
+/// per publish; republishes therefore land in new slots (bounded by TTL/LRU) and
+/// readers dedup by author taking the max sequence.
+pub(crate) fn disposable_record_key() -> Keypair {
+    Keypair::generate_disposable()
+}
+
+// ── Confidentiality layer (seal/unseal) ──
+//
+// AEAD under a key derived from the *public* name (namespace + label). This hides
+// the record from storage nodes and the network; it is NOT authentication —
+// anyone who knows the name derives the same key. Authentication is the inner
+// master signature (see the bundle layer below).
+
+/// Run `f` with the pool seal's domain: the name is namespace and label, and
+/// the associated data binds the record's location.
+fn with_pool_domain<T>(namespace: &ServiceId, label: &str, f: impl FnOnce(&SealDomain) -> T) -> T {
+    f(&SealDomain {
+        name_kdf: "tarnet pool encryption v1",
+        seal_kdf: "tarnet pool seal v1",
+        name: &[namespace.as_bytes(), &(label.len() as u16).to_be_bytes(), label.as_bytes()],
+        aad: tns_dht_key(namespace, label).as_bytes(),
+    })
+}
+
+/// Seal plaintext under the name-derived key and `suite`. Returns
+/// `hash(u16) || cipher(u16) || salt(32) || aead`.
+pub(crate) fn seal_with(suite: crate::suite::Choice, namespace: &ServiceId, label: &str, plaintext: &[u8]) -> Vec<u8> {
+    with_pool_domain(namespace, label, |d| publication::seal(suite, d, plaintext))
+}
+
+/// Reverse of [`seal_with`]; refuses a pair our policy refuses.
+pub(crate) fn unseal(namespace: &ServiceId, label: &str, blob: &[u8]) -> Result<Vec<u8>> {
+    with_pool_domain(namespace, label, |d| publication::open_sealed(d, blob))
+        .ok_or_else(|| Error::Crypto("pool record could not be opened".into()))
+}
+
+// ── Authenticity layer (bundle) ──
+//
+// The bundle carries the namespace owner's master public key and a signature
+// over the record set, *inside* the sealed blob. The resolver checks the
+// signature to authenticate; storage nodes never see the master pubkey in clear.
+// No homomorphic key-blinding is used, so this is fully PQ (the master signature
+// is Falcon when the zone is PQ).
+
+/// A parsed bundle: `ver(1) || algo(1) || pk_len(2) || master_pubkey || seq(8) ||
+/// recs_len(4) || records || ext || sig_len(2) || master_sig`.
+struct Bundle {
+    algo: u8,
+    pubkey: Vec<u8>,
+    sequence: u64,
+    records: Vec<u8>,
+    ext: tarnet_api::ext::Ext,
+    sig: Vec<u8>,
+}
+
+impl Bundle {
+    fn parse(plaintext: &[u8]) -> Option<Self> {
+        let mut r = crate::codec::Reader::new(plaintext);
+        if r.read_u8().ok()? != TNS_BUNDLE_VERSION {
+            return None;
+        }
+        let algo = r.read_u8().ok()?;
+        let pk_len = r.read_u16().ok()? as usize;
+        let pubkey = r.read_bytes(pk_len).ok()?;
+        let sequence = r.read_u64().ok()?;
+        let recs_len = r.read_u32().ok()? as usize;
+        // Bound before Reader's pos+n arithmetic, including on 32-bit clients.
+        if recs_len > r.remaining() {
+            return None;
+        }
+        let records = r.read_bytes(recs_len).ok()?;
+        let ext = r.read_ext(&[]).ok()?;
+        let sig_len = r.read_u16().ok()? as usize;
+        let sig = r.read_bytes(sig_len).ok()?;
+        r.finish().ok()?;
+        Some(Self { algo, pubkey, sequence, records, ext, sig })
+    }
+}
+
+/// Canonical message the master signature covers. Binds namespace + label +
+/// sequence so a record can't be replayed into another name or rolled within one.
+fn bundle_signable(namespace: &ServiceId, label: &str, sequence: u64, records_ser: &[u8], ext: &tarnet_api::ext::Ext) -> Vec<u8> {
+    let mut m = Vec::with_capacity(TNS_RECORD_DOMAIN.len() + 32 + 2 + label.len() + 8 + 4 + records_ser.len() + ext.encoded_len());
+    m.extend_from_slice(TNS_RECORD_DOMAIN);
+    m.extend_from_slice(namespace.as_bytes());
+    m.extend_from_slice(&(label.len() as u16).to_be_bytes());
+    m.extend_from_slice(label.as_bytes());
+    m.extend_from_slice(&sequence.to_be_bytes());
+    m.extend_from_slice(&(records_ser.len() as u32).to_be_bytes());
+    m.extend_from_slice(records_ser);
+    ext.encode(&mut m);
+    m
+}
+
+/// Build the self-authenticating bundle (plaintext, before [`seal_with`]).
+/// The signature covers `ext`.
+pub(crate) fn build_bundle(
+    owner: &Keypair,
+    namespace: &ServiceId,
+    label: &str,
+    sequence: u64,
+    records: &[TnsRecord],
+) -> Vec<u8> {
+    let records_ser = serialize_record_set(records);
+    let pubkey = owner.identity.signing.signing_pubkey_bytes();
+    let algo = owner.identity.signing_algo() as u8;
+    let ext = tarnet_api::ext::Ext::new();
+    let sig = owner.identity.sign(&bundle_signable(namespace, label, sequence, &records_ser, &ext));
+
+    let mut b = Vec::with_capacity(1 + 1 + 2 + pubkey.len() + 8 + 4 + records_ser.len() + 2 + sig.len());
+    b.push(TNS_BUNDLE_VERSION);
+    b.push(algo);
+    b.extend_from_slice(&(pubkey.len() as u16).to_be_bytes());
+    b.extend_from_slice(&pubkey);
+    b.extend_from_slice(&sequence.to_be_bytes());
+    b.extend_from_slice(&(records_ser.len() as u32).to_be_bytes());
+    b.extend_from_slice(&records_ser);
+    ext.encode(&mut b);
+    b.extend_from_slice(&(sig.len() as u16).to_be_bytes());
+    b.extend_from_slice(&sig);
+    b
+}
+
+/// The rooted reference a bundle's author signs with, if it is one (to
+/// fetch its certificate before [`open_bundle`]).
+pub(crate) fn bundle_signer_ref(plaintext: &[u8]) -> Option<tarnet_api::bundle::RootedRef> {
+    tarnet_api::bundle::RootedRef::parse(&Bundle::parse(plaintext)?.pubkey)
+}
+
+/// Parse and verify a bundle. Returns `(records, sequence, author)` only if the
+/// inner master signature is valid. When `require_owner` is true (single-owner
+/// zones), the author's ServiceId must equal `namespace`; pools pass false
+/// (any member who knows the pool key may write, bound to the pool root).
+pub(crate) fn open_bundle(
+    certs: &crate::identity::CertStore,
+    namespace: &ServiceId,
+    label: &str,
+    plaintext: &[u8],
+    require_owner: bool,
+) -> Option<(Vec<TnsRecord>, u64, ServiceId)> {
+    let b = Bundle::parse(plaintext)?;
+    let signable = bundle_signable(namespace, label, b.sequence, &b.records, &b.ext);
+    // The author is whoever holds the key; owners are checked below.
+    if !crate::identity::verify_signed(certs, crate::identity::SignedBy::AnyIdentity, Some(b.algo), &b.pubkey, &signable, &b.sig) {
+        return None;
+    }
+    let author = ServiceId::from_signing_pubkey(&b.pubkey);
+    if require_owner && author != *namespace {
+        return None;
+    }
+    let records = deserialize_record_set(&b.records).ok()?;
+    Some((records, b.sequence, author))
 }
 
 // ── Claim publish / resolve (closed pool) ──
@@ -187,16 +364,10 @@ async fn publish_record_set(
     // policies refuse any one hash and one cipher still read it. Readers
     // keep one set per member (the same sequence on every copy).
     let policy = crate::suite::policy();
-    let mut pairs: Vec<crate::suite::Choice> = Vec::new();
-    for lane in 0..4u8 {
-        let pair = crate::tns::publication::lane_pair(&policy, lane);
-        if !pairs.contains(&pair) {
-            pairs.push(pair);
-        }
-    }
+    let pairs = publication::distinct_lane_pairs(&policy);
     let mut result = Ok(());
     for pair in pairs {
-        let value = crate::tns::seal_with(pair, pool_root, label, &bundle);
+        let value = seal_with(pair, pool_root, label, &bundle);
         let record_key = disposable_record_key();
         if let Err(e) = node.dht_put_signed_at_key(&record_key, dht_key, &value, sequence, ttl_secs).await {
             result = Err(e);
@@ -285,7 +456,7 @@ async fn search_sets(node: &Node, pool_root: &ServiceId, label: &str, timeout: D
         // A member's rooted identity signs its set: fetch its certificate
         // if this node hasn't seen it.
         if let Ok(plaintext) = unseal(pool_root, label, &rec.record().value) {
-            if let Some(r) = crate::tns::bundle_signer_ref(&plaintext) {
+            if let Some(r) = bundle_signer_ref(&plaintext) {
                 // Within the search's own deadline: a fetch can take a DHT
                 // walk, and several in a row mustn't overrun it.
                 let _ = tokio::time::timeout_at(deadline.into(), node.fetch_cert(r, None)).await;
@@ -363,9 +534,112 @@ mod tests {
         let root = store.join("mycluster", PoolKind::Closed { key: [9u8; 32] });
         assert_eq!(store.list(), vec![("mycluster".to_string(), root)]);
         assert!(store.get("mycluster").is_some());
-        assert_eq!(store.get_by_root(&root).map(|e| e.name.as_str()), Some("mycluster"));
         assert!(store.leave("mycluster"));
         assert!(!store.leave("mycluster"));
         assert!(store.list().is_empty());
+    }
+
+    #[test]
+    fn encrypt_decrypt_roundtrip() {
+        let zone = ServiceId::from_signing_pubkey(&[0x42; 32]);
+        let label = "www";
+        let records = vec![
+            TnsRecord::Identity(ServiceId::from_signing_pubkey(&[1; 32])),
+            TnsRecord::Identity(ServiceId::from_signing_pubkey(&[2; 32])),
+        ];
+        let blob = seal_with(crate::suite::policy().preferred(), &zone, label, &serialize_record_set(&records));
+        let decrypted = deserialize_record_set(&unseal(&zone, label, &blob).unwrap()).unwrap();
+        assert_eq!(decrypted, records);
+    }
+
+    #[test]
+    fn bundle_authenticates_owner_and_binding() {
+        let owner = Keypair::generate_light_identity();
+        let attacker = Keypair::generate_light_identity();
+        let certs = crate::identity::CertStore::new();
+        for kp in [&owner, &attacker] {
+            certs.insert(&kp.identity.signing.cert().unwrap().bytes).unwrap();
+        }
+        let zone = owner.identity.service_id();
+        let label = "www";
+        let recs = vec![TnsRecord::Text("ok".into())];
+        let b = build_bundle(&owner, &zone, label, 7, &recs);
+
+        // Valid: right owner, right (zone,label).
+        let (got, seq, author) = open_bundle(&certs, &zone, label, &b, true).unwrap();
+        assert_eq!(got, recs);
+        assert_eq!(seq, 7);
+        assert_eq!(author, zone);
+
+        // Cross-label and cross-zone replay are rejected (signature binds both).
+        assert!(open_bundle(&certs, &zone, "mail", &b, true).is_none());
+        let other = ServiceId::from_signing_pubkey(&[0x99; 32]);
+        assert!(open_bundle(&certs, &other, label, &b, true).is_none());
+
+        // Tamper: flip a byte in the records region → signature fails.
+        let mut tampered = b.clone();
+        let n = tampered.len();
+        tampered[n / 2] ^= 0xFF;
+        assert!(open_bundle(&certs, &zone, label, &tampered, true).is_none());
+
+        // A bundle signed by a NON-owner for `zone` is rejected under require_owner
+        // (the forgery hole), but accepted in pool mode (any member may write).
+        let evil = build_bundle(&attacker, &zone, label, 8, &recs);
+        assert!(open_bundle(&certs, &zone, label, &evil, true).is_none());
+        assert!(open_bundle(&certs, &zone, label, &evil, false).is_some());
+    }
+
+    #[test]
+    fn wrong_zone_cannot_decrypt() {
+        let zone = ServiceId::from_signing_pubkey(&[0x42; 32]);
+        let wrong_zone = ServiceId::from_signing_pubkey(&[0x43; 32]);
+        let label = "www";
+        let records = vec![TnsRecord::Identity(ServiceId::from_signing_pubkey(&[1; 32]))];
+        let blob = seal_with(crate::suite::policy().preferred(), &zone, label, &serialize_record_set(&records));
+        assert!(unseal(&wrong_zone, label, &blob).is_err());
+    }
+
+    #[test]
+    fn wrong_label_cannot_decrypt() {
+        let zone = ServiceId::from_signing_pubkey(&[0x42; 32]);
+        let records = vec![TnsRecord::Identity(ServiceId::from_signing_pubkey(&[1; 32]))];
+        let blob = seal_with(crate::suite::policy().preferred(), &zone, "www", &serialize_record_set(&records));
+        assert!(unseal(&zone, "mail", &blob).is_err());
+    }
+
+    #[test]
+    fn pool_seal_names_its_pair() {
+        use crate::suite::{CipherId, Choice, HashId};
+        let zone = ServiceId([5; 32]);
+        for &hash in HashId::ALL {
+            for &cipher in CipherId::ALL {
+                let suite = Choice { hash, cipher };
+                let blob = seal_with(suite, &zone, "svc", b"members");
+                assert_eq!(&blob[..4], &suite.to_bytes());
+                assert_eq!(unseal(&zone, "svc", &blob).unwrap(), b"members");
+                let mut relabelled = blob.clone();
+                relabelled[3] ^= 1;
+                assert!(unseal(&zone, "svc", &relabelled).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn dht_key_deterministic() {
+        let zone = ServiceId::from_signing_pubkey(&[0x42; 32]);
+        assert_eq!(tns_dht_key(&zone, "www"), tns_dht_key(&zone, "www"));
+    }
+
+    #[test]
+    fn dht_key_differs_by_label() {
+        let zone = ServiceId::from_signing_pubkey(&[0x42; 32]);
+        assert_ne!(tns_dht_key(&zone, "www"), tns_dht_key(&zone, "mail"));
+    }
+
+    #[test]
+    fn dht_key_differs_by_zone() {
+        let zone1 = ServiceId::from_signing_pubkey(&[0x42; 32]);
+        let zone2 = ServiceId::from_signing_pubkey(&[0x43; 32]);
+        assert_ne!(tns_dht_key(&zone1, "www"), tns_dht_key(&zone2, "www"));
     }
 }

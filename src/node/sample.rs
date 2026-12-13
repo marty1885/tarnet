@@ -77,7 +77,7 @@ impl Node {
     async fn walk_from_here(&self, mut steps: u8) -> Option<(PeerId, u8)> {
         use rand::seq::SliceRandom;
         use rand::Rng;
-        let linked: Vec<PeerId> = self.links.lock().await.keys().copied().collect();
+        let linked = self.connected_peers().await;
         let rt = self.routing_table.lock().await;
         let neighbours: Vec<(PeerId, usize)> = linked
             .into_iter()
@@ -226,7 +226,7 @@ impl Node {
         }
         // Drop our own neighbourhood from the hints: they are sent to
         // waypoints and services, which must not learn where we are.
-        let linked: HashSet<PeerId> = self.links.lock().await.keys().copied().collect();
+        let linked: HashSet<PeerId> = self.connected_peers().await.into_iter().collect();
         if let Some(i) = path.iter().position(|p| *p == me || linked.contains(p)) {
             path.truncate(i);
         }
