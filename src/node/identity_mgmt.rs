@@ -434,11 +434,13 @@ impl Node {
         let mut transports = collect_transport_types(&global_addrs);
         // A node with a link floor makes its own links: offering WebRTC
         // would have every other node link to it.
-        if self.webrtc_connector.is_some()
-            && self.link_floor == 0
-            && !transports.iter().any(|t| *t == TransportType::WebRtc)
-        {
-            transports.push(TransportType::WebRtc);
+        if let Some(connector) = &self.webrtc_connector {
+            if connector.udp_path_usable().await
+                && self.link_floor == 0
+                && !transports.iter().any(|t| *t == TransportType::WebRtc)
+            {
+                transports.push(TransportType::WebRtc);
+            }
         }
         let mut auth_offer = Vec::new();
         crate::codec::write_auth_offer(&mut auth_offer, &crate::identity::policy::machine());

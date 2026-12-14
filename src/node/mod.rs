@@ -1579,16 +1579,18 @@ impl Node {
 
         // WebRTC auto-upgrade: periodically try to establish direct WebRTC
         // links to peers we can only reach via relay (cost > 1).
-        if self.webrtc_connector.is_some() {
-            let node = self.clone();
-            tokio::spawn(async move {
-                let mut backoff = ConnectBackoff::default();
-                let mut interval = jittered_interval(Duration::from_secs(30));
-                loop {
-                    interval.tick().await;
-                    node.try_webrtc_upgrades(&mut backoff).await;
-                }
-            });
+        if let Some(connector) = &self.webrtc_connector {
+            if connector.udp_path_usable().await {
+                let node = self.clone();
+                tokio::spawn(async move {
+                    let mut backoff = ConnectBackoff::default();
+                    let mut interval = jittered_interval(Duration::from_secs(30));
+                    loop {
+                        interval.tick().await;
+                        node.try_webrtc_upgrades(&mut backoff).await;
+                    }
+                });
+            }
         }
 
         // Proactive outbound fill: if we have spare outbound slots, connect

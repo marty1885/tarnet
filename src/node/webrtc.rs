@@ -114,6 +114,9 @@ impl Node {
             .webrtc_connector
             .clone()
             .ok_or_else(|| Error::Protocol("WebRTC not enabled".into()))?;
+        if !connector.udp_path_usable().await {
+            return Err(Error::Protocol("WebRTC disabled on destination-pinned UDP path".into()));
+        }
         let node = self
             .upgrade_self()
             .ok_or_else(|| Error::Protocol("node is shutting down".into()))?;
@@ -198,6 +201,9 @@ impl Node {
                 let Some(connector) = self.webrtc_connector.clone() else {
                     return;
                 };
+                if !connector.udp_path_usable().await {
+                    return;
+                }
                 if port != signaling_port_hash(&self.signaling_secret) {
                     log::debug!("WebRTC offer from {:?} on a port that isn't ours", remote);
                     return;

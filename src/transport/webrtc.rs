@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, oneshot, Mutex, OnceCell};
 use webrtc::api::media_engine::MediaEngine;
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::APIBuilder;
@@ -97,6 +98,8 @@ type Pending =
 pub struct WebRtcConnector {
     api: API,
     config: RTCConfiguration,
+    stun_servers: Vec<String>,
+    udp_path_usable: OnceCell<bool>,
     /// Pending connections: peer_id → (RTCPeerConnection, completion sender)
     pending: Pending,
 }
@@ -137,7 +140,7 @@ impl WebRtcConnector {
 
         let config = RTCConfiguration {
             ice_servers: vec![RTCIceServer {
-                urls: stun_servers,
+                urls: stun_servers.clone(),
                 ..Default::default()
             }],
             ..Default::default()
@@ -146,8 +149,103 @@ impl WebRtcConnector {
         Ok(Self {
             api,
             config,
+            stun_servers,
+            udp_path_usable: OnceCell::new(),
             pending: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Probe once per node. A matched STUN response from the first server to
+    /// a request addressed to the second reveals destination-pinned UDP.
+    pub async fn udp_path_usable(&self) -> bool {
+        *self
+            .udp_path_usable
+            .get_or_init(|| async {
+                let usable = tokio::time::timeout(Duration::from_secs(6), self.probe_udp_path())
+                    .await
+                    .unwrap_or(true);
+                if !usable {
+                    log::warn!("WebRTC direct UDP disabled: STUN requests to another destination return from the first server");
+                }
+                usable
+            })
+            .await
+    }
+
+    async fn probe_udp_path(&self) -> bool {
+        // A TURN allocation can carry peer traffic over its established
+        // connection even when direct UDP to the peer is unavailable.
+        if self.stun_servers.iter().any(|url| url.starts_with("turn:") || url.starts_with("turns:")) {
+            return true;
+        }
+        let Some(primary) = self.stun_servers.iter().find_map(|url| url.strip_prefix("stun:")) else {
+            return true;
+        };
+        let reference = self
+            .stun_servers
+            .iter()
+            .filter_map(|url| url.strip_prefix("stun:"))
+            .find(|server| *server != primary)
+            .unwrap_or(if primary == "stun.cloudflare.com:3478" {
+                "stun.l.google.com:19302"
+            } else {
+                "stun.cloudflare.com:3478"
+            });
+        let Some(first) = tokio::net::lookup_host(primary)
+            .await
+            .ok()
+            .and_then(|mut addrs| addrs.find(|addr| addr.is_ipv4())) else {
+            return true;
+        };
+        let Some(second) = tokio::net::lookup_host(reference)
+            .await
+            .ok()
+            .and_then(|mut addrs| addrs.find(|addr| addr.is_ipv4())) else {
+            return true;
+        };
+        if first == second {
+            return true;
+        }
+        let Ok(socket) = UdpSocket::bind("0.0.0.0:0").await else {
+            return true;
+        };
+        Self::stun_path_usable(&socket, first, second).await
+    }
+
+    async fn stun_path_usable(
+        socket: &UdpSocket,
+        first: std::net::SocketAddr,
+        second: std::net::SocketAddr,
+    ) -> bool {
+        if Self::stun_response_source(socket, first).await != Some(first) {
+            return true;
+        }
+        Self::stun_response_source(socket, second).await != Some(first)
+    }
+
+    async fn stun_response_source(
+        socket: &UdpSocket,
+        target: std::net::SocketAddr,
+    ) -> Option<std::net::SocketAddr> {
+        let mut request = [0u8; 20];
+        request[1] = 1;
+        request[4..8].copy_from_slice(&0x2112_a442u32.to_be_bytes());
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut request[8..]);
+        socket.send_to(&request, target).await.ok()?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut reply = [0u8; 512];
+        while let Ok(Ok((size, source))) =
+            tokio::time::timeout_at(deadline, socket.recv_from(&mut reply)).await
+        {
+            if size >= 20
+                && reply[..2] == [1, 1]
+                && reply[4..20] == request[4..20]
+                && size >= 20 + u16::from_be_bytes([reply[2], reply[3]]) as usize
+            {
+                return Some(source);
+            }
+        }
+        None
     }
 
     async fn new_pc(&self) -> Result<Arc<RTCPeerConnection>> {
@@ -310,5 +408,44 @@ impl WebRtcConnector {
             .map_err(|e| Error::Protocol(format!("WebRTC set_remote_description: {}", e)))?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod udp_path_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn detects_destination_pinned_stun_replies() {
+        for pinned in [false, true] {
+            let first = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let first_addr = first.local_addr().unwrap();
+            let second_addr = second.local_addr().unwrap();
+            let responder = first.clone();
+            let first_task = tokio::spawn(async move {
+                let mut request = [0u8; 20];
+                let (_, client) = responder.recv_from(&mut request).await.unwrap();
+                request[0] = 1;
+                responder.send_to(&request, client).await.unwrap();
+            });
+            let second_task = tokio::spawn(async move {
+                let mut request = [0u8; 20];
+                let (_, client) = second.recv_from(&mut request).await.unwrap();
+                request[0] = 1;
+                if pinned {
+                    first.send_to(&request, client).await.unwrap();
+                } else {
+                    second.send_to(&request, client).await.unwrap();
+                }
+            });
+            assert_eq!(
+                WebRtcConnector::stun_path_usable(&client, first_addr, second_addr).await,
+                !pinned
+            );
+            first_task.await.unwrap();
+            second_task.await.unwrap();
+        }
     }
 }
