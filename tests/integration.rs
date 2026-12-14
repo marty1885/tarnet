@@ -193,7 +193,7 @@ async fn peer_link_encrypted_messages() {
 #[tokio::test]
 async fn route_propagation_three_nodes() {
     use tarnet::routing::COST_FAST;
-    let (a, b, c) = (PeerId([1; 32]), PeerId([2; 32]), PeerId([3; 32]));
+    let (a, b, c) = (PeerId([1; 64]), PeerId([2; 64]), PeerId([3; 64]));
 
     // A -- B -- C
     let mut table_a = RoutingTable::new(a);
@@ -239,7 +239,7 @@ async fn dht_content_addressed() {
     let (key, blob, handle) = content_address_put(data);
 
     // Simulate storing and retrieving
-    let peer = PeerId([1u8; 32]);
+    let peer = PeerId([1u8; 64]);
     let mut store = DhtStore::new(&peer);
     let (record, _) = VerifiedRecord::new_content(data, Duration::from_secs(3600));
     store.put(record);
@@ -261,8 +261,8 @@ async fn tunnel_stateless_e2e() {
 
     // A and C share a key — tunnels are now peer-keyed, no relay state
     let shared = [99u8; 32];
-    let mut tunnel_a = Tunnel::new(PeerId([3; 32]), tarnet::suite::SuitePolicy::default().preferred(), &shared, &[0x5a; 32], true);
-    let mut tunnel_c = Tunnel::new(PeerId([1; 32]), tarnet::suite::SuitePolicy::default().preferred(), &shared, &[0x5a; 32], false);
+    let mut tunnel_a = Tunnel::new(PeerId([3; 64]), tarnet::suite::SuitePolicy::default().preferred(), &shared, &[0x5a; 32], true);
+    let mut tunnel_c = Tunnel::new(PeerId([1; 64]), tarnet::suite::SuitePolicy::default().preferred(), &shared, &[0x5a; 32], false);
 
     // A encrypts
     let plaintext = b"end to end stateless";
@@ -275,8 +275,8 @@ async fn tunnel_stateless_e2e() {
     // Verify tunnel table is peer-keyed
     let mut table = TunnelTable::new();
     table.add(tunnel_a);
-    assert!(table.get(&PeerId([3; 32])).is_some());
-    assert!(table.get(&PeerId([1; 32])).is_none());
+    assert!(table.get(&PeerId([3; 64])).is_some());
+    assert!(table.get(&PeerId([1; 64])).is_none());
 }
 
 /// Test reliable channel ordering and selective ACK.
@@ -364,9 +364,9 @@ async fn three_node_routed_data() {
 #[test]
 fn bloom_filter_dedup() {
     let mut bloom = BloomFilter::new();
-    let peer_a = PeerId([0x11; 32]);
-    let peer_b = PeerId([0x22; 32]);
-    let peer_c = PeerId([0x33; 32]);
+    let peer_a = PeerId([0x11; 64]);
+    let peer_b = PeerId([0x22; 64]);
+    let peer_c = PeerId([0x33; 64]);
     let salt = 0x1234_5678;
 
     bloom.insert(salt, &peer_a);
@@ -473,7 +473,7 @@ async fn dht_put_and_get_walks_meet_across_a_line() {
 #[test]
 fn dht_get_msg_new_fields_roundtrip() {
     let mut bloom = BloomFilter::new();
-    bloom.insert(7, &PeerId([0x11; 32]));
+    bloom.insert(7, &PeerId([0x11; 64]));
 
     let get = DhtGetMsg {
         key: [0xCC; 64],
@@ -494,7 +494,7 @@ fn dht_get_msg_new_fields_roundtrip() {
     assert!(decoded.walk.deliver());
 
     let bloom_decoded = BloomFilter::from_bytes(decoded.walk.bloom);
-    assert!(bloom_decoded.contains(decoded.walk.bloom_salt, &PeerId([0x11; 32])));
+    assert!(bloom_decoded.contains(decoded.walk.bloom_salt, &PeerId([0x11; 64])));
 }
 
 /// Test HandshakeConfirmMsg roundtrip.
@@ -1403,9 +1403,9 @@ async fn many_members_republishing_all_stay_resolvable() {
         }
     }
     let eps = node.pool_resolve("cluster", "svc", 1).await.unwrap();
-    let mut got: Vec<[u8; 32]> = eps.iter().map(|e| e.owner.0).collect();
+    let mut got: Vec<[u8; 64]> = eps.iter().map(|e| e.owner.0).collect();
     got.sort();
-    let mut owners: Vec<[u8; 32]> = owners.iter().map(|o| o.0).collect();
+    let mut owners: Vec<[u8; 64]> = owners.iter().map(|o| o.0).collect();
     owners.sort();
     assert_eq!(got, owners, "every member resolvable after republishing");
 }

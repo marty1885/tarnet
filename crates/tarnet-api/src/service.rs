@@ -879,7 +879,7 @@ mod connection_tests {
         let (tx, mut queued) = mpsc::channel(2);
         let (_incoming, rx) = mpsc::channel(1);
         let conn = Connection::new(
-            ServiceId([1; 32]),
+            ServiceId([1; 64]),
             PortMode::ReliableOrdered,
             "test".into(),
             1,

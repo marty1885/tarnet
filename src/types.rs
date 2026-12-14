@@ -776,9 +776,9 @@ mod tests {
 
     #[test]
     fn peer_id_display_and_debug() {
-        let pid = PeerId([0xAB; 32]);
+        let pid = PeerId([0xAB; 64]);
         let display = format!("{}", pid);
-        assert_eq!(display.len(), 64); // 32 bytes → 64 hex chars
+        assert_eq!(display.len(), 128); // 64 bytes → 128 hex chars
         let debug = format!("{:?}", pid);
         assert!(debug.starts_with("PeerId("));
     }

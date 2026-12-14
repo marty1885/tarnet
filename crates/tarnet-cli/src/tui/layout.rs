@@ -1274,7 +1274,7 @@ mod tests {
     #[test]
     fn record_value_popup_shows_required_input() {
         for (kind, instruction) in [
-            ("identity", "52-character Service ID"),
+            ("identity", "103-character Service ID"),
             ("zone", "ssh.alice"),
             ("vhost", "serve this exact label"),
             ("alias", "end with the full Service ID"),

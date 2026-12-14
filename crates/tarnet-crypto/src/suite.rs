@@ -54,12 +54,16 @@ pub trait HashOps: Copy {
 impl HashOps for HashId {
     fn hash_into(self, label: &str, data: &[&[u8]], out: &mut [u8]) {
         match self {
-            HashId::Blake3 => {
-                let mut h = blake3::Hasher::new_derive_key(label);
+            HashId::Blake2b256 => {
+                use blake2::Digest;
+                let mut h = blake2::Blake2b256::new();
+                h.update([u8::try_from(label.len()).expect("hash label exceeds 255 bytes")]);
+                h.update(label.as_bytes());
                 for d in data {
                     h.update(d);
                 }
-                h.finalize_xof().fill(out);
+                let digest = Zeroizing::new(<[u8; 32]>::from(h.finalize()));
+                out.copy_from_slice(&digest[..out.len()]);
             }
             HashId::Shake256 => tarnet_api::bundle::h_into(label, data, out),
         }
@@ -67,15 +71,16 @@ impl HashOps for HashId {
 
     fn mac_into(self, key: &[u8; 32], label: &str, data: &[&[u8]], out: &mut [u8]) {
         match self {
-            HashId::Blake3 => {
-                assert!(label.len() <= 255, "labels are at most 255 bytes");
-                let mut h = blake3::Hasher::new_keyed(key);
-                h.update(&[label.len() as u8]);
+            HashId::Blake2b256 => {
+                use blake2::digest::{KeyInit, Mac};
+                let mut h = blake2::Blake2bMac::<blake2::digest::consts::U32>::new_from_slice(key).expect("valid BLAKE2b key");
+                h.update(&[u8::try_from(label.len()).expect("hash label exceeds 255 bytes")]);
                 h.update(label.as_bytes());
                 for d in data {
                     h.update(d);
                 }
-                h.finalize_xof().fill(out);
+                let digest = h.finalize().into_bytes();
+                out.copy_from_slice(&digest[..out.len()]);
             }
             HashId::Shake256 => kmac256(key, label.as_bytes(), data, out),
         }
@@ -564,17 +569,19 @@ mod tests {
 
     #[test]
     fn hashes_match_their_definitions() {
-        // BLAKE3: derive_key mode with the label as context, as v12's `kdf`.
+        // BLAKE2b with a 32-byte digest and a length-prefixed label.
         let secret = [9u8; 32];
         assert_eq!(
-            HashId::Blake3.hash("tarnet epoch v2", &[&secret]),
-            blake3::derive_key("tarnet epoch v2", &secret)
+            HashId::Blake2b256.hash("tarnet epoch v2", &[&secret]),
+            hex("7e0d14374d5078f7d1ffd50746baea9582c141cc8b223c060439430509684517").as_slice()
         );
-        // SHAKE256 is the identity hash H.
+        // SHAKE256 retains its original suite encoding.
         assert_eq!(
             HashId::Shake256.hash("tarnet test", &[b"a", b"bc"]),
             tarnet_api::bundle::h("tarnet test", &[b"abc"])
         );
+        let tag = HashId::Blake2b256.mac16(&key(), "tarnet epoch v2", &[&secret]);
+        assert_eq!(tag.as_slice(), hex("97c5804f73983c5dcbb3f7cc89408ab4"));
         // Labels separate MACs under one key.
         for h in HashId::ALL {
             assert_ne!(h.mac16(&key(), "a", &[b"x"]), h.mac16(&key(), "b", &[b"x"]), "{h}");
@@ -602,10 +609,10 @@ mod tests {
     fn policy_chooses_by_its_own_ranking() {
         let us = SuitePolicy::default();
         // The peer prefers SHAKE256 and Serpent; we still pick by our ranking.
-        let offer = Offer { hashes: vec![2, 1], ciphers: vec![3, 1], kems: vec![4] };
+        let offer = Offer { hashes: vec![2, 3], ciphers: vec![3, 1], kems: vec![4] };
         assert_eq!(
             us.choose(&offer),
-            Some(Choice { hash: HashId::Blake3, cipher: CipherId::ChaCha })
+            Some(Choice { hash: HashId::Blake2b256, cipher: CipherId::ChaCha })
         );
         // Unknown ids from a newer peer are skipped.
         let offer = Offer { hashes: vec![0x7777, 2], ciphers: vec![0x7777, 3], kems: vec![0x77, 4] };
@@ -619,17 +626,17 @@ mod tests {
 
     #[test]
     fn refusal_removes_entries_and_never_empties_a_registry() {
-        let p = SuitePolicy::refusing(&["blake3".into(), "aes".into()]).unwrap();
+        let p = SuitePolicy::refusing(&["blake2b-256".into(), "aes".into()]).unwrap();
         assert_eq!(p.hashes(), [HashId::Shake256]);
         assert_eq!(p.ciphers(), [CipherId::ChaCha, CipherId::Serpent]);
         assert_eq!(p.accept(1, 1), None);
         assert!(p.accept(2, 3).is_some());
-        assert!(!p.offer().has_hash(HashId::Blake3));
+        assert!(!p.offer().has_hash(HashId::Blake2b256));
 
         let serpent_only = SuitePolicy::refusing(&["chacha".into(), "aes".into()]).unwrap();
         assert_eq!(serpent_only.preferred().cipher, CipherId::Serpent);
 
-        assert!(SuitePolicy::refusing(&["blake3".into(), "shake256".into()]).is_err());
+        assert!(SuitePolicy::refusing(&["blake2b-256".into(), "shake256".into()]).is_err());
         assert!(SuitePolicy::refusing(&["chacha".into(), "aes".into(), "serpent".into()]).is_err());
         // A name this build doesn't have is ignored, not an error (a release may drop one).
         assert!(SuitePolicy::refusing(&["md5".into()]).is_ok());

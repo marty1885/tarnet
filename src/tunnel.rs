@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn a_replacement_waits_for_the_initiator_and_a_replay_never_takes_over() {
-        let (ia, ib) = (PeerId([1; 32]), PeerId([2; 32]));
+        let (ia, ib) = (PeerId([1; 64]), PeerId([2; 64]));
         // A live tunnel, both ends.
         let mut a = Tunnel::new(ib, SUITE, &[1; 32], &[3; 32], true);
         let mut b = Tunnel::new(ia, SUITE, &[1; 32], &[3; 32], false);
@@ -374,15 +374,15 @@ mod tests {
 
     #[test]
     fn keys_bind_the_transcript() {
-        let mut a = Tunnel::new(PeerId([2; 32]), SUITE, &[1; 32], &[3; 32], true);
-        let mut b = Tunnel::new(PeerId([1; 32]), SUITE, &[1; 32], &[4; 32], false);
+        let mut a = Tunnel::new(PeerId([2; 64]), SUITE, &[1; 32], &[3; 32], true);
+        let mut b = Tunnel::new(PeerId([1; 64]), SUITE, &[1; 32], &[4; 32], false);
         let ct = a.encrypt(b"x").unwrap();
         assert!(b.decrypt(&ct).is_err());
     }
 
     #[test]
     fn replacement_keeps_stragglers_readable() {
-        let (ia, ib) = (PeerId([1; 32]), PeerId([2; 32]));
+        let (ia, ib) = (PeerId([1; 64]), PeerId([2; 64]));
         let mut a = Tunnel::new(ib, SUITE, &[1; 32], &[3; 32], true);
         let b = Tunnel::new(ia, SUITE, &[1; 32], &[3; 32], false);
         let old_msg = a.encrypt(b"sent before the rekey").unwrap();
@@ -401,8 +401,8 @@ mod tests {
 
     #[test]
     fn only_the_initiator_rekeys_and_only_when_due() {
-        let mut a = Tunnel::new(PeerId([2; 32]), SUITE, &[1; 32], &[3; 32], true);
-        let b = Tunnel::new(PeerId([1; 32]), SUITE, &[1; 32], &[3; 32], false);
+        let mut a = Tunnel::new(PeerId([2; 64]), SUITE, &[1; 32], &[3; 32], true);
+        let b = Tunnel::new(PeerId([1; 64]), SUITE, &[1; 32], &[3; 32], false);
         assert!(!a.needs_rekey());
         a.created_at -= crate::link::REKEY_MAX_AGE;
         assert!(a.needs_rekey());
@@ -415,24 +415,24 @@ mod tests {
     fn the_table_is_bounded_and_keeps_tunnels_in_use() {
         let mut table = TunnelTable::new();
         for i in 0..MAX_TUNNELS as u32 {
-            let mut id = [0u8; 32];
+            let mut id = [0u8; 64];
             id[..4].copy_from_slice(&i.to_be_bytes());
             table.add(Tunnel::new(PeerId(id), SUITE, &[1; 32], &[0x5a; 32], false));
         }
         // The first is in use; adding one more evicts some other.
-        let first = PeerId([0; 32]);
+        let first = PeerId([0; 64]);
         table.get_mut(&first).unwrap().encrypt(b"x").unwrap();
-        table.add(Tunnel::new(PeerId([0xFF; 32]), SUITE, &[1; 32], &[0x5a; 32], false));
+        table.add(Tunnel::new(PeerId([0xFF; 64]), SUITE, &[1; 32], &[0x5a; 32], false));
         assert_eq!(table.tunnels.len(), MAX_TUNNELS);
         assert!(table.get(&first).is_some());
-        assert!(table.get(&PeerId([0xFF; 32])).is_some());
+        assert!(table.get(&PeerId([0xFF; 64])).is_some());
     }
 
     #[test]
     fn tunnel_encrypt_decrypt() {
         let shared = [42u8; 32];
-        let mut initiator = Tunnel::new(PeerId([2; 32]), SUITE, &shared, &[0x5a; 32], true);
-        let mut responder = Tunnel::new(PeerId([1; 32]), SUITE, &shared, &[0x5a; 32], false);
+        let mut initiator = Tunnel::new(PeerId([2; 64]), SUITE, &shared, &[0x5a; 32], true);
+        let mut responder = Tunnel::new(PeerId([1; 64]), SUITE, &shared, &[0x5a; 32], false);
 
         let msg = b"end-to-end encrypted data";
         let encrypted = initiator.encrypt(msg).unwrap();
@@ -448,8 +448,8 @@ mod tests {
     #[test]
     fn tunnel_tamper_detected() {
         let shared = [42u8; 32];
-        let mut initiator = Tunnel::new(PeerId([2; 32]), SUITE, &shared, &[0x5a; 32], true);
-        let mut responder = Tunnel::new(PeerId([1; 32]), SUITE, &shared, &[0x5a; 32], false);
+        let mut initiator = Tunnel::new(PeerId([2; 64]), SUITE, &shared, &[0x5a; 32], true);
+        let mut responder = Tunnel::new(PeerId([1; 64]), SUITE, &shared, &[0x5a; 32], false);
 
         let mut encrypted = initiator.encrypt(b"data").unwrap();
         encrypted[SEQ_SIZE] ^= 0xff;
@@ -459,8 +459,8 @@ mod tests {
     #[test]
     fn tunnel_accepts_reordering_and_rejects_replay() {
         let shared = [7u8; 32];
-        let mut sender = Tunnel::new(PeerId([2; 32]), SUITE, &shared, &[0x5a; 32], true);
-        let mut receiver = Tunnel::new(PeerId([1; 32]), SUITE, &shared, &[0x5a; 32], false);
+        let mut sender = Tunnel::new(PeerId([2; 64]), SUITE, &shared, &[0x5a; 32], true);
+        let mut receiver = Tunnel::new(PeerId([1; 64]), SUITE, &shared, &[0x5a; 32], false);
         let first = sender.encrypt(b"first").unwrap();
         let second = sender.encrypt(b"second").unwrap();
 
@@ -472,8 +472,8 @@ mod tests {
     #[test]
     fn unauthenticated_sequence_does_not_advance_replay_window() {
         let shared = [8u8; 32];
-        let mut sender = Tunnel::new(PeerId([2; 32]), SUITE, &shared, &[0x5a; 32], true);
-        let mut receiver = Tunnel::new(PeerId([1; 32]), SUITE, &shared, &[0x5a; 32], false);
+        let mut sender = Tunnel::new(PeerId([2; 64]), SUITE, &shared, &[0x5a; 32], true);
+        let mut receiver = Tunnel::new(PeerId([1; 64]), SUITE, &shared, &[0x5a; 32], false);
         let valid = sender.encrypt(b"valid").unwrap();
         let mut forged = valid.clone();
         forged[..SEQ_SIZE].copy_from_slice(&u64::MAX.to_be_bytes());
@@ -486,8 +486,8 @@ mod tests {
     fn tunnel_table_peer_keyed() {
         let mut table = TunnelTable::new();
         let shared = [42u8; 32];
-        let peer_a = PeerId([1; 32]);
-        let peer_b = PeerId([2; 32]);
+        let peer_a = PeerId([1; 64]);
+        let peer_b = PeerId([2; 64]);
 
         let tunnel_a = Tunnel::new(peer_a, SUITE, &shared, &[0x5a; 32], true);
         let tunnel_b = Tunnel::new(peer_b, SUITE, &shared, &[0x5a; 32], true);
@@ -497,7 +497,7 @@ mod tests {
 
         assert!(table.get(&peer_a).is_some());
         assert!(table.get(&peer_b).is_some());
-        assert!(table.get(&PeerId([3; 32])).is_none());
+        assert!(table.get(&PeerId([3; 64])).is_none());
 
         table.remove(&peer_a);
         assert!(table.get(&peer_a).is_none());

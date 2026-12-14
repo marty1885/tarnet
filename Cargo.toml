@@ -16,7 +16,6 @@ aes-gcm = { version = "0.10", default-features = false, features = ["aes", "allo
 ctr = "0.9"
 serpent = "0.5"
 sha3 = "0.10"
-blake3 = "1"
 sha2 = "0.10"
 rand = "0.8"
 zeroize = { version = "1", features = ["derive"] }

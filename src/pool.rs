@@ -30,7 +30,7 @@ const POOL_ROOT_CONTEXT: &str = "tarnet pool root v2";
 /// Derive the pool root ServiceId for a closed pool from its shared key: a
 /// name every member computes alone, so `H`.
 pub fn closed_pool_root(key: &[u8; 32]) -> ServiceId {
-    ServiceId(tarnet_api::bundle::h(POOL_ROOT_CONTEXT, &[key]))
+    ServiceId(tarnet_api::bundle::h64(POOL_ROOT_CONTEXT, &[key]))
 }
 
 /// Derive the pool root for any pool kind.
@@ -632,7 +632,7 @@ mod tests {
     #[test]
     fn pool_seal_names_its_pair() {
         use crate::suite::{CipherId, Choice, HashId};
-        let zone = ServiceId([5; 32]);
+        let zone = ServiceId([5; 64]);
         for &hash in HashId::ALL {
             for &cipher in CipherId::ALL {
                 let suite = Choice { hash, cipher };

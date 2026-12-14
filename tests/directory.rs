@@ -567,7 +567,7 @@ async fn route_search_reaches_nodes_the_directory_cannot() {
 async fn route_search_for_a_missing_node_ends() {
     init_log();
     let nodes = chain_without_landmarks(6, 3).await;
-    let nobody = PeerId([0x5A; 32]);
+    let nobody = PeerId([0x5A; 64]);
     let started = std::time::Instant::now();
     assert!(nodes[0].route_search(&nobody).await.is_none());
     let took = started.elapsed();

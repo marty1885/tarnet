@@ -36,7 +36,7 @@ impl Default for Config {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CryptoConfig {
-    /// Names: "blake3", "shake256", "chacha", "aes", "serpent",
+    /// Names: "blake2b-256", "shake256", "chacha", "aes", "serpent",
     /// "mlkem1024_p521", "hqc256_p521", and signature algorithms by their
     /// bundle names ("ml-dsa-44", "ml-dsa-65", "ml-dsa-87", "falcon-512",
     /// "slh-dsa-shake-128f", "slh-dsa-shake-256s", "slh-dsa-sha2-256s",
@@ -323,8 +323,8 @@ pub struct ResolvedConfig {
     pub socket_path: PathBuf,
 }
 
-const IDENTITY_FILENAME: &str = "identity.key";
-const STATE_FILENAME: &str = "state.redb";
+const IDENTITY_FILENAME: &str = "identity-blake512.key";
+const STATE_FILENAME: &str = "state-blake512.redb";
 
 /// Merge defaults, config file, and CLI overrides into a final resolved config.
 pub fn resolve(

@@ -9,7 +9,7 @@ pub fn parse_mainline_addr(addr: &str) -> Result<PeerId> {
     let hex_str = addr
         .strip_prefix(MAINLINE_PREFIX)
         .ok_or_else(|| Error::Wire("not a mainline address".into()))?;
-    let bytes: [u8; 32] = tarnet_api::hex_decode(hex_str)
+    let bytes: [u8; 64] = tarnet_api::hex_decode(hex_str)
         .and_then(|v| v.try_into().ok())
         .ok_or_else(|| Error::Wire("invalid hex in mainline address".into()))?;
     Ok(PeerId(bytes))
@@ -87,16 +87,16 @@ mod tests {
     #[cfg(feature = "mainline-bootstrap")]
     #[test]
     fn mainline_info_hash_uses_the_v0_namespace() {
-        let hash = mainline_info_hash(&PeerId([0; 32]));
-        assert_eq!(tarnet_api::hex(&hash), "bdf73245bbfbcb7b12ff23de31976edbaa8afe2f");
+        let hash = mainline_info_hash(&PeerId([0; 64]));
+        assert_eq!(tarnet_api::hex(&hash), "d71821b66e9e0a35cba21607e75d2c24f8a0728b");
     }
 
     #[test]
     fn parse_mainline_addr_roundtrip() {
-        let pid = PeerId([0xab; 32]);
+        let pid = PeerId([0xab; 64]);
         let addr = format_mainline_addr(&pid);
         assert!(addr.starts_with(MAINLINE_PREFIX));
-        assert_eq!(addr.len(), MAINLINE_PREFIX.len() + 64);
+        assert_eq!(addr.len(), MAINLINE_PREFIX.len() + 128);
         let parsed = parse_mainline_addr(&addr).unwrap();
         assert_eq!(parsed, pid);
     }
@@ -108,7 +108,7 @@ mod tests {
 
     #[test]
     fn parse_mainline_addr_bad_hex() {
-        let bad = format!("mainline:{}", "zz".repeat(32));
+        let bad = format!("mainline:{}", "zz".repeat(64));
         assert!(parse_mainline_addr(&bad).is_err());
     }
 }

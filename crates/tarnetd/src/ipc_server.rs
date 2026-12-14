@@ -1243,13 +1243,13 @@ mod tests {
         a.watched.lock().unwrap().insert(key);
         let watch = NodeEvent::Watch(tarnet_api::service::WatchEvent {
             key,
-            signer: PeerId([0; 32]),
+            signer: PeerId([0; 64]),
             value: Vec::new(),
         });
         assert!(a.wants(&watch));
         assert!(!b.wants(&watch));
         let data = NodeEvent::Data {
-            peer: PeerId([0; 32]),
+            peer: PeerId([0; 64]),
             payload: Vec::new(),
         };
         assert!(!a.wants(&data), "raw events are opt-in");
@@ -1274,12 +1274,12 @@ mod tests {
     #[test]
     fn another_clients_throwaway_is_off_limits() {
         let shared = Shared::default();
-        let sid = ServiceId([3; 32]);
+        let sid = ServiceId([3; 64]);
         shared.ephemeral_owner.lock().unwrap().insert(sid, 1);
         assert!(client(1).may_use(&shared, &sid));
         assert!(!client(2).may_use(&shared, &sid));
         assert!(
-            client(2).may_use(&shared, &ServiceId([4; 32])),
+            client(2).may_use(&shared, &ServiceId([4; 64])),
             "ordinary identities are shared"
         );
     }

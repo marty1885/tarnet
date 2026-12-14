@@ -134,8 +134,8 @@ mod tests {
     #[test]
     fn ratchet_matches_between_ends_and_forgets_old_epochs() {
         let e = 1u64 << EPOCH_BITS;
-        let mut send = Ratchet::new(HashId::Blake3, [1; 32]);
-        let mut recv = Ratchet::new(HashId::Blake3, [1; 32]);
+        let mut send = Ratchet::new(HashId::Blake2b256, [1; 32]);
+        let mut recv = Ratchet::new(HashId::Blake2b256, [1; 32]);
         let k0 = send.send_key(5);
         assert_eq!(recv.recv_candidate(5), Some(k0));
         let k2 = send.send_key(2 * e + 1);

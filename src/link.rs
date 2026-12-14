@@ -3562,12 +3562,12 @@ mod tests {
 
             // Initiator: the responder's ciphertext.
             let (a, b) = lossy_pair(&[], &[]);
-            let (_, ct) = KemKeypair::encapsulate_to(&eph.kem_pubkey_bytes(), KemAlgo::MlKem1024P521, HashId::Blake3).unwrap();
+            let (_, ct) = KemKeypair::encapsulate_to(&eph.kem_pubkey_bytes(), KemAlgo::MlKem1024P521, HashId::Blake2b256).unwrap();
             let resp = HandshakeResponse {
                 version: WIRE_VERSION_MAX,
                 min_version: WIRE_VERSION_MIN,
                 max_version: WIRE_VERSION_MAX,
-                hash: 1,
+                hash: HashId::Blake2b256.as_u16(),
                 cipher: 1,
                 auth_algorithm: identity::policy::machine()[0],
                 nonce: [7; 32],
@@ -3840,10 +3840,10 @@ mod tests {
     #[test]
     fn confirm_hash_depends_on_hash_and_session() {
         let secret = [99u8; 32];
-        let h = compute_confirm_hash(HashId::Blake3, &secret, &[1; 32]);
-        assert_eq!(h, compute_confirm_hash(HashId::Blake3, &secret, &[1; 32]));
+        let h = compute_confirm_hash(HashId::Blake2b256, &secret, &[1; 32]);
+        assert_eq!(h, compute_confirm_hash(HashId::Blake2b256, &secret, &[1; 32]));
         assert_ne!(h, compute_confirm_hash(HashId::Shake256, &secret, &[1; 32]));
-        assert_ne!(h, compute_confirm_hash(HashId::Blake3, &[0u8; 32], &[1; 32]));
+        assert_ne!(h, compute_confirm_hash(HashId::Blake2b256, &[0u8; 32], &[1; 32]));
     }
 
     fn policy(refuse: &[&str]) -> SuitePolicy {
@@ -3855,11 +3855,11 @@ mod tests {
     #[tokio::test]
     async fn handshake_negotiates_every_policy_pair() {
         let cases: &[(&[&str], &[&str], Choice)] = &[
-            (&[], &[], Choice { hash: HashId::Blake3, cipher: CipherId::ChaCha }),
-            (&["blake3"], &[], Choice { hash: HashId::Shake256, cipher: CipherId::ChaCha }),
-            (&[], &["chacha"], Choice { hash: HashId::Blake3, cipher: CipherId::Aes }),
-            (&["chacha", "aes"], &[], Choice { hash: HashId::Blake3, cipher: CipherId::Serpent }),
-            (&["blake3", "chacha"], &["aes"], Choice { hash: HashId::Shake256, cipher: CipherId::Serpent }),
+            (&[], &[], Choice { hash: HashId::Blake2b256, cipher: CipherId::ChaCha }),
+            (&["blake2b-256"], &[], Choice { hash: HashId::Shake256, cipher: CipherId::ChaCha }),
+            (&[], &["chacha"], Choice { hash: HashId::Blake2b256, cipher: CipherId::Aes }),
+            (&["chacha", "aes"], &[], Choice { hash: HashId::Blake2b256, cipher: CipherId::Serpent }),
+            (&["blake2b-256", "chacha"], &["aes"], Choice { hash: HashId::Shake256, cipher: CipherId::Serpent }),
         ];
         for (refuse_i, refuse_r, expected) in cases {
             let (a, b) = lossy_pair(&[], &[]);
@@ -3921,7 +3921,7 @@ mod tests {
     /// Policies with no hash (or no cipher) in common: the responder refuses.
     #[tokio::test]
     async fn handshake_fails_without_a_common_pair() {
-        for (refuse_i, refuse_r) in [(&["blake3"][..], &["shake256"][..]), (&["chacha", "aes"], &["serpent"])] {
+        for (refuse_i, refuse_r) in [(&["blake2b-256"][..], &["shake256"][..]), (&["chacha", "aes"], &["serpent"])] {
             let (a, b) = lossy_pair(&[], &[]);
             let (ia, ib) = (Keypair::generate(), Keypair::generate());
             let (r, _) = tokio::join!(
@@ -3969,7 +3969,7 @@ mod tests {
         let mitm = tokio::spawn(relay(mid_i, mid_r, |frame| {
             let w = WireMessage::decode(&frame).unwrap();
             let mut hello = HandshakeHello::from_bytes(&w.payload).unwrap();
-            hello.offer.hashes.retain(|h| *h != HashId::Blake3.as_u16());
+            hello.offer.hashes.retain(|h| *h != HashId::Blake2b256.as_u16());
             hello.offer.ciphers.retain(|c| *c != CipherId::ChaCha.as_u16());
             hello.to_wire().encode()
         }));
@@ -4003,17 +4003,17 @@ mod tests {
         let identity = Keypair::generate();
         let init = tokio::spawn({
             let identity = identity.clone();
-            async move { PeerLink::initiator_with(Box::new(a), &identity, None, policy(&["blake3"])).await }
+            async move { PeerLink::initiator_with(Box::new(a), &identity, None, policy(&["blake2b-256"])).await }
         });
         let mut buf = vec![0u8; 70000];
         let n = b.recv(&mut buf).await.unwrap();
         let hello = HandshakeHello::from_bytes(&WireMessage::decode(&buf[..n]).unwrap().payload).unwrap();
-        let (_, ct) = KemKeypair::encapsulate_to(&hello.eph_kem_pubkey, KemAlgo::MlKem1024P521, HashId::Blake3).unwrap();
+        let (_, ct) = KemKeypair::encapsulate_to(&hello.eph_kem_pubkey, KemAlgo::MlKem1024P521, HashId::Blake2b256).unwrap();
         let resp = HandshakeResponse {
             version: WIRE_VERSION_MAX,
             min_version: WIRE_VERSION_MIN,
             max_version: WIRE_VERSION_MAX,
-            hash: HashId::Blake3.as_u16(),
+            hash: HashId::Blake2b256.as_u16(),
             cipher: CipherId::ChaCha.as_u16(),
             auth_algorithm: identity::policy::machine()[0],
             nonce: [7; 32],

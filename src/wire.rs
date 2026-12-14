@@ -550,7 +550,7 @@ pub const ROUTE_REQ_FULL_DUMP: u8 = 0x01;
 /// `RouteRequest` flag: ask for a newer seqno for one destination.
 pub const ROUTE_REQ_SEQNO: u8 = 0x02;
 /// Wire size of one route entry.
-pub const ROUTE_ENTRY_SIZE: usize = 32 + 2 + 2 + 1;
+pub const ROUTE_ENTRY_SIZE: usize = 64 + 2 + 2 + 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouteEntry {
@@ -570,7 +570,7 @@ impl RouteEntry {
 }
 
 /// RouteUpdate: flags(u8) || degree(u8) || dump_id(u16) || chunk_index(u16) || count(u16) || count × entry || ext.
-/// Entry: dest(32) || seqno(u16) || metric(u16) || eflags(u8). Extensions
+/// Entry: dest(64) || seqno(u16) || metric(u16) || eflags(u8). Extensions
 /// apply to the message. Per-route metadata can be keyed by destination
 /// inside an extension, leaving the packed entries fixed-size.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -613,7 +613,7 @@ impl RouteUpdateMsg {
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
             entries.push(RouteEntry {
-                dest: PeerId(r.read_array::<32>()?),
+                dest: PeerId(r.read_array::<64>()?),
                 seqno: r.read_u16()?,
                 metric: r.read_u16()?,
                 eflags: r.read_u8()?,
@@ -688,7 +688,7 @@ impl RouteDigestMsg {
 }
 impl_to_wire!(RouteDigestMsg => MessageType::RouteDigest);
 
-/// RouteRequest: flags(u8) || [dest(32) || seqno(u16) || hop_count(u8)] iff SEQNO || ext (none defined).
+/// RouteRequest: flags(u8) || [dest(64) || seqno(u16) || hop_count(u8)] iff SEQNO || ext (none defined).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteRequestMsg {
     pub full_dump: bool,
@@ -720,7 +720,7 @@ impl RouteRequestMsg {
         let mut r = Reader::new(data);
         let flags = r.read_u8()?;
         let seqno = if flags & ROUTE_REQ_SEQNO != 0 {
-            Some((PeerId(r.read_array::<32>()?), r.read_u16()?, r.read_u8()?))
+            Some((PeerId(r.read_array::<64>()?), r.read_u16()?, r.read_u8()?))
         } else {
             None
         };
@@ -779,7 +779,7 @@ pub struct Sample {
 }
 
 /// SampleResult: token(32) || status(u8) ||
-/// [peer(32) || count(u8) || count × path(32) || addr_len(u32) ||
+/// [peer(64) || count(u8) || count × path(64) || addr_len(u32) ||
 /// address_record(addr_len)] iff status 0 || ext.
 /// `path` holds the walk's last nodes before `peer`, nearest it first: hints
 /// that reach `peer` without saying where the walk began. `addr_len` 0 means
@@ -814,7 +814,7 @@ impl SampleResultMsg {
         let token = r.read_array::<32>()?;
         let sample = match r.read_u8()? {
             0 => {
-                let peer = PeerId(r.read_array::<32>()?);
+                let peer = PeerId(r.read_array::<64>()?);
                 let path = r.read_peers(READ_PEERS_MAX, "SampleResult path")?;
                 let addr_len = r.read_len()?;
                 let address = if addr_len == 0 {
@@ -862,8 +862,8 @@ pub struct AddressEntry {
 }
 
 /// A node's signed address:
-/// `peer(32) || seq(u64) || ttl_secs(u32) || count(u8) ||
-/// count × (landmark(32) || path_len(u8) || path(32 × path_len)) || ext ||
+/// `peer(64) || seq(u64) || ttl_secs(u32) || count(u8) ||
+/// count × (landmark(64) || path_len(u8) || path(32 × path_len)) || ext ||
 /// signer_algo(u8) || pk_len(u32) || signer_pubkey || sig_len(u32) || signature`,
 /// signed over `"tarnet address v3"` and the body except its mutable TTL.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -880,7 +880,7 @@ pub struct AddressRecord {
 
 impl AddressRecord {
     fn body(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(45 + self.entries.len() * (33 + 32 * PATH_MAX));
+        let mut buf = Vec::with_capacity(77 + self.entries.len() * (65 + 64 * PATH_MAX));
         buf.extend_from_slice(self.peer.as_bytes());
         buf.extend_from_slice(&self.seq.to_be_bytes());
         buf.extend_from_slice(&self.ttl_secs.to_be_bytes());
@@ -918,8 +918,9 @@ impl AddressRecord {
     pub fn signed_bytes(&self) -> Vec<u8> {
         let body = self.body();
         let mut msg = b"tarnet address v3".to_vec();
-        msg.extend_from_slice(&body[..40]); // peer and sequence
-        msg.extend_from_slice(&body[44..]); // entries and ext; remaining TTL is mutable
+        let ttl_at = tarnet_api::types::ID_LEN + 8;
+        msg.extend_from_slice(&body[..ttl_at]); // peer and sequence
+        msg.extend_from_slice(&body[ttl_at + 4..]); // entries and ext; remaining TTL is mutable
         msg
     }
 
@@ -960,7 +961,7 @@ impl AddressRecord {
     }
 
     fn read(r: &mut Reader) -> Result<Self> {
-        let peer = PeerId(r.read_array::<32>()?);
+        let peer = PeerId(r.read_array::<64>()?);
         let seq = r.read_u64()?;
         let ttl_secs = r.read_u32()?;
         let count = r.read_u8()? as usize;
@@ -969,7 +970,7 @@ impl AddressRecord {
         }
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
-            let landmark = PeerId(r.read_array::<32>()?);
+            let landmark = PeerId(r.read_array::<64>()?);
             let path = r.read_peers(READ_PEERS_MAX, "address path")?;
             entries.push(AddressEntry { landmark, path });
         }
@@ -1005,7 +1006,7 @@ impl AddressRecord {
 pub const ROUTE_SEARCH_MAX_TTL: u8 = 16;
 pub const ROUTE_SEARCH_PATH_MAX: usize = ROUTE_SEARCH_MAX_TTL as usize + 1;
 
-/// RouteSearch: nonce(16) || target(32) || ttl(u8) || ext. A deduplicated flood for
+/// RouteSearch: nonce(16) || target(64) || ttl(u8) || ext. A deduplicated flood for
 /// a node the directory can't place. No originator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteSearchMsg {
@@ -1029,7 +1030,7 @@ impl RouteSearchMsg {
         let mut r = Reader::new(data);
         let msg = Self {
             nonce: r.read_array::<16>()?,
-            target: PeerId(r.read_array::<32>()?),
+            target: PeerId(r.read_array::<64>()?),
             ttl: r.read_u8()?,
             ext: r.read_ext_lenient()?,
         };
@@ -1039,7 +1040,7 @@ impl RouteSearchMsg {
 }
 impl_to_wire!(RouteSearchMsg => MessageType::RouteSearch);
 
-/// RouteSearchFound: nonce(16) || target(32) || count(u8) || count × peer(32) || ext.
+/// RouteSearchFound: nonce(16) || target(64) || count(u8) || count × peer(64) || ext.
 /// `hops` starts with the node that answered (it has a route to `target`, or
 /// is it); each node on the way back appends itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1063,7 +1064,7 @@ impl RouteSearchFoundMsg {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         let mut r = Reader::new(data);
         let nonce = r.read_array::<16>()?;
-        let target = PeerId(r.read_array::<32>()?);
+        let target = PeerId(r.read_array::<64>()?);
         let hops = r.read_peers(READ_PEERS_MAX.max(ROUTE_SEARCH_PATH_MAX), "RouteSearchFound")?;
         let ext = r.read_ext_lenient()?;
         r.finish()?;
@@ -1072,7 +1073,7 @@ impl RouteSearchFoundMsg {
 }
 impl_to_wire!(RouteSearchFoundMsg => MessageType::RouteSearchFound);
 
-/// DirPublish: landmark(32) || replica(u8) || rec_len(u32) || address_record
+/// DirPublish: landmark(64) || replica(u8) || rec_len(u32) || address_record
 /// || ext. Routed toward the landmark, which stores the record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirPublishMsg {
@@ -1095,7 +1096,7 @@ impl DirPublishMsg {
 
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         let mut r = Reader::new(data);
-        let landmark = PeerId(r.read_array::<32>()?);
+        let landmark = PeerId(r.read_array::<64>()?);
         let replica = r.read_u8()?;
         let record = AddressRecord::from_bytes(&r.read_vec()?)?;
         let ext = r.read_ext_lenient()?;
@@ -1113,8 +1114,8 @@ impl_to_wire!(DirPublishMsg => MessageType::DirPublish);
 /// `DirLookup` flag: still in the random-walk phase.
 pub const DIR_LOOKUP_WALKING: u8 = 0x01;
 
-/// DirLookup: flags(u8) || lookup_token(32) || target(32) || replica(u8) ||
-/// landmark(32) || ext. No originator; `landmark` is all zero while walking
+/// DirLookup: flags(u8) || lookup_token(32) || target(64) || replica(u8) ||
+/// landmark(64) || ext. No originator; `landmark` is all zero while walking
 /// and set by the node that ends the walk. Flag bits 1-3 must be zero (a
 /// future flag old nodes must not miss); bits 4-7 are ignored.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1150,9 +1151,9 @@ impl DirLookupMsg {
             walking: flags & DIR_LOOKUP_WALKING != 0,
             other_flags: flags & 0xfe,
             token: r.read_array::<32>()?,
-            target: PeerId(r.read_array::<32>()?),
+            target: PeerId(r.read_array::<64>()?),
             replica: r.read_u8()?,
-            landmark: PeerId(r.read_array::<32>()?),
+            landmark: PeerId(r.read_array::<64>()?),
             ext: r.read_ext_lenient()?,
         };
         r.finish()?;
@@ -1204,7 +1205,7 @@ impl DirResultMsg {
 }
 impl_to_wire!(DirResultMsg => MessageType::DirResult);
 
-/// PathTrace: token(32) || target(32) || count(u8) || count × peer(32) || ext.
+/// PathTrace: token(32) || target(64) || count(u8) || count × peer(64) || ext.
 /// Routed toward `target`; every node appends itself, starting with the
 /// origin. The target answers `PathTraceResult` with the whole list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1228,7 +1229,7 @@ impl PathTraceMsg {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         let mut r = Reader::new(data);
         let token = r.read_array::<32>()?;
-        let target = PeerId(r.read_array::<32>()?);
+        let target = PeerId(r.read_array::<64>()?);
         let path = r.read_peers(READ_PEERS_MAX, "PathTrace")?;
         let ext = r.read_ext_lenient()?;
         r.finish()?;
@@ -1242,7 +1243,7 @@ impl PathTraceMsg {
 }
 impl_to_wire!(PathTraceMsg => MessageType::PathTrace);
 
-/// PathTraceResult: token(32) || count(u8) || count × peer(32) || ext. Returns
+/// PathTraceResult: token(32) || count(u8) || count × peer(64) || ext. Returns
 /// along the listed path: each node passes it to the entry before its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathTraceResultMsg {
@@ -1383,7 +1384,7 @@ impl Default for WalkHeader {
 
 /// DhtPut: walk_header || record
 ///
-/// record: key(64) || record_type(u8) || sequence(u64) || signer(32) || ttl(u32)
+/// record: key(64) || record_type(u8) || sequence(u64) || signer(64) || ttl(u32)
 ///   || ext || value_len(u32) || value || sig_len(u32) || signature || signer_algo(u8)
 ///   || pk_len(u32) || signer_pubkey
 ///
@@ -1547,10 +1548,10 @@ impl DhtGetCancelMsg {
 }
 impl_to_wire!(DhtGetCancelMsg => MessageType::DhtGetCancel);
 
-/// CertRequest: `sid(32) || cert_id(32) || offset(u32) || ext`.
+/// CertRequest: `sid(64) || cert_id(32) || offset(u32) || ext`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertRequestMsg {
-    pub sid: [u8; 32],
+    pub sid: [u8; 64],
     pub cert_id: [u8; 32],
     pub offset: u32,
     pub ext: Ext,
@@ -1568,7 +1569,7 @@ impl CertRequestMsg {
 
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         let mut r = Reader::new(data);
-        let sid = r.read_array::<32>()?;
+        let sid = r.read_array::<64>()?;
         let cert_id = r.read_array::<32>()?;
         let offset = r.read_u32()?;
         let ext = r.read_ext(&[])?;
@@ -1578,11 +1579,11 @@ impl CertRequestMsg {
 }
 impl_to_wire!(CertRequestMsg => MessageType::CertRequest);
 
-/// CertChunk: `sid(32) || cert_id(32) || total(u32) || offset(u32) || ext ||
+/// CertChunk: `sid(64) || cert_id(32) || total(u32) || offset(u32) || ext ||
 /// data`. `total` 0: the sender doesn't have the certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertChunkMsg {
-    pub sid: [u8; 32],
+    pub sid: [u8; 64],
     pub cert_id: [u8; 32],
     pub total: u32,
     pub offset: u32,
@@ -1611,7 +1612,7 @@ impl CertChunkMsg {
 
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         let mut r = Reader::new(data);
-        let sid = r.read_array::<32>()?;
+        let sid = r.read_array::<64>()?;
         let cert_id = r.read_array::<32>()?;
         let total = r.read_u32()?;
         let offset = r.read_u32()?;
@@ -1674,7 +1675,7 @@ fn write_record_body(buf: &mut Vec<u8>, r: RecordBody<'_>) {
 }
 
 impl DhtResponseRecord {
-    /// Encode: record_type(u8) || sequence(u64 BE) || signer(32) || ttl(u32 BE) || ext || value_len(u32 BE) || value || sig_len(u32 BE) || signature || signer_algo(u8) || signer_pk_len(u32 BE) || signer_pubkey
+    /// Encode: record_type(u8) || sequence(u64 BE) || signer(64) || ttl(u32 BE) || ext || value_len(u32 BE) || value || sig_len(u32 BE) || signature || signer_algo(u8) || signer_pk_len(u32 BE) || signer_pubkey
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::new();
         self.write(&mut buf);
@@ -1705,7 +1706,7 @@ impl DhtResponseRecord {
     fn read(r: &mut Reader) -> Result<Self> {
         let record_type = RecordType::from_u8(r.read_u8()?);
         let sequence = r.read_u64()?;
-        let signer = PeerId(r.read_array::<32>()?);
+        let signer = PeerId(r.read_array::<64>()?);
         let ttl = r.read_u32()?;
         let ext = r.read_ext_lenient()?;
         let value = r.read_vec()?;
@@ -1784,7 +1785,7 @@ impl DhtGetResponseMsg {
 impl_to_wire!(DhtGetResponseMsg => MessageType::DhtGetResponse);
 
 /// TunnelKeyExchange: `kem_algo(u8) || offer || pk_len(u32) || ephemeral_pubkey
-/// || initiator_peer_id(32) || nonce(32) || ext || signer_algo(u8) ||
+/// || initiator_peer_id(64) || nonce(32) || ext || signer_algo(u8) ||
 /// signer_pk_len(u32) || signer_pubkey || sig_len(u32) || signature`.
 /// `offer` lists the hashes and ciphers the initiator accepts
 /// (`docs/spec/agility.md`); everything before the signer is signed.
@@ -1840,7 +1841,7 @@ impl TunnelKeyExchangeMsg {
         let kem_algo = r.read_u8()?;
         let offer = r.read_offer()?;
         let ephemeral_pubkey = r.read_vec()?;
-        let initiator = r.read_array::<32>()?;
+        let initiator = r.read_array::<64>()?;
         let nonce = r.read_array::<32>()?;
         let ext = r.read_ext(&[])?;
         let signer_algo = r.read_u8()?;
@@ -1863,7 +1864,7 @@ impl TunnelKeyExchangeMsg {
 impl_to_wire!(TunnelKeyExchangeMsg => MessageType::TunnelKeyExchange);
 
 /// TunnelKeyResponse: `kem_algo(u8) || hash(u16) || cipher(u16) ||
-/// ct_len(u32) || ciphertext || responder_peer_id(32) || nonce(32) ||
+/// ct_len(u32) || ciphertext || responder_peer_id(64) || nonce(32) ||
 /// initiator_nonce(32) || ext || signer_algo(u8) || signer_pk_len(u32) ||
 /// signer_pubkey || sig_len(u32) || signature`. `hash` and `cipher` are the
 /// responder's choice from the offer.
@@ -1929,7 +1930,7 @@ impl TunnelKeyResponseMsg {
         let kem_algo = r.read_u8()?;
         let (hash, cipher) = (r.read_u16()?, r.read_u16()?);
         let ciphertext = r.read_vec()?;
-        let responder = r.read_array::<32>()?;
+        let responder = r.read_array::<64>()?;
         let nonce = r.read_array::<32>()?;
         let initiator_nonce = r.read_array::<32>()?;
         let ext = r.read_ext(&[])?;
@@ -1955,7 +1956,7 @@ impl TunnelKeyResponseMsg {
 impl_to_wire!(TunnelKeyResponseMsg => MessageType::TunnelKeyResponse);
 
 /// Data / EncryptedData: overlay-routed message.
-/// origin(32) || destination(32) || ttl(u8) || count(u8) || hints(32×count)
+/// origin(64) || destination(64) || ttl(u8) || count(u8) || hints(32×count)
 /// || ext || data. `ext` is passed on unchanged by every hop.
 /// Forwarded hop-by-hop via the routing table. TTL decremented at each hop.
 /// Used for both plaintext Data and tunnel-encrypted EncryptedData messages
@@ -1991,7 +1992,7 @@ pub type EncryptedDataMsg = DataMsg;
 
 impl DataMsg {
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(66 + 32 * self.hints.len() + self.data.len());
+        let mut buf = Vec::with_capacity(130 + 64 * self.hints.len() + self.data.len());
         buf.extend_from_slice(self.origin.as_bytes());
         buf.extend_from_slice(self.destination.as_bytes());
         buf.push(self.ttl);
@@ -2003,8 +2004,8 @@ impl DataMsg {
 
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         let mut r = Reader::new(data);
-        let origin = r.read_array::<32>()?;
-        let destination = r.read_array::<32>()?;
+        let origin = r.read_array::<64>()?;
+        let destination = r.read_array::<64>()?;
         let ttl = r.read_u8()?;
         let hints = r.read_peers(READ_PEERS_MAX, "Data hints")?;
         let ext = r.read_ext_lenient()?;
@@ -2127,7 +2128,7 @@ impl StreamAckMsg {
 /// so others can reach them through the overlay.
 ///
 /// Wire format:
-///   peer_id(32) || capabilities(u32 BE) || signaling_secret(16) || offer ||
+///   peer_id(64) || capabilities(u32 BE) || signaling_secret(16) || offer ||
 ///   transport_count(u16) || transports(u16 BE...) ||
 ///   introducer_count(u16) || introducers(PeerId...) ||
 ///   addr_count(u16) || global_addresses(ScopedAddress...) || ext
@@ -2224,10 +2225,10 @@ impl HelloRecord {
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
-        // Minimum: peer_id(32) + capabilities(4) + signaling_secret(16) +
+        // Minimum: peer_id(64) + capabilities(4) + signaling_secret(16) +
         //          transport_count(2) + introducer_count(2) + addr_count(2) = 58
         let mut r = Reader::new(data);
-        let peer_id = r.read_array::<32>()?;
+        let peer_id = r.read_array::<64>()?;
         let capabilities = r.read_u32()?;
         let signaling_secret = r.read_array::<16>()?;
         let offer = r.read_offer()?;
@@ -2240,9 +2241,9 @@ impl HelloRecord {
 
         let introducer_count = r.read_u16()? as usize;
 
-        let mut introducers = Vec::with_capacity(introducer_count.min(r.remaining() / 32));
+        let mut introducers = Vec::with_capacity(introducer_count.min(r.remaining() / 64));
         for _ in 0..introducer_count {
-            let id = r.read_array::<32>()?;
+            let id = r.read_array::<64>()?;
             introducers.push(PeerId(id));
         }
 
@@ -2572,8 +2573,8 @@ mod tests {
     fn grow_list(mut bytes: Vec<u8>, at: usize, n: usize) -> Vec<u8> {
         let old = bytes[at] as usize;
         bytes[at] = n as u8;
-        let end = at + 1 + 32 * old;
-        bytes.splice(end..end, std::iter::repeat(0xAB).take(32 * (n - old)));
+        let end = at + 1 + 64 * old;
+        bytes.splice(end..end, std::iter::repeat(0xAB).take(64 * (n - old)));
         bytes
     }
 
@@ -2609,7 +2610,7 @@ mod tests {
         ext.set(1, vec![7]);
         let req = RouteRequestMsg {
             full_dump: false,
-            seqno: Some((PeerId([8; 32]), 5, 2)),
+            seqno: Some((PeerId([8; 64]), 5, 2)),
             ext: ext.clone(),
         };
         let mut forwarded = RouteRequestMsg::from_bytes(&req.to_bytes()).unwrap();
@@ -2633,8 +2634,8 @@ mod tests {
                 ext: Default::default(),
                 token: [4; 32],
                 sample: Some(Sample {
-                    peer: PeerId([5; 32]),
-                    path: vec![PeerId([6; 32]), PeerId([7; 32])],
+                    peer: PeerId([5; 64]),
+                    path: vec![PeerId([6; 64]), PeerId([7; 64])],
                     address,
                 }),
             };
@@ -2646,26 +2647,26 @@ mod tests {
             ext: Default::default(),
             token: [4; 32],
             sample: Some(Sample {
-                peer: PeerId([5; 32]),
-                path: vec![PeerId([6; 32])],
+                peer: PeerId([5; 64]),
+                path: vec![PeerId([6; 64])],
                 address: None,
             }),
         };
-        // token(32) status(1) peer(32) count
-        let long = grow_list(ok.to_bytes(), 65, READ_PEERS_MAX + 1);
+        // token(32) status(1) peer(64) count
+        let long = grow_list(ok.to_bytes(), 97, READ_PEERS_MAX + 1);
         assert!(SampleResultMsg::from_bytes(&long).is_err());
         // Longer than this release writes, within what readers accept.
-        assert!(SampleResultMsg::from_bytes(&grow_list(ok.to_bytes(), 65, SAMPLE_PATH_MAX + 1)).is_ok());
+        assert!(SampleResultMsg::from_bytes(&grow_list(ok.to_bytes(), 97, SAMPLE_PATH_MAX + 1)).is_ok());
     }
 
     fn address_entries() -> Vec<AddressEntry> {
         vec![
             AddressEntry {
-                landmark: PeerId([1; 32]),
-                path: vec![PeerId([2; 32]), PeerId([3; 32])],
+                landmark: PeerId([1; 64]),
+                path: vec![PeerId([2; 64]), PeerId([3; 64])],
             },
             AddressEntry {
-                landmark: PeerId([4; 32]),
+                landmark: PeerId([4; 64]),
                 path: Vec::new(),
             },
         ]
@@ -2701,7 +2702,7 @@ mod tests {
     fn hello_record_skips_address_scopes_it_does_not_know() {
         use crate::types::{AddressScope, ScopedAddress, TransportType};
         let hello = HelloRecord {
-            peer_id: PeerId([0x55; 32]),
+            peer_id: PeerId([0x55; 64]),
             capabilities: 0,
             signaling_secret: [0xCC; 16],
             offer: crate::suite::SuitePolicy::default().offer(),
@@ -2728,9 +2729,9 @@ mod tests {
     #[test]
     fn address_record_bounds() {
         let kp = crate::identity::Keypair::generate();
-        // The first entry's path: peer(32) seq(4) ttl(4) count(1) landmark(32).
+        // The first entry's path: peer(64) seq(4) ttl(4) count(1) landmark(64).
         let rec = AddressRecord::sign(&kp, 1, 60, address_entries());
-        let long = grow_list(rec.to_bytes(), 73, READ_PEERS_MAX + 1);
+        let long = grow_list(rec.to_bytes(), 141, READ_PEERS_MAX + 1);
         assert!(AddressRecord::from_bytes(&long).is_err());
         let rec = AddressRecord::sign(
             &kp,
@@ -2756,19 +2757,19 @@ mod tests {
         let search = RouteSearchMsg {
             ext: Default::default(),
             nonce: [1; 16],
-            target: PeerId([2; 32]),
+            target: PeerId([2; 64]),
             ttl: 8,
         };
         assert_eq!(RouteSearchMsg::from_bytes(&search.to_bytes()).unwrap(), search);
         let found = RouteSearchFoundMsg {
             ext: Default::default(),
             nonce: [1; 16],
-            target: PeerId([2; 32]),
-            hops: vec![PeerId([3; 32]), PeerId([4; 32])],
+            target: PeerId([2; 64]),
+            hops: vec![PeerId([3; 64]), PeerId([4; 64])],
         };
         assert_eq!(RouteSearchFoundMsg::from_bytes(&found.to_bytes()).unwrap(), found);
-        // nonce(16) target(32) count
-        let long = grow_list(found.to_bytes(), 48, READ_PEERS_MAX.max(ROUTE_SEARCH_PATH_MAX) + 1);
+        // nonce(16) target(64) count
+        let long = grow_list(found.to_bytes(), 80, READ_PEERS_MAX.max(ROUTE_SEARCH_PATH_MAX) + 1);
         assert!(RouteSearchFoundMsg::from_bytes(&long).is_err());
     }
 
@@ -2778,7 +2779,7 @@ mod tests {
         let record = AddressRecord::sign(&kp, 3, 600, address_entries());
         let publish = DirPublishMsg {
             ext: Default::default(),
-            landmark: PeerId([8; 32]),
+            landmark: PeerId([8; 64]),
             replica: 2,
             record: record.clone(),
         };
@@ -2791,7 +2792,7 @@ mod tests {
                 token: [5; 32],
                 target: kp.peer_id(),
                 replica: 1,
-                landmark: PeerId([if walking { 0 } else { 8 }; 32]),
+                landmark: PeerId([if walking { 0 } else { 8 }; 64]),
             };
             assert_eq!(DirLookupMsg::from_bytes(&lookup.to_bytes()).unwrap(), lookup);
         }
@@ -2802,8 +2803,8 @@ mod tests {
         let trace = PathTraceMsg {
             ext: Default::default(),
             token: [7; 32],
-            target: PeerId([8; 32]),
-            path: vec![PeerId([1; 32]), PeerId([2; 32])],
+            target: PeerId([8; 64]),
+            path: vec![PeerId([1; 64]), PeerId([2; 64])],
         };
         assert_eq!(PathTraceMsg::from_bytes(&trace.to_bytes()).unwrap(), trace);
         let back = PathTraceResultMsg {
@@ -2812,10 +2813,10 @@ mod tests {
             path: trace.path.clone(),
         };
         assert_eq!(PathTraceResultMsg::from_bytes(&back.to_bytes()).unwrap(), back);
-        // token(32) target(32) count
-        let long = grow_list(trace.to_bytes(), 64, READ_PEERS_MAX + 1);
+        // token(32) target(64) count
+        let long = grow_list(trace.to_bytes(), 96, READ_PEERS_MAX + 1);
         assert!(PathTraceMsg::from_bytes(&long).is_err());
-        assert!(PathTraceMsg::from_bytes(&grow_list(trace.to_bytes(), 64, PATH_TRACE_MAX + 1)).is_ok());
+        assert!(PathTraceMsg::from_bytes(&grow_list(trace.to_bytes(), 96, PATH_TRACE_MAX + 1)).is_ok());
     }
 
     #[test]
@@ -2911,8 +2912,8 @@ mod tests {
         // A newer node may sign a path longer than this release builds;
         // decoding and re-encoding (forwarders, verifiers) must not cut it.
         let kp = crate::identity::Keypair::generate();
-        let path: Vec<PeerId> = (0..READ_PEERS_MAX as u8).map(|i| PeerId([i; 32])).collect();
-        let entries = vec![AddressEntry { landmark: PeerId([0xAA; 32]), path }];
+        let path: Vec<PeerId> = (0..READ_PEERS_MAX as u8).map(|i| PeerId([i; 64])).collect();
+        let entries = vec![AddressEntry { landmark: PeerId([0xAA; 64]), path }];
         let rec = AddressRecord::sign(&kp, 1, 3600, entries);
         let back = AddressRecord::from_bytes(&rec.to_bytes()).unwrap();
         assert!(back.verify());
@@ -2978,7 +2979,7 @@ mod tests {
             key: [0xAA; 64],
             record_type: RecordType::Hello,
             sequence: 42,
-            signer: PeerId([0xBB; 32]),
+            signer: PeerId([0xBB; 64]),
             ttl: 600,
             value: b"hello world".to_vec(),
             signature: vec![0xCC; 64],
@@ -3018,7 +3019,7 @@ mod tests {
             key: [1; 64],
             record_type: RecordType::SignedContent,
             sequence: 7,
-            signer: PeerId([2; 32]),
+            signer: PeerId([2; 64]),
             ttl: 100,
             value: b"data".to_vec(),
             signature: vec![0; 64],
@@ -3079,7 +3080,7 @@ mod tests {
                     ext: Default::default(),
                     record_type: RecordType::SignedContent,
                     sequence: 0,
-                    signer: PeerId([0xAA; 32]),
+                    signer: PeerId([0xAA; 64]),
                     ttl: 3600,
                     value: b"first".to_vec(),
                     signature: vec![0x11; 64],
@@ -3090,7 +3091,7 @@ mod tests {
                     ext: Default::default(),
                     record_type: RecordType::SignedContent,
                     sequence: 0,
-                    signer: PeerId([0xBB; 32]),
+                    signer: PeerId([0xBB; 64]),
                     ttl: 1800,
                     value: b"second record".to_vec(),
                     signature: vec![0x22; 64],
@@ -3104,9 +3105,9 @@ mod tests {
         assert_eq!(decoded.key, resp.key);
         assert_eq!(decoded.query_token, [0xEE; 32]);
         assert_eq!(decoded.records.len(), 2);
-        assert_eq!(decoded.records[0].signer, PeerId([0xAA; 32]));
+        assert_eq!(decoded.records[0].signer, PeerId([0xAA; 64]));
         assert_eq!(decoded.records[0].value, b"first");
-        assert_eq!(decoded.records[1].signer, PeerId([0xBB; 32]));
+        assert_eq!(decoded.records[1].signer, PeerId([0xBB; 64]));
         assert_eq!(decoded.records[1].value, b"second record");
         assert_eq!(decoded.records[1].ttl, resp.records[1].ttl);
     }
@@ -3115,13 +3116,13 @@ mod tests {
     fn hello_record_roundtrip() {
         use crate::types::{AddressScope, ScopedAddress, TransportType};
         let hello = HelloRecord {
-            peer_id: PeerId([0x55; 32]),
+            peer_id: PeerId([0x55; 64]),
             capabilities: capabilities::RELAY | capabilities::TUNNEL,
             signaling_secret: [0xCC; 16],
             offer: crate::suite::SuitePolicy::default().offer(),
             ext: tarnet_api::ext::Ext::new(),
             transports: vec![TransportType::Tcp4, TransportType::Tcp6],
-            introducers: vec![PeerId([0xAA; 32])],
+            introducers: vec![PeerId([0xAA; 64])],
             global_addresses: vec![
                 ScopedAddress {
                     scope: AddressScope::Global,
@@ -3150,7 +3151,7 @@ mod tests {
         assert_eq!(decoded.transports[0], TransportType::Tcp4);
         assert_eq!(decoded.transports[1], TransportType::Tcp6);
         assert_eq!(decoded.introducers.len(), 1);
-        assert_eq!(decoded.introducers[0], PeerId([0xAA; 32]));
+        assert_eq!(decoded.introducers[0], PeerId([0xAA; 64]));
         assert_eq!(decoded.global_addresses.len(), 2);
         assert_eq!(decoded.global_addresses[0].scope, AddressScope::Global);
         assert_eq!(
@@ -3171,13 +3172,13 @@ mod tests {
     fn hello_record_no_addresses_with_introducer() {
         // RS232-only node: no addresses, just an introducer
         let hello = HelloRecord {
-            peer_id: PeerId([0x33; 32]),
+            peer_id: PeerId([0x33; 64]),
             capabilities: 0,
             signaling_secret: [0xDD; 16],
             offer: crate::suite::SuitePolicy::default().offer(),
             ext: tarnet_api::ext::Ext::new(),
             transports: vec![],
-            introducers: vec![PeerId([0xBB; 32])],
+            introducers: vec![PeerId([0xBB; 64])],
             global_addresses: vec![],
         };
         let bytes = hello.to_bytes();
@@ -3186,14 +3187,14 @@ mod tests {
         assert_eq!(decoded.capabilities, 0);
         assert!(decoded.transports.is_empty());
         assert_eq!(decoded.introducers.len(), 1);
-        assert_eq!(decoded.introducers[0], PeerId([0xBB; 32]));
+        assert_eq!(decoded.introducers[0], PeerId([0xBB; 64]));
         assert!(decoded.global_addresses.is_empty());
     }
 
     #[test]
     fn hello_record_empty() {
         let hello = HelloRecord {
-            peer_id: PeerId([0x33; 32]),
+            peer_id: PeerId([0x33; 64]),
             capabilities: 0,
             signaling_secret: [0; 16],
             offer: crate::suite::SuitePolicy::default().offer(),
@@ -3215,7 +3216,7 @@ mod tests {
             key: [0xAA; 64],
             record_type: RecordType::Unknown(42),
             sequence: 1,
-            signer: PeerId([0xBB; 32]),
+            signer: PeerId([0xBB; 64]),
             ttl: 600,
             value: b"unknown data".to_vec(),
             signature: vec![0xCC; 64],
@@ -3236,7 +3237,7 @@ mod tests {
 
         // Build a HelloRecord with Global Tcp4 + an unknown transport manually
         let mut buf = Vec::new();
-        buf.extend_from_slice(&[0x55u8; 32]); // peer_id
+        buf.extend_from_slice(&[0x55u8; 64]); // peer_id
         buf.extend_from_slice(&0u32.to_be_bytes()); // capabilities
         buf.extend_from_slice(&[0u8; 16]); // signaling_secret
         crate::suite::SuitePolicy::default().offer().encode(&mut buf);
@@ -3308,7 +3309,7 @@ mod tests {
                 key: [0xCC; 64],
                 record_type: RecordType::Hello,
                 sequence: 5,
-                signer: PeerId([0xDD; 32]),
+                signer: PeerId([0xDD; 64]),
                 ttl: 600,
                 value: b"notify data".to_vec(),
                 signature: vec![0xEE; 64],
@@ -3394,7 +3395,7 @@ mod tests {
             kem_algo: 0x02,
             offer: crate::suite::SuitePolicy::default().offer(),
             ephemeral_pubkey: vec![0x11; 1216],
-            initiator_peer_id: PeerId([0x22; 32]),
+            initiator_peer_id: PeerId([0x22; 64]),
             nonce: [0x33; 32],
             ext: Ext::new(),
             signer_algo: 0x01,
@@ -3406,7 +3407,7 @@ mod tests {
         assert_eq!(decoded.kem_algo, 0x02);
         assert_eq!(decoded.offer, ke.offer);
         assert_eq!(decoded.ephemeral_pubkey, vec![0x11; 1216]);
-        assert_eq!(decoded.initiator_peer_id, PeerId([0x22; 32]));
+        assert_eq!(decoded.initiator_peer_id, PeerId([0x22; 64]));
         assert_eq!(decoded.nonce, [0x33; 32]);
         assert_eq!(decoded.signer_algo, 0x01);
         assert_eq!(decoded.signer_pubkey, vec![0x44; 32]);
@@ -3420,7 +3421,7 @@ mod tests {
             hash: 2,
             cipher: 3,
             ciphertext: vec![0xAA; 1120],
-            responder_peer_id: PeerId([0xBB; 32]),
+            responder_peer_id: PeerId([0xBB; 64]),
             nonce: [0xCC; 32],
             initiator_nonce: [0xDD; 32],
             ext: Ext::new(),
@@ -3433,7 +3434,7 @@ mod tests {
         assert_eq!(decoded.kem_algo, 0x02);
         assert_eq!((decoded.hash, decoded.cipher), (2, 3));
         assert_eq!(decoded.ciphertext, vec![0xAA; 1120]);
-        assert_eq!(decoded.responder_peer_id, PeerId([0xBB; 32]));
+        assert_eq!(decoded.responder_peer_id, PeerId([0xBB; 64]));
         assert_eq!(decoded.nonce, [0xCC; 32]);
         assert_eq!(decoded.initiator_nonce, [0xDD; 32]);
         assert_eq!(decoded.signer_algo, 0x01);
@@ -3494,7 +3495,7 @@ mod tests {
 
         // MITM #1b: Mallory strips the strong entries from the offer.
         let mut narrowed = ke.clone();
-        narrowed.offer.hashes.retain(|h| *h != 1);
+        narrowed.offer.hashes.retain(|h| *h != crate::suite::HashId::Blake2b256.as_u16());
         assert!(
             !verify_with_pubkey(
                 alice_algo,
@@ -3579,16 +3580,16 @@ mod tests {
     fn encrypted_data_msg_roundtrip() {
         let msg = EncryptedDataMsg {
             ext: Default::default(),
-            origin: PeerId([0x11; 32]),
-            destination: PeerId([0x22; 32]),
+            origin: PeerId([0x11; 64]),
+            destination: PeerId([0x22; 64]),
             ttl: 42,
             hints: Vec::new(),
             data: b"encrypted payload".to_vec(),
         };
         let bytes = msg.to_bytes();
         let decoded = EncryptedDataMsg::from_bytes(&bytes).unwrap();
-        assert_eq!(decoded.origin, PeerId([0x11; 32]));
-        assert_eq!(decoded.destination, PeerId([0x22; 32]));
+        assert_eq!(decoded.origin, PeerId([0x11; 64]));
+        assert_eq!(decoded.destination, PeerId([0x22; 64]));
         assert_eq!(decoded.ttl, 42);
         assert_eq!(decoded.data, b"encrypted payload");
     }
@@ -3597,19 +3598,19 @@ mod tests {
     fn data_msg_hints_roundtrip_and_bound() {
         let msg = DataMsg {
             ext: Default::default(),
-            origin: PeerId([1; 32]),
-            destination: PeerId([2; 32]),
+            origin: PeerId([1; 64]),
+            destination: PeerId([2; 64]),
             ttl: 7,
-            hints: vec![PeerId([3; 32]), PeerId([4; 32])],
+            hints: vec![PeerId([3; 64]), PeerId([4; 64])],
             data: b"payload".to_vec(),
         };
         let decoded = DataMsg::from_bytes(&msg.to_bytes()).unwrap();
         assert_eq!(decoded.hints, msg.hints);
         assert_eq!(decoded.data, msg.data);
-        // origin(32) destination(32) ttl(1) count
-        let long = grow_list(msg.to_bytes(), 65, READ_PEERS_MAX + 1);
+        // origin(64) destination(64) ttl(1) count
+        let long = grow_list(msg.to_bytes(), 129, READ_PEERS_MAX + 1);
         assert!(DataMsg::from_bytes(&long).is_err());
-        assert!(DataMsg::from_bytes(&grow_list(msg.to_bytes(), 65, MAX_HINTS + 1)).is_ok());
+        assert!(DataMsg::from_bytes(&grow_list(msg.to_bytes(), 129, MAX_HINTS + 1)).is_ok());
     }
 
 

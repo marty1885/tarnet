@@ -1,6 +1,6 @@
 //! TNS: Tarnet Name System — decentralized, anonymous, private name resolution.
 //!
-//! Names resolve relative to a zone's ServiceId (BLAKE3 hash of signing
+//! Names resolve relative to a zone's ServiceId (BLAKE2b-256 hash of signing
 //! pubkey). Each zone is a keypair. Records are encrypted so only the
 //! resolver who knows the zone and label can look up and decrypt. Delegation
 //! chains allow multi-zone name resolution (like DNS delegation but
@@ -289,7 +289,7 @@ pub fn tns_record_from_bytes(data: &[u8]) -> Result<(TnsRecord, usize)> {
 fn decode_body(tag: u8, r: &mut crate::codec::Reader) -> Result<TnsRecord> {
     Ok(match tag {
         TAG_IDENTITY | TAG_ZONE | TAG_VHOST => {
-            let sid = ServiceId(r.read_array::<32>()?);
+            let sid = ServiceId(r.read_array::<64>()?);
             match tag {
                 TAG_IDENTITY => TnsRecord::Identity(sid),
                 TAG_ZONE => TnsRecord::Zone(sid),
@@ -300,16 +300,16 @@ fn decode_body(tag: u8, r: &mut crate::codec::Reader) -> Result<TnsRecord> {
         TAG_TEXT => TnsRecord::Text(read_string(r, "invalid UTF-8")?),
         TAG_ALIAS => TnsRecord::Alias(read_string(r, "invalid UTF-8")?),
         TAG_INTRO_POINT => TnsRecord::IntroductionPoint {
-            relay_peer_id: PeerId(r.read_array::<32>()?),
+            relay_peer_id: PeerId(r.read_array::<64>()?),
             kem_algo: r.read_u8()?,
             kem_pubkey: read_field(r)?,
             offer: r.read_offer()?,
         },
-        // signing_algo(1) || pk_len(2) || signing_pubkey || peer_id(32) || sig_len(2) || signature
+        // signing_algo(1) || pk_len(2) || signing_pubkey || peer_id(64) || sig_len(2) || signature
         TAG_PEER => TnsRecord::Peer {
             signing_algo: r.read_u8()?,
             signing_pubkey: read_field(r)?,
-            peer_id: PeerId(r.read_array::<32>()?),
+            peer_id: PeerId(r.read_array::<64>()?),
             signature: read_field(r)?,
         },
         // port_len(2) || port(utf8) || weight(2) || meta_len(2) || meta
@@ -1408,7 +1408,7 @@ mod tests {
 
     #[test]
     fn verified_version_floor_survives_answer_expiry_and_rejects_rollback() {
-        let sid = ServiceId([9; 32]);
+        let sid = ServiceId([9; 64]);
         let mut cache = TnsCache::new();
         assert!(cache.accept_version(sid, "ssh", 7));
         cache.insert(
@@ -2585,7 +2585,7 @@ mod tests {
             let tampered = TnsRecord::Peer {
                 signing_algo: *signing_algo,
                 signing_pubkey: signing_pubkey.clone(),
-                peer_id: PeerId([0xDD; 32]),
+                peer_id: PeerId([0xDD; 64]),
                 signature: signature.clone(),
             };
             assert!(verify_peer_record(&certs_of(&kp), &tampered, &service_id).is_err());
@@ -2779,7 +2779,7 @@ mod tests {
             let zone_id = node.default_service_id().await;
             let kp = node.keypair_for_service(&zone_id).await.unwrap();
             let stale_intro = TnsRecord::IntroductionPoint {
-                relay_peer_id: PeerId([0x33; 32]),
+                relay_peer_id: PeerId([0x33; 64]),
                 kem_algo: 0,
                 kem_pubkey: vec![1, 2, 3],
                 offer: crate::suite::SuitePolicy::default().offer(),

@@ -125,8 +125,8 @@ DhtWatch       (0x0203)  walk_header || key(64) || query_token(32) || expiration
 DhtWatchNotify (0x0204)  query_token(32) || record                 (DhtPut record without the walk header)
 DhtNeighbor    (0x0205)  dht_version(u8) || flags(u8)   bit0 STORES, bit1 NO_TRANSIT; sent on link-up by relay-only and leaf nodes
 DhtGetCancel   (0x0206)  key(64) || query_token(32) || ext   (v13; ext passed on unchanged)
-CertRequest    (0x0600)  sid(32) || cert_id(32) || offset(u32) || ext   (v13)
-CertChunk      (0x0601)  sid(32) || cert_id(32) || total(u32) || offset(u32) || ext || data   (v13; readers take any chunk a message holds; nodes send 4 KiB)
+CertRequest    (0x0600)  sid(64) || cert_id(32) || offset(u32) || ext   (v13)
+CertChunk      (0x0601)  sid(64) || cert_id(32) || total(u32) || offset(u32) || ext || data   (v13; readers take any chunk a message holds; nodes send 4 KiB)
 ```
 
 `CertRequest`/`CertChunk` fetch a certificate from a neighbour, piece by
@@ -139,7 +139,7 @@ carries the certificate. A neighbour serves any certificate it holds, at most
 the same exchange as relay commands `CertRequest`/`CertData` (0x19/0x1A).
 
 `record` is the signed record encoding: `key(64) || record_type(u8) ||
-sequence(u64) || signer(32) || ttl(u32) || ext || value_len(u32) || value ||
+sequence(u64) || signer(64) || ttl(u32) || ext || value_len(u32) || value ||
 sig_len(u32) || signature || signer_algo(u8) || pk_len(u32) || signer_pubkey`.
 `ttl` is the lifetime left, in seconds; it is not signed (see below).
 `ext` (wire v13) is an extension block inside the signature, stored and
@@ -228,7 +228,7 @@ key     = H("tarnet content key v3", chk, 64)
 
 * `hash` and `cipher` are the publisher's preferred pair; a reader refuses a
   blob naming a refused one. `chk` and the location use `H`, so a handle
-  under the BLAKE3 entry rests on two unrelated hashes.
+  under the BLAKE2b-256 entry rests on two unrelated hashes.
 * Signed and hello record values are no longer encrypted under a key derived
   from the DHT key. That was obfuscation only (anyone holding the record
   holds its key), and `SignedContent` now wraps the blob as is.

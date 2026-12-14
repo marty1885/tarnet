@@ -1,14 +1,14 @@
-//! Identity v3 key bundles, signer references and signature containers (see
+//! Identity v5 key bundles, signer references and signature containers (see
 //! `docs/spec/identity.md`, "Identifiers" and "Signatures and trust policy").
 //!
 //! This module is pure parsing and hashing, so that SIDs and PeerIds can be
 //! derived without the crypto crates. Everything here that feeds an address
 //! is frozen: changing it is an identity reset.
 
-use crate::types::{PeerId, ServiceId};
+use crate::types::{PeerId, ServiceId, ID_LEN};
 
 /// Bundle format version. Part of every id's preimage.
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 5;
 
 /// Algorithm ids (`u32`). Never reused, even for a withdrawn algorithm.
 pub mod algo {
@@ -89,6 +89,25 @@ pub fn h(label: &str, data: &[&[u8]]) -> [u8; 32] {
     out
 }
 
+/// A public commitment with two independently verifiable 256-bit halves.
+pub fn h64(label: &str, data: &[&[u8]]) -> [u8; ID_LEN] {
+    let mut sha3 = sha3::Sha3_512::default();
+    let mut blake = blake512_hash::Blake512::default();
+    let domain_len = [u8::try_from(label.len()).expect("hash label exceeds 255 bytes")];
+    for part in [&domain_len[..], label.as_bytes()].into_iter().chain(data.iter().copied()) {
+        sha3::Digest::update(&mut sha3, part);
+        sha3::Digest::update(&mut blake, part);
+    }
+    join_digests(&sha3::Digest::finalize(sha3), &sha3::Digest::finalize(blake))
+}
+
+fn join_digests(sha3: &[u8], blake: &[u8]) -> [u8; ID_LEN] {
+    let mut out = [0; ID_LEN];
+    out[..32].copy_from_slice(&sha3[..32]);
+    out[32..].copy_from_slice(&blake[..32]);
+    out
+}
+
 /// What kind of key holder a bundle or reference names. Part of every id's
 /// preimage, so kinds never collide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -123,33 +142,41 @@ const FORM_LEAF: u8 = 1;
 const MAX_UNKNOWN_KEY: usize = 256 * 1024;
 
 /// The leaf an id commits to for one key.
-pub fn leaf(a: u32, pk: &[u8]) -> [u8; 32] {
-    h("tarnet key leaf v3", &[&a.to_be_bytes(), pk])
+pub fn leaf(a: u32, pk: &[u8]) -> [u8; ID_LEN] {
+    h64("tarnet key leaf v5", &[&a.to_be_bytes(), pk])
 }
 
-fn id_of(domain: &str, kind: Kind, leaves: &[[u8; 32]]) -> [u8; 32] {
-    let mut pre = Vec::with_capacity(3 + 32 * leaves.len());
-    pre.extend_from_slice(&[VERSION, kind as u8, leaves.len() as u8]);
-    for l in leaves {
-        pre.extend_from_slice(l);
+fn id_of(domain: &str, kind: Kind, leaves: &[[u8; ID_LEN]]) -> [u8; ID_LEN] {
+    use sha3::Digest as _;
+    let mut sha3 = sha3::Sha3_512::default();
+    let mut blake = blake512_hash::Blake512::default();
+    let domain_len = [domain.len() as u8];
+    let header = [VERSION, kind as u8, leaves.len() as u8];
+    for part in [&domain_len[..], domain.as_bytes(), &header] {
+        sha3::Digest::update(&mut sha3, part);
+        blake.update(part);
     }
-    h(domain, &[&pre])
+    for l in leaves {
+        sha3::Digest::update(&mut sha3, &l[..32]);
+        blake.update(&l[32..]);
+    }
+    join_digests(&sha3::Digest::finalize(sha3), &blake.finalize())
 }
 
 /// The SID of a set of leaves for `kind`.
-pub fn service_id_of(kind: Kind, leaves: &[[u8; 32]]) -> ServiceId {
-    ServiceId(id_of("tarnet sid v3", kind, leaves))
+pub fn service_id_of(kind: Kind, leaves: &[[u8; ID_LEN]]) -> ServiceId {
+    ServiceId(id_of("tarnet sid v5", kind, leaves))
 }
 
 /// The PeerId of a set of leaves for `kind`.
-pub fn peer_id_of(kind: Kind, leaves: &[[u8; 32]]) -> PeerId {
-    PeerId(id_of("tarnet peer-id v3", kind, leaves))
+pub fn peer_id_of(kind: Kind, leaves: &[[u8; ID_LEN]]) -> PeerId {
+    PeerId(id_of("tarnet peer-id v5", kind, leaves))
 }
 
 /// The SID of a rooted identity with these root keys (strictly increasing
 /// algorithm order).
 pub fn rooted_service_id(roots: &[(u32, &[u8])]) -> ServiceId {
-    let leaves: Vec<[u8; 32]> = roots.iter().map(|(a, pk)| leaf(*a, pk)).collect();
+    let leaves = roots.iter().map(|(a, pk)| leaf(*a, pk)).collect::<Vec<_>>();
     service_id_of(Kind::Rooted, &leaves)
 }
 
@@ -159,7 +186,7 @@ pub struct Slot<'a> {
     pub algo: u32,
     /// The public key, when the bundle reveals it.
     pub key: Option<&'a [u8]>,
-    pub leaf: [u8; 32],
+    pub leaf: [u8; ID_LEN],
 }
 
 /// A machine or direct bundle.
@@ -173,7 +200,7 @@ pub struct Bundle<'a> {
 #[derive(Debug, Clone, Copy)]
 pub enum SlotData<'a> {
     Key(&'a [u8]),
-    Leaf([u8; 32]),
+    Leaf([u8; ID_LEN]),
 }
 
 fn read_u32(b: &[u8]) -> Option<(u32, &[u8])> {
@@ -227,7 +254,7 @@ impl<'a> Bundle<'a> {
                         leaf: leaf(a, data),
                     }
                 }
-                FORM_LEAF if len == 32 => Slot {
+                FORM_LEAF if len == ID_LEN => Slot {
                     algo: a,
                     key: None,
                     leaf: data.try_into().unwrap(),
@@ -249,7 +276,7 @@ impl<'a> Bundle<'a> {
         self.slots.iter().filter_map(|s| s.key.map(|k| (s.algo, k))).collect()
     }
 
-    fn leaves(&self) -> Vec<[u8; 32]> {
+    fn leaves(&self) -> Vec<[u8; ID_LEN]> {
         self.slots.iter().map(|s| s.leaf).collect()
     }
 
@@ -280,7 +307,7 @@ pub fn encode(kind: Kind, slots: &[(u32, SlotData)]) -> Vec<u8> {
             }
             SlotData::Leaf(l) => {
                 out.push(FORM_LEAF);
-                out.extend_from_slice(&32u32.to_be_bytes());
+                out.extend_from_slice(&(ID_LEN as u32).to_be_bytes());
                 out.extend_from_slice(l);
             }
         }
@@ -301,7 +328,7 @@ pub struct RootedRef {
 }
 
 /// Encoded length of a [`RootedRef`].
-pub const ROOTED_REF_LEN: usize = 2 + 32 + 32;
+pub const ROOTED_REF_LEN: usize = 2 + ID_LEN + 32;
 
 impl RootedRef {
     pub fn encode(&self) -> Vec<u8> {
@@ -317,8 +344,8 @@ impl RootedRef {
             return None;
         }
         Some(Self {
-            sid: ServiceId(bytes[2..34].try_into().unwrap()),
-            cert_id: bytes[34..66].try_into().unwrap(),
+            sid: ServiceId(bytes[2..2 + ID_LEN].try_into().unwrap()),
+            cert_id: bytes[2 + ID_LEN..].try_into().unwrap(),
         })
     }
 }
@@ -460,6 +487,40 @@ mod tests {
     }
 
     #[test]
+    fn blake_branch_matches_reference_at_padding_boundaries() {
+        // Sized to include the one-byte length and four-byte label.
+        let data: Vec<u8> = (0..=255).collect();
+        for (len, expected) in [
+            (106, "928c38262999df3f61d525a13d05d569235cfe94e9070674e6c41f2811ac77ab"),
+            (107, "7ee3c0eda4fded1d86d6729b09720d1c95ea02f9a99c14ceed841fccb1d7a522"),
+            (123, "939082a4b61b14dd4e5d9d63a2eee4165d86bae7748ca0756fb8f8fddc9049e9"),
+            (124, "4bdf9e6d12737c0239c193751d50cd478087cb32a1467561e7fe1b48d6d71f92"),
+        ] {
+            let digest = h64("test", &[&data[..47], &data[47..len]]);
+            assert_eq!(crate::hex(&digest[32..]), expected);
+        }
+    }
+
+    #[test]
+    fn sid_matches_independent_hash_vectors() {
+        let key_leaf = leaf(algo::P521, &[7; 67]);
+        let sid = service_id_of(Kind::Direct, &[key_leaf]);
+        assert_eq!(crate::hex(sid.as_bytes()), "4ac222256a1dd5e9dfc79741afd62f0e65209815bdd16aae29853f5b1d0f271f8dd36fd1d592d3536f4605533fffd1e04856fe7a2d78cd79fd4a2e8809be2547");
+
+        let mut changed = key_leaf;
+        changed[0] ^= 1;
+        let other = service_id_of(Kind::Direct, &[changed]);
+        assert_ne!(sid.0[..32], other.0[..32]);
+        assert_eq!(sid.0[32..], other.0[32..]);
+
+        changed = key_leaf;
+        changed[32] ^= 1;
+        let other = service_id_of(Kind::Direct, &[changed]);
+        assert_eq!(sid.0[..32], other.0[..32]);
+        assert_ne!(sid.0[32..], other.0[32..]);
+    }
+
+    #[test]
     fn roundtrip_and_ids() {
         let bytes = machine();
         let b = Bundle::parse(&bytes).unwrap();
@@ -502,8 +563,8 @@ mod tests {
         b.push(0);
         assert!(Bundle::parse(&b).is_none(), "trailing byte");
         let mut b = bytes.clone();
-        b[0] = 2;
-        assert!(Bundle::parse(&b).is_none(), "v2 bundle");
+        b[0] = VERSION - 1;
+        assert!(Bundle::parse(&b).is_none(), "previous identity format");
         let mut b = bytes.clone();
         b[1] = Kind::Rooted as u8;
         assert!(Bundle::parse(&b).is_none(), "rooted kind as a bundle");
@@ -514,8 +575,8 @@ mod tests {
         for a in [algo::P521, algo::MLDSA44] {
             b.extend_from_slice(&a.to_be_bytes());
             b.push(FORM_LEAF);
-            b.extend_from_slice(&32u32.to_be_bytes());
-            b.extend_from_slice(&[0; 32]);
+            b.extend_from_slice(&64u32.to_be_bytes());
+            b.extend_from_slice(&[0; 64]);
         }
         assert!(Bundle::parse(&b).is_none());
         // A known algorithm revealed with the wrong length.
@@ -543,12 +604,12 @@ mod tests {
     #[test]
     fn signers_parse_both_forms() {
         let r = RootedRef {
-            sid: ServiceId([4; 32]),
+            sid: ServiceId([4; 64]),
             cert_id: [5; 32],
         };
         let enc = r.encode();
         assert_eq!(Signer::parse(&enc), Some(Signer::Rooted(r)));
-        assert_eq!(Signer::parse(&enc).unwrap().service_id(), ServiceId([4; 32]));
+        assert_eq!(Signer::parse(&enc).unwrap().service_id(), ServiceId([4; 64]));
         let m = machine();
         assert_eq!(Signer::parse(&m).unwrap().kind(), Kind::Machine);
         assert!(Signer::parse(&enc[..enc.len() - 1]).is_none());

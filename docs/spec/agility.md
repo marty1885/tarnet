@@ -1,18 +1,7 @@
 # Cryptographic agility
 
-The reset network uses wire v0 and the mainline DHT namespace `tarnet-v0`.
-Install the v0 daemon and its IPC clients together.
-References to v13 below describe the earlier agility rollout, whose negotiated
-algorithms and identity formats v0 uses.
-
-Status: **implemented (2026-12-13), wire v13.** Wire v12 hard-wires BLAKE3
-and XChaCha20 into every handshake, cell, record and name. v13 makes every
-hash, cipher and KEM that can be replaced replaceable, so that losing any
-one of them, or one of each together, is a configuration change on running
-nodes, not a protocol break.
-
-v13 is a wire break, **not an identity reset**: keys, certificates, SIDs,
-PeerIds and petnames carry over unchanged (see "Rollout").
+The 512-bit identity network uses wire v0 and the mainline DHT namespace
+`tarnet-v0`. Its live suite offers BLAKE2b-256 and SHAKE256.
 
 ## Goals
 
@@ -32,12 +21,11 @@ PeerIds and petnames carry over unchanged (see "Rollout").
 
 | Role | Hash | Changes by |
 |---|---|---|
-| **Names**: addresses and values every node derives alike with no exchange: DHT ids and record locations, directory placement, port ids, TNS lane locations and admission, work puzzles | `H`, SHAKE256, as in [identity v3](identity.md), "Encoding" | an identity migration (see "Changing `H`") |
+| **64-byte commitments and DHT keys**: SIDs, PeerIds, key leaves, and DHT locations | The first 32 bytes of SHA3-512 and of original BLAKE-512, concatenated | a versioned namespace or identity migration |
 | **Everything else**: KDFs, transcripts, MACs, AEADs, cell crypto, the KEM combiner, content encryption | a hash and a cipher from the registries below, negotiated live or named in the object | a policy change |
 
-Names can't be negotiated: a publisher and a reader that never meet must
-land on the same location. They share `H` with addresses, which already
-can't change without a migration, so names add no second thing to migrate.
+Fixed-width protocol digests such as port IDs and certificate IDs retain
+`H` (SHAKE256). Stored seed derivation also retains its original encoding.
 
 ## Registries
 
@@ -57,13 +45,11 @@ mac(key, label, data, n)  keyed MAC, key 32 B
 
 | Id | Name | `hash` | `mac` |
 |---|---|---|---|
-| `0x0001` | BLAKE3 | BLAKE3 `derive_key` mode, context = label, over `data`, XOF to `n` | BLAKE3 keyed, over `len(label)(u8) ‖ label ‖ data`, XOF to `n` |
-| `0x0002` | SHAKE256 | `H(label, data, n)`: SHAKE256(`len(label)(u8) ‖ label ‖ data`)`[..n]` | KMAC256(K = key, X = data, L = 8n, S = label) |
+| `0x0003` | BLAKE2b-256 | BLAKE2b with a 32-byte digest over `len(label)(u8) ‖ label ‖ data`, truncated to the requested length | keyed BLAKE2b-256 over the same framing, truncated to the requested length |
+| `0x0002` | SHAKE256 | SHAKE256 over the same framing, with the requested output length | KMAC256(K = key, X = data, L = 8n, S = label) |
 
-* The families are unrelated: an ARX compression function in a tree, and
-  the Keccak sponge.
-* `hash` 0x0002 is `H` itself, so the SHAKE256 entry and the names share one
-  implementation.
+Hash ID `0x0001` is retired. BLAKE2b hash and MAC outputs are at most 32 bytes.
+
 * Using `hash` as a KDF needs only PRF security on a secret input, the
   weakest property a hash can be asked for.
 
@@ -213,7 +199,7 @@ that key becomes unacceptable to readers.
 
 | Registry | Preferred | Accepted |
 |---|---|---|
-| Hash | BLAKE3 | SHAKE256 |
+| Hash | BLAKE2b-256 | SHAKE256 |
 | Cipher | ChaCha | AES, Serpent |
 | KEM | ML-KEM-1024 + P-521 | HQC-256 + P-521 |
 
@@ -347,9 +333,9 @@ DHT key = H("tarnet content key v3", chk, 64)
 
 * A reader fetches by `chk`, checks `H(blob)`, refuses a blob naming a
   refused entry, decrypts, and checks `enc_key` against the plaintext.
-* **Two checks on two hashes.** With the blob's hash BLAKE3, substituting
+* **Two checks on two hashes.** With the blob's hash BLAKE2b-256, substituting
   content under an existing handle needs a SHAKE256 second preimage of the
-  blob *and* a BLAKE3 one of the plaintext, together.
+  blob *and* a BLAKE2b-256 one of the plaintext, together.
 * Content stays convergent per (hash, cipher): the same plaintext under the
   same pair is the same blob.
 * Handles keep their 64 bytes. Handles made under an entry that is later
@@ -380,15 +366,15 @@ context.
 | Tunnel transcript, session, frames | BLAKE3, XChaCha20-Poly1305 | v0 uses the accepted pair | `src/tunnel.rs` (`kex_transcript`, `Tunnel::encrypt`, `Tunnel::decrypt`) |
 | KEM combiner | BLAKE3, fixed in KEM id `0x100` | context's hash | `src/identity/mod.rs` (KEM combiner) |
 | App KEM decapsulation | BLAKE3 | hash named by the caller | `src/node/identity_mgmt.rs` (`identity_kem_decap`) |
-| DHT id of a peer | BLAKE3 XOF | `H("tarnet dht id v1", peer, 64)` | `src/identity/mod.rs` (`dht_id_from_peer_id`) |
+| DHT id of a peer | BLAKE3 XOF | `H64("tarnet dht id v1", peer)` | `src/identity/mod.rs` (`dht_id_from_peer_id`) |
 | DHT bloom index | BLAKE3 | `H` | `src/dht.rs` |
-| Content key, `chk`, `enc_key` | BLAKE3 | `H`, `H`, object | `src/dht.rs` (`content_address_put_with`, `content_chk`, `content_key`) |
-| `zone_key` | BLAKE3 | `H` | `src/dht.rs` (`zone_key`) |
+| Content key, `chk`, `enc_key` | BLAKE3 | `H64`, `H`, object | `src/dht.rs` (`content_address_put_with`, `content_chk`, `content_key`) |
+| `zone_key` | BLAKE3 | `H64` | `src/dht.rs` (`zone_key`) |
 | Signed-record obfuscation | BLAKE3 + XChaCha20 | removed | `src/dht.rs` (signed-record obfuscation) |
-| Other 64-byte DHT keys (`hash_64`) | BLAKE3 | `H` | `src/dht.rs` (`h64`) |
-| TNS lane location, lane scalar, candidate id, work | BLAKE3 | `H` | `src/tns/publication.rs` |
+| Other 64-byte DHT keys (`h64`) | BLAKE3 | paired `H64` | `src/dht.rs` (`h64`) |
+| TNS lane location, lane scalar, candidate id, work | BLAKE3 | `H64`, `H`, `H64`, `H` | `src/tns/publication.rs` |
 | TNS lane encryption | BLAKE3 + XChaCha20, random nonce | object, salt | `src/tns/publication.rs` (`seal`, `seal_lane`) |
-| Pool location, seal | BLAKE3 + XChaCha20 | `H`, object | `src/pool.rs` (`pool_location`, `with_pool_domain`) |
+| Pool location, seal | BLAKE3 + XChaCha20 | `H64`, object | `src/pool.rs` (`pool_location`, `with_pool_domain`) |
 | Directory placement, landmark tie | BLAKE3 | `H` | `src/directory.rs` (`placement_key`, `landmark_key`), `src/node/directory.rs` (landmark tie) |
 | Port id, vhost port, WebRTC signaling port | BLAKE3 | `H("tarnet port v1", name)`; `H("tarnet vhost port v2", H("tarnet vhost label v2", label) ‖ port)`; `H("tarnet webrtc signaling port v2", secret)` | `src/wire.rs` (`hash_port_name`), `crates/tarnet-api/src/service.rs` (`vhost_wire_port`), `src/node/webrtc.rs` (`signaling_port_hash`) |
 | Local digests: `check_id`, dedup and replay sets, test keys | BLAKE3 | unchanged; local | `src/identity/certs.rs` (`check_id`), `src/node/dht.rs`, `src/node/hidden_service.rs`, `src/node/circuit.rs`, `src/circuit.rs` |
@@ -427,32 +413,19 @@ through a `Hash` value; `XChaCha20Poly1305` and the cell keystream through a
   holds them.
 * Nodes that are never updated keep using the entry among themselves.
 
-## Changing `H`
+## 512-bit identity rollout
 
-`H` names addresses. Changing it requires supporting both address formats
-through an overlap period. Wire v0 does not implement that overlap. Existing
-seed-derived keys use a separate versioned derivation function with the
-original SHAKE256 encoding, so assigning a new address hash cannot silently
-regenerate keys.
+Install matching node and IPC client builds. This rollout replaces the BLAKE2b branch of the permanent commitments with original BLAKE-512. The IPC handshake uses
+`TNB5`, and the bootstrap namespace is `tarnet-v0`. The default
+daemon state and machine key files are `state-blake512.redb` and
+`identity-blake512.key`. Existing files remain on disk. This release begins
+with fresh identities and state. An explicitly selected older state
+database is refused.
 
-* Each `H` has its own bundle version (SHAKE256 is version 3). A new SID is
-  the new `H` over the **same root keys**; nothing is regenerated.
-* The old certificate's `successor` field (`0x0004`) names the new SID and is
-  signed by the same roots. Clients follow it as a verified redirect: the
-  roots hash to the old SID under the old `H` and sign the new one.
-* Collisions in `H` don't threaten addresses; second preimages do. The
-  migration is done while the old `H` still resists second preimages, which
-  historically lasts years after collisions are found (MD5 and SHA-1 have
-  practical collisions and no practical second preimages). Shared old
-  addresses keep working through the redirect until then.
-* A staged migration needs dual PeerId and SID resolution, lookup and
-  publication in both DHT namespaces, and upgraded nodes that reach peers
-  still on the old namespace. Existing content handles also need legacy
-  reads or republication. Pool members can derive new locations from the
-  shared key and publish in both namespaces during overlap.
-* It is more than swapping the hash: the 32- and 64-byte id sizes, the
-  algorithm ids and the bundle layout belong to the same address format,
-  so a new `H` comes with a new bundle version.
+Existing PeerIds, SIDs, zone references, and DHT handles need to be
+reissued for this network. This release uses no overlap between address
+formats. A future change of DHT placement could use an overlap while
+keeping the identity commitments fixed.
 
 ## Historical v13 rollout
 
@@ -508,7 +481,7 @@ per-node policy):
 * The whole suite under other policies (SHAKE256 + AES, SHAKE256 +
   Serpent preferred).
 * A mixed `tarnet-topsim` network where nodes prefer different entries.
-* Refusal runs for BLAKE3, AES, ChaCha + AES, and BLAKE3 + AES.
+* Refusal runs for BLAKE2b-256, AES, ChaCha + AES, and BLAKE2b-256 + AES.
 * A man-in-the-middle test that strips offer entries.
 
 ## Open
@@ -520,9 +493,9 @@ per-node policy):
     key, the message and fresh randomness. Local, and P-521 is the hedge.
   * The v0 mainline-DHT bootstrap infohash is SHA-1 of `"tarnet-v0" || PeerId`.
     Only a rendezvous hint; the link handshake authenticates the peer.
-* **Content handles with BLAKE3 refused.** `chk` is SHAKE256, and a blob
+* **Content handles with BLAKE2b-256 refused.** `chk` is SHAKE256, and a blob
   written under the SHAKE256 entry derives its key with SHAKE256 too, so
-  its handle rests on one family. Handles written under BLAKE3 keep two.
+  its handle rests on one family. Handles written under BLAKE2b-256 keep two.
 * **Writers pick one pair or key for some stored objects.** Content blobs
   and pool records are sealed under the writer's preferred pair, pool
   records signed by one disposable key, and a default identity has one

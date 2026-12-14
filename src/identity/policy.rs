@@ -285,8 +285,8 @@ mod tests {
     #[test]
     fn refuse_names_match_loosely_and_typos_are_errors() {
         // Only the parsing; the list this sets is restored right after.
-        let rest = set_refused(&["ML-KEM-1024+P-521".into(), "Hqc256-P521".into(), "BLAKE3".into()]).unwrap();
-        assert_eq!(rest, vec!["mlkem1024_p521", "hqc256_p521", "blake3"]);
+        let rest = set_refused(&["ML-KEM-1024+P-521".into(), "Hqc256-P521".into(), "BLAKE2b-256".into()]).unwrap();
+        assert_eq!(rest, vec!["mlkem1024_p521", "hqc256_p521", "blake2b-256"]);
         assert!(set_refused(&["ml-dsa-66".into()]).is_err());
         assert!(set_refused(&["aes-128".into()]).is_err());
         assert!(set_refused(&["rot13".into()]).unwrap().is_empty());

@@ -677,10 +677,10 @@ pub enum RelayCellCommand {
     /// `ack_len(u16) || StreamAck || DATA`.
     StreamDataAck = 0x18,
     /// A circuit end missing the other end's certificate asks for a slice of
-    /// it: `sid(32) || cert_id(32) || offset(u32)`.
+    /// it: `sid(64) || cert_id(32) || offset(u32)`.
     CertRequest = 0x19,
     /// Reply to `CertRequest`:
-    /// `sid(32) || cert_id(32) || total(u32) || offset(u32) || data`.
+    /// `sid(64) || cert_id(32) || total(u32) || offset(u32) || data`.
     CertData = 0x1A,
     /// The receiver of an incomplete multi-cell message names the pieces it
     /// has, and the sender resends the rest:
@@ -1571,7 +1571,7 @@ impl OutboundCircuit {
 /// A request to create a circuit hop at `destination`: the payload of a
 /// routed CREATE, and of EXTEND.
 ///
-/// `destination(32) || hint_count(u8) || hint_count × peer(32) ||
+/// `destination(64) || hint_count(u8) || hint_count × peer(64) ||
 /// body_len(u32) || body || route_ext`, where body is `version(u8) || hash(u16) ||
 /// cipher(u16) || flags(u8) || kem_algo(u8) || pk_len(u32) || eph_pk ||
 /// auth_offer || requested_hold(u32) || ext`.
@@ -1616,7 +1616,7 @@ pub struct CreateRoute {
 impl CreateRoute {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         let mut r = crate::codec::Reader::new(data);
-        let destination = PeerId(r.read_array::<32>()?);
+        let destination = PeerId(r.read_array::<64>()?);
         let hints = r.read_peers(crate::wire::READ_PEERS_MAX, "CREATE hints")?;
         let len = r.read_len()?;
         let body = r.read_bytes(len)?;
@@ -1659,7 +1659,7 @@ impl CreateRequest {
         crate::codec::write_auth_offer(&mut body, &self.auth_algorithms);
         body.extend_from_slice(&self.requested_hold.to_be_bytes());
         self.ext.encode(&mut body);
-        let mut buf = Vec::with_capacity(body.len() + 64 + 32 * self.hints.len());
+        let mut buf = Vec::with_capacity(body.len() + 64 + 64 * self.hints.len());
         buf.extend_from_slice(self.destination.as_bytes());
         crate::codec::write_peers(&mut buf, &self.hints);
         crate::codec::write_len(&mut buf, body.len());
@@ -1720,7 +1720,7 @@ impl CreateRequest {
         let reply_ext = reply.ext.to_bytes();
         let route_ext = self.route_ext.to_bytes();
         let mut raw = Vec::with_capacity(
-            16 + 32 + 20 + self.eph_pk.len() + reply.kem_ct.len() + ext.len() + reply_ext.len() + route_ext.len(),
+            16 + 64 + 20 + self.eph_pk.len() + reply.kem_ct.len() + ext.len() + reply_ext.len() + route_ext.len(),
         );
         raw.push(CELL_CRYPTO_VERSION);
         raw.extend_from_slice(&self.hash.to_be_bytes());
@@ -1917,7 +1917,7 @@ impl ReattachRequest {
 
     /// The whole CREATE payload carrying this body toward `destination`.
     pub fn route(body: Vec<u8>, destination: PeerId, hints: &[PeerId]) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(body.len() + 64 + 32 * hints.len());
+        let mut buf = Vec::with_capacity(body.len() + 64 + 64 * hints.len());
         buf.extend_from_slice(destination.as_bytes());
         crate::codec::write_peers(&mut buf, hints);
         crate::codec::write_len(&mut buf, body.len());
@@ -1961,7 +1961,7 @@ pub fn verify_reattach_reply(
 // ---------------------------------------------------------------------------
 
 /// Build a STREAM_BEGIN relay cell payload. Format:
-/// `service_id(32) || mode(1) || port_len(u16) || port || auth_len(u32) ||
+/// `service_id(64) || mode(1) || port_len(u16) || port || auth_len(u32) ||
 /// client_auth || ext`.
 pub fn build_stream_begin_payload(
     service_id: &tarnet_api::types::ServiceId,
@@ -1994,7 +1994,7 @@ pub fn parse_stream_begin_payload(
     Vec<u8>,
 )> {
     let mut r = crate::codec::Reader::new(data);
-    let sid = r.read_array::<32>()?;
+    let sid = r.read_array::<64>()?;
     let mode = port_mode_from_u8(r.read_u8()?)?;
     let port_len = r.read_u16()? as usize;
     let port = String::from_utf8(r.read_bytes(port_len)?)
@@ -2100,7 +2100,7 @@ pub fn verify_client_auth(
 /// What a client tells a hidden service in INTRODUCE, sealed to the
 /// service's KEM key so the intro point can't read it.
 ///
-/// Plaintext: `rendezvous(32) || cookie(32) || mode(u8) || port_len(u16) ||
+/// Plaintext: `rendezvous(64) || cookie(32) || mode(u8) || port_len(u16) ||
 /// port || hint_count(u8) || hints || kem_algo(u8) || pk_len(u32) ||
 /// client_eph_pk`
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2137,7 +2137,7 @@ impl Introduction {
 
     fn from_plaintext(p: &[u8]) -> Result<Self> {
         let mut r = crate::codec::Reader::new(p);
-        let rendezvous = PeerId(r.read_array::<32>()?);
+        let rendezvous = PeerId(r.read_array::<64>()?);
         let cookie: [u8; 32] = r.read_array::<32>()?;
         let mode = match r.read_u8()? {
             0 => tarnet_api::service::PortMode::ReliableOrdered,
@@ -2244,7 +2244,7 @@ pub fn parse_introduce_payload(
     Ok((Introduction::from_plaintext(&plaintext)?, *shared))
 }
 
-/// The INTRODUCE relay-cell payload: `service_id(32) || ext || hash(u16) ||
+/// The INTRODUCE relay-cell payload: `service_id(64) || ext || hash(u16) ||
 /// cipher(u16) || sealed`. The intro point reads the service id to pick the
 /// service's circuit; `ext` is an extension block for the intro point (none
 /// defined yet). The intro point consumes it: unknown entries are ignored,
@@ -2278,7 +2278,7 @@ pub struct IntroduceCell<'a> {
 /// Parse an INTRODUCE relay-cell payload.
 pub fn parse_introduce_cell(data: &[u8]) -> Result<IntroduceCell<'_>> {
     let mut r = crate::codec::Reader::new(data);
-    let sid = r.read_array::<32>()?;
+    let sid = r.read_array::<64>()?;
     let ext = r.read_ext(&[])?;
     let hash = r.read_u16()?;
     let cipher = r.read_u16()?;
@@ -2667,7 +2667,7 @@ pub fn intro_register_message(intro_point: &PeerId, transcript: &[u8; 32], ext: 
 }
 
 /// INTRO_REGISTER payload:
-/// `service_id(32) || pk_len(u32) || signing_pk || sig_len(u32) || sig || ext`.
+/// `service_id(64) || pk_len(u32) || signing_pk || sig_len(u32) || sig || ext`.
 pub fn build_intro_register_payload(
     service_id: &tarnet_api::types::ServiceId,
     signing_pk: &[u8],
@@ -2693,8 +2693,8 @@ pub fn verify_intro_register(
     transcript: &[u8; 32],
 ) -> Result<tarnet_api::types::ServiceId> {
     let short = || Error::Wire("INTRO_REGISTER payload too short".into());
-    let sid: [u8; 32] = data.get(..32).ok_or_else(short)?.try_into().unwrap();
-    let mut at = 32;
+    let sid: [u8; 64] = data.get(..64).ok_or_else(short)?.try_into().unwrap();
+    let mut at = 64;
     let mut field = || -> Result<&[u8]> {
         let len = data
             .get(at..at + 4)
@@ -2729,7 +2729,7 @@ mod reattach_tests {
     use super::*;
 
     fn key(id: u32, peer: u8) -> CircuitKey {
-        CircuitKey { circuit_id: id, from_peer: PeerId([peer; 32]) }
+        CircuitKey { circuit_id: id, from_peer: PeerId([peer; 64]) }
     }
 
     #[test]
@@ -2828,8 +2828,8 @@ mod tests {
         let sid = service.identity.service_id();
         let suite = SuitePolicy::default().preferred();
         let intro = Introduction {
-            rendezvous: PeerId([7; 32]),
-            rendezvous_hints: vec![PeerId([8; 32])],
+            rendezvous: PeerId([7; 64]),
+            rendezvous_hints: vec![PeerId([8; 64])],
             cookie: [9; 32],
             mode: tarnet_api::service::PortMode::ReliableOrdered,
             port: "80".into(),
@@ -2945,7 +2945,7 @@ mod tests {
     use super::*;
 
     fn pid(b: u8) -> PeerId {
-        PeerId([b; 32])
+        PeerId([b; 64])
     }
 
     #[test]
@@ -3179,7 +3179,7 @@ mod tests {
         assert_eq!(CreateRequest::from_bytes(&bytes).unwrap(), req);
         assert!(CreateRequest::from_bytes(&bytes[..bytes.len() - 1]).is_err());
         // The body starts after destination, hints and its length.
-        let body_at = 32 + 1 + 32 * 3 + 4;
+        let body_at = 64 + 1 + 64 * 3 + 4;
         let mut other_version = bytes.clone();
         other_version[body_at] = CELL_CRYPTO_VERSION + 1;
         assert!(CreateRequest::from_bytes(&other_version).is_err());

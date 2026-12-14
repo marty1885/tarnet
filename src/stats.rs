@@ -312,7 +312,7 @@ mod tests {
     #[test]
     fn registry_send_recv() {
         let reg = StatsRegistry::new();
-        let peer = PeerId([0u8; 32]);
+        let peer = PeerId([0u8; 64]);
 
         reg.record_link_send(Some(&peer), 1024);
         reg.record_link_recv(Some(&peer), 2048);

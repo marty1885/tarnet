@@ -304,7 +304,7 @@ async fn run_worker(cli: WorkerCli) -> Result<(), Box<dyn std::error::Error>> {
                             probe.src_global_idx,
                             probe.dst_global_idx,
                             probe.label,
-                            PeerId(probe.dst_peer_id),
+                            probe.dst_peer_id,
                         )
                     })
                     .collect();
@@ -845,7 +845,7 @@ fn merge_inventories(
     placements: &[WorkerPlacement],
     workers: &HashMap<String, WorkerConn>,
     merged_plan: &TopologyPlan,
-) -> Result<(Vec<usize>, BTreeSet<(usize, usize)>, HashMap<[u8; 32], usize>), Box<dyn std::error::Error>>
+) -> Result<(Vec<usize>, BTreeSet<(usize, usize)>, HashMap<PeerId, usize>), Box<dyn std::error::Error>>
 {
     let mut global_peer_map = HashMap::new();
     let mut all_inventories = Vec::new();
@@ -954,7 +954,7 @@ fn assign_global_probes(
     workers: &HashMap<String, WorkerConn>,
     merged: &cluster::MergedPlan,
     pairs: &[ProbePair],
-    peer_map: &HashMap<[u8; 32], usize>,
+    peer_map: &HashMap<PeerId, usize>,
 ) -> Result<HashMap<String, Vec<cluster::ProbeTask>>, Box<dyn std::error::Error>> {
     let mut owner_by_global = HashMap::new();
     for (worker_id, range) in &merged.worker_ranges {
@@ -963,7 +963,7 @@ fn assign_global_probes(
         }
     }
 
-    let mut local_peer_ids = HashMap::<usize, [u8; 32]>::new();
+    let mut local_peer_ids = HashMap::<usize, PeerId>::new();
     for placement in placements {
         let inventory = workers
             .get(&placement.worker_id)

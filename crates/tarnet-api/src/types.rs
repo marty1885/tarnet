@@ -143,14 +143,17 @@ impl fmt::Display for KemAlgo {
     }
 }
 
-/// Hash of a node's machine keys: its address on the network (32 bytes).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct PeerId(pub [u8; 32]);
+/// Bytes in a PeerId or ServiceId.
+pub const ID_LEN: usize = 64;
 
-/// An identity's address (32 bytes): the hash of its root keys, or of its
+/// Hash of a node's machine keys: its address on the network (64 bytes).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PeerId(pub [u8; ID_LEN]);
+
+/// An identity's address (64 bytes): the hash of its root keys, or of its
 /// keys for a direct identity.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ServiceId(pub [u8; 32]);
+pub struct ServiceId(pub [u8; ID_LEN]);
 
 /// DHT id of a PeerId, `H("tarnet dht id v1", …)`, used for DHT distance (64 bytes).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -205,19 +208,19 @@ impl Default for PrivacyLevel {
 }
 
 impl PeerId {
-    pub fn as_bytes(&self) -> &[u8; 32] {
+    pub fn as_bytes(&self) -> &[u8; ID_LEN] {
         &self.0
     }
 }
 
 impl ServiceId {
     /// Wildcard: listen on all managed ServiceIds (like `::` / `0.0.0.0`).
-    pub const ALL: ServiceId = ServiceId([0xFF; 32]);
+    pub const ALL: ServiceId = ServiceId([0xFF; 64]);
 
     /// Loopback: only local processes, never over the network (like `::1`).
-    pub const LOCAL: ServiceId = ServiceId([0x00; 32]);
+    pub const LOCAL: ServiceId = ServiceId([0x00; 64]);
 
-    pub fn as_bytes(&self) -> &[u8; 32] {
+    pub fn as_bytes(&self) -> &[u8; ID_LEN] {
         &self.0
     }
 
@@ -227,7 +230,7 @@ impl ServiceId {
     pub fn from_signing_pubkey(pubkey: &[u8]) -> Self {
         match crate::bundle::Signer::parse(pubkey) {
             Some(s) => s.service_id(),
-            None => ServiceId(crate::bundle::h("tarnet invalid signer v3", &[pubkey])),
+            None => ServiceId(crate::bundle::h64("tarnet invalid signer v5", &[pubkey])),
         }
     }
 
@@ -241,23 +244,23 @@ impl ServiceId {
         *self == Self::LOCAL
     }
 
-    /// Parse a string as a ServiceId: exactly 52 Crockford Base32
-    /// characters (hyphens ignored), with the 4 padding bits of the last one
+    /// Parse a string as a ServiceId: exactly 103 Crockford Base32
+    /// characters (hyphens ignored), with the 3 padding bits of the last one
     /// zero. Exact, so every ServiceId has one text form and other lengths
     /// stay free for a later text form instead of being silently truncated
     /// into a wrong address.
     pub fn parse(s: &str) -> Result<Self, &'static str> {
         const BAD: &str = "doesn't look like a ServiceId";
         let chars: Vec<char> = s.chars().filter(|c| *c != '-').collect();
-        if chars.len() != 52 {
+        if chars.len() != 103 {
             return Err(BAD);
         }
-        let last = crockford_value(chars[51]).ok_or(BAD)?;
-        if last & 0x0f != 0 {
+        let last = crockford_value(chars[102]).ok_or(BAD)?;
+        if last & 0x07 != 0 {
             return Err(BAD);
         }
         let bytes = decode_base32(s).map_err(|_| BAD)?;
-        let id: [u8; 32] = bytes.as_slice().try_into().map_err(|_| BAD)?;
+        let id: [u8; ID_LEN] = bytes.as_slice().try_into().map_err(|_| BAD)?;
         Ok(ServiceId(id))
     }
 }
@@ -413,7 +416,7 @@ impl Serialize for PeerId {
 
 impl<'de> Deserialize<'de> for PeerId {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        deserialize_id(d, hex_array::<32>).map(PeerId)
+        deserialize_id(d, hex_array::<ID_LEN>).map(PeerId)
     }
 }
 
@@ -605,7 +608,7 @@ pub struct NodeStatus {
 impl Default for NodeStatus {
     fn default() -> Self {
         Self {
-            peer_id: PeerId([0; 32]),
+            peer_id: PeerId([0; 64]),
             uptime_secs: 0,
             peers: Vec::new(),
             routes: Vec::new(),
@@ -621,10 +624,10 @@ mod tests {
     #[test]
     fn ids_are_text_in_json_and_bytes_in_msgpack() {
         use crate::service::TnsRecord;
-        let sid = ServiceId([7; 32]);
+        let sid = ServiceId([7; 64]);
         let records = vec![
             TnsRecord::Identity(sid),
-            TnsRecord::Zone(ServiceId([9; 32])),
+            TnsRecord::Zone(ServiceId([9; 64])),
             TnsRecord::ContentRef([3; 64]),
             TnsRecord::Text("hi".into()),
         ];
@@ -634,28 +637,28 @@ mod tests {
         let back: Vec<TnsRecord> = serde_json::from_str(&json).unwrap();
         assert_eq!(back, records);
         // Older exports wrote ids as arrays of byte values: still read.
-        let old = format!("{{\"Identity\":{:?}}}", [7u8; 32].to_vec());
+        let old = format!("{{\"Identity\":{:?}}}", [7u8; 64].to_vec());
         assert_eq!(serde_json::from_str::<TnsRecord>(&old).unwrap(), TnsRecord::Identity(sid));
         // IPC (MessagePack) keeps raw bytes, unchanged.
         let packed = rmp_serde::to_vec_named(&sid).unwrap();
-        assert_eq!(packed, [&[0xc4, 32][..], &[7; 32][..]].concat());
+        assert_eq!(packed, [&[0xc4, 64][..], &[7; 64][..]].concat());
         assert_eq!(rmp_serde::from_slice::<ServiceId>(&packed).unwrap(), sid);
-        let peer = PeerId([5; 32]);
+        let peer = PeerId([5; 64]);
         let json = serde_json::to_string(&peer).unwrap();
-        assert_eq!(json, format!("\"{}\"", "05".repeat(32)));
+        assert_eq!(json, format!("\"{}\"", "05".repeat(64)));
         assert_eq!(serde_json::from_str::<PeerId>(&json).unwrap(), peer);
     }
 
     #[test]
     fn service_id_text_is_exact_and_canonical() {
-        let sid = ServiceId([0xab; 32]);
+        let sid = ServiceId([0xab; 64]);
         let text = sid.to_string();
-        assert_eq!(text.len(), 52);
+        assert_eq!(text.len(), 103);
         assert_eq!(ServiceId::parse(&text).unwrap(), sid);
         assert_eq!(ServiceId::parse(&text.to_lowercase()).unwrap(), sid);
         // Longer input (e.g. 64 hex digits) is refused, not truncated.
         assert!(ServiceId::parse(&"a".repeat(64)).is_err());
-        assert!(ServiceId::parse(&text[..51]).is_err());
+        assert!(ServiceId::parse(&text[..102]).is_err());
         // Non-zero padding bits in the last character: not canonical.
         let mut odd = text.clone();
         odd.pop();
@@ -669,7 +672,7 @@ mod tests {
     fn service_id_from_signing_pubkey() {
         let pubkey = [0xAB; 32];
         let sid = ServiceId::from_signing_pubkey(&pubkey);
-        assert_eq!(sid.0.len(), 32);
+        assert_eq!(sid.0.len(), 64);
         // Deterministic
         assert_eq!(sid, ServiceId::from_signing_pubkey(&pubkey));
         // Different pubkey gives different ServiceId
@@ -680,10 +683,10 @@ mod tests {
     #[test]
     fn service_id_of_a_rooted_reference_is_its_sid() {
         let r = crate::bundle::RootedRef {
-            sid: ServiceId([7; 32]),
+            sid: ServiceId([7; 64]),
             cert_id: [8; 32],
         };
-        assert_eq!(ServiceId::from_signing_pubkey(&r.encode()), ServiceId([7; 32]));
+        assert_eq!(ServiceId::from_signing_pubkey(&r.encode()), ServiceId([7; 64]));
     }
 
     #[test]
@@ -734,8 +737,8 @@ mod tests {
         assert!(!ServiceId::ALL.is_local());
         assert!(ServiceId::LOCAL.is_local());
         assert!(!ServiceId::LOCAL.is_all());
-        assert_eq!(ServiceId::ALL.0.len(), 32);
-        assert_eq!(ServiceId::LOCAL.0.len(), 32);
+        assert_eq!(ServiceId::ALL.0.len(), ID_LEN);
+        assert_eq!(ServiceId::LOCAL.0.len(), ID_LEN);
     }
 
     #[test]

@@ -138,13 +138,13 @@ impl<'a> Reader<'a> {
 }
 
 impl Reader<'_> {
-    /// A peer list: `count(u8) || count × peer(32)`, at most `max` long.
+    /// A peer list: `count(u8) || count × peer(64)`, at most `max` long.
     pub(crate) fn read_peers(&mut self, max: usize, what: &str) -> Result<Vec<PeerId>> {
         let count = self.read_u8()? as usize;
         if count > max {
             return Err(Error::Wire(format!("{} lists {} peers (max {})", what, count, max)));
         }
-        (0..count).map(|_| self.read_array::<32>().map(PeerId)).collect()
+        (0..count).map(|_| self.read_array::<64>().map(PeerId)).collect()
     }
 }
 

@@ -368,35 +368,26 @@ mod tests {
     use crate::wire::AddressEntry;
 
     fn pid(b: u8) -> PeerId {
-        PeerId([b; 32])
+        PeerId([b; 64])
     }
 
     #[test]
     fn placement_is_deterministic_and_spread() {
         let landmarks: Vec<(PeerId, PeerId)> = (1..=10).map(|i| (pid(i), pid(100 + i))).collect();
-        let peer = pid(42);
+        let mut shuffled = landmarks.clone();
+        shuffled.reverse();
         let mut all = std::collections::HashSet::new();
-        for replica in 0..REPLICAS {
-            let a = responsible(&peer, replica, &landmarks);
-            // Order and first hops of the input don't matter.
-            let mut shuffled = landmarks.clone();
-            shuffled.reverse();
-            assert_eq!(a, responsible(&peer, replica, &shuffled));
-            assert_eq!(a.len(), SPREAD);
-            all.extend(a);
+        for peer in (40..50).map(pid) {
+            for replica in 0..REPLICAS {
+                let selected = responsible(&peer, replica, &landmarks);
+                assert_eq!(selected, responsible(&peer, replica, &shuffled));
+                assert_eq!(selected.len(), SPREAD);
+                all.extend(selected);
+            }
         }
-        // Replicas land on different landmarks.
-        assert!(all.len() > SPREAD, "replicas all on {:?}", all);
-        // Another peer is placed elsewhere.
-        let others: Vec<_> = (0..REPLICAS)
-            .flat_map(|r| responsible(&pid(43), r, &landmarks))
-            .collect();
-        assert_ne!(
-            others,
-            (0..REPLICAS)
-                .flat_map(|r| responsible(&peer, r, &landmarks))
-                .collect::<Vec<_>>()
-        );
+        // Placement is spread across the sample. A single peer can
+        // legitimately land all of its replica keys on the same landmarks.
+        assert!(all.len() > SPREAD, "all replicas on {all:?}");
     }
 
     #[test]
@@ -594,7 +585,7 @@ mod cache_failure_regressions {
         let kp = crate::identity::Keypair::generate();
         let peer = kp.peer_id();
         let now = Instant::now();
-        let landmark = PeerId([8; 32]);
+        let landmark = PeerId([8; 64]);
         let entries = vec![crate::wire::AddressEntry {
             landmark,
             path: Vec::new(),

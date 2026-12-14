@@ -147,7 +147,7 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn sid() -> ServiceId { ServiceId([42; 32]) }
+    fn sid() -> ServiceId { ServiceId([42; 64]) }
     fn request(address: &str, direction: Direction, udp: bool) -> Request {
         Request { endpoint: address.parse().unwrap(), direction, udp }
     }

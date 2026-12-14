@@ -275,7 +275,7 @@ mod tests {
         let stats = Arc::new(StatsRegistry::new());
         let (a, b) = pair();
         let b = MeteredTransport::wrap(b, budget, stats.clone());
-        let peer = PeerId([3; 32]);
+        let peer = PeerId([3; 64]);
         b.authenticated(peer);
         a.send(&[7; 64]).await.unwrap();
         let mut buf = [0; 128];
@@ -304,7 +304,7 @@ mod tests {
         budget.acquire_download(1).await;
         let (a, b) = pair();
         let b = MeteredTransport::wrap(b, budget, Arc::new(StatsRegistry::new()));
-        b.authenticated(PeerId([3; 32]));
+        b.authenticated(PeerId([3; 64]));
         let before = b.receive_activity().unwrap();
         a.send(&[7; 64]).await.unwrap();
         let mut buf = [0; 128];

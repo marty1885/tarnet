@@ -254,7 +254,7 @@ enum DhtCommand {
     /// Look up a peer's hello record
     #[command(arg_required_else_help = true)]
     Hello {
-        /// Peer ID (64 hex chars)
+        /// Peer ID (128 hex chars)
         peer_id: String,
     },
 }
@@ -2182,13 +2182,13 @@ fn parse_service_id(input: &str) -> ServiceId {
 
 fn parse_peer_id(hex_str: &str) -> PeerId {
     let bytes = tarnet_api::hex_decode(hex_str).unwrap_or_default();
-    if bytes.len() != 32 {
+    if bytes.len() != 64 {
         exit_err(&format!(
-            "Invalid peer ID: expected 64 hex chars, got {}",
+            "Invalid peer ID: expected 128 hex chars, got {}",
             hex_str.len()
         ));
     }
-    let mut id = [0u8; 32];
+    let mut id = [0u8; 64];
     id.copy_from_slice(&bytes);
     PeerId(id)
 }

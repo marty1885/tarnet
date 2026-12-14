@@ -506,7 +506,7 @@ mod tests {
     use super::*;
 
     fn test_peer(id: u8) -> PeerId {
-        let mut bytes = [0u8; 32];
+        let mut bytes = [0u8; 64];
         bytes[0] = id;
         PeerId(bytes)
     }

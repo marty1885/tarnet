@@ -181,7 +181,7 @@ mod tests {
             assert_eq!(kp.algo(), algo);
             let (pk_len, ct_len) = kem_lens(algo);
             assert_eq!(kp.kem_pubkey_bytes().len(), pk_len);
-            let h = HashId::Blake3;
+            let h = HashId::Blake2b256;
             let (ss, ct) = KemKeypair::encapsulate_to(&kp.kem_pubkey_bytes(), algo, h).unwrap();
             assert_eq!(ct.len(), ct_len, "{algo}");
             assert_eq!(kp.decapsulate(&ct, h).unwrap(), ss, "{algo}");
@@ -200,6 +200,6 @@ mod tests {
         }
         // A key under one KEM is no key under the other.
         let ml = KemKeypair::generate_ephemeral(KemAlgo::MlKem1024P521);
-        assert!(KemKeypair::encapsulate_to(&ml.kem_pubkey_bytes(), KemAlgo::Hqc256P521, HashId::Blake3).is_err());
+        assert!(KemKeypair::encapsulate_to(&ml.kem_pubkey_bytes(), KemAlgo::Hqc256P521, HashId::Blake2b256).is_err());
     }
 }

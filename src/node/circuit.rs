@@ -147,10 +147,10 @@ mod audit_tests {
     fn layer_candidates_skip_any_one_refused_primitive() {
         use tarnet_api::suite::{CipherId, HashId};
         use tarnet_api::types::KemAlgo;
-        let hashes = [HashId::Blake3, HashId::Shake256];
+        let hashes = [HashId::Blake2b256, HashId::Shake256];
         let ciphers = [CipherId::ChaCha, CipherId::Aes, CipherId::Serpent];
         let kems = [KemAlgo::MlKem1024P521, KemAlgo::Hqc256P521];
-        let first = (crate::suite::Choice { hash: HashId::Blake3, cipher: CipherId::ChaCha }, KemAlgo::MlKem1024P521);
+        let first = (crate::suite::Choice { hash: HashId::Blake2b256, cipher: CipherId::ChaCha }, KemAlgo::MlKem1024P521);
         let c = layer_candidates(first, &hashes, &ciphers, &kems, 0);
         assert_eq!(c[0], first);
         // The second differs from the first in every primitive.
@@ -160,7 +160,7 @@ mod audit_tests {
         assert_eq!(seen.len(), 3);
         // A failure remembered at this waypoint starts the next build later.
         assert_eq!(layer_candidates(first, &hashes, &ciphers, &kems, 1)[0], c[1]);
-        // Any one hash with any one cipher refused (BLAKE3 + AES, say)
+        // Any one hash with any one cipher refused (BLAKE2b-256 + AES, say)
         // still leaves a candidate.
         for h in hashes {
             for x in ciphers {
@@ -183,7 +183,7 @@ mod audit_tests {
 
     #[test]
     fn backward_cells_open_by_origin_and_replays_are_rejected() {
-        let mut outbound = circuit(PeerId([1; 32]));
+        let mut outbound = circuit(PeerId([1; 64]));
         let first = outbound.layers.hops[0].clone();
         let last = HopKey::derive(crate::suite::SuitePolicy::default().preferred(), &[43; 32], &[0; 32]);
         outbound.layers.push(last.clone());
@@ -225,8 +225,8 @@ mod audit_tests {
     #[tokio::test]
     async fn inbound_id_collision_does_not_touch_another_peers_stream_or_waiter() {
         let node = Node::new(Keypair::generate());
-        let local_peer = PeerId([1; 32]);
-        let remote_peer = PeerId([2; 32]);
+        let local_peer = PeerId([1; 64]);
+        let remote_peer = PeerId([2; 64]);
         node.circuits
             .outbound
             .lock()

@@ -57,10 +57,10 @@ room and invite the people you want individually (see "Forking").
 
 ## Primitives
 
-The same as `docs/spec/identity.md`: BLAKE3 (`derive_key`, keyed hash),
+The same as `docs/spec/identity.md`: BLAKE2b-256 (unkeyed and keyed modes),
 XChaCha20-Poly1305, the hybrid KEM (ML-KEM-768 + X25519, pk 1216, ct
 1120), Ed25519, and hybrid identity signatures through `identity_sign`.
-`H(x)` is BLAKE3-256. Integers are big-endian.
+`H(x)` is BLAKE2b-256. Integers are big-endian.
 
 ## Room secret and capabilities
 

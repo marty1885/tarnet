@@ -255,7 +255,7 @@ mod tests {
     use super::*;
 
     fn pid(b: u8) -> PeerId {
-        PeerId([b; 32])
+        PeerId([b; 64])
     }
 
     #[test]
@@ -282,10 +282,10 @@ mod response_regressions {
     #[tokio::test]
     async fn invalid_first_answers_do_not_consume_local_or_relay_requests() {
         let node = Node::new(Keypair::generate());
-        let from = PeerId([1; 32]);
-        let target = PeerId([2; 32]);
+        let from = PeerId([1; 64]);
+        let target = PeerId([2; 64]);
         let nonce = [3; 16];
-        node.remember_search(nonce, PeerId([4; 32]), target, false)
+        node.remember_search(nonce, PeerId([4; 64]), target, false)
             .await;
         let mut msg = RouteSearchFoundMsg {
             ext: Default::default(),
@@ -298,7 +298,7 @@ mod response_regressions {
             .unwrap();
         assert!(!node.search.seen.lock().await.get(&nonce).unwrap().answered);
         msg.hops = vec![from];
-        msg.target = PeerId([5; 32]);
+        msg.target = PeerId([5; 64]);
         node.handle_route_search_found(from, &msg.to_bytes())
             .await
             .unwrap();
@@ -324,8 +324,8 @@ mod response_regressions {
     #[tokio::test]
     async fn unusable_answer_does_not_consume_the_waiter() {
         let node = Node::new(Keypair::generate());
-        let from = PeerId([1; 32]);
-        let target = PeerId([2; 32]);
+        let from = PeerId([1; 64]);
+        let target = PeerId([2; 64]);
         let nonce = [3; 16];
         let (tx, _rx) = oneshot::channel();
         let _request = node.search.waiters.register(nonce, (tx, target)).unwrap();
@@ -345,7 +345,7 @@ mod response_regressions {
     #[tokio::test]
     async fn offline_search_does_not_start_the_target_cooldown() {
         let node = Node::new(Keypair::generate());
-        let target = PeerId([9; 32]);
+        let target = PeerId([9; 64]);
         assert_eq!(node.route_search(&target).await, None);
         assert!(!node.search.last_search.lock().await.contains_key(&target));
     }

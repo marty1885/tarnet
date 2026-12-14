@@ -19,9 +19,7 @@ pub(crate) const MIN_CERT_ARCHIVE_TTL: Duration = Duration::from_secs(30 * 60);
 /// frozen hash (`docs/spec/agility.md`, "The two roles").
 
 pub fn h64(label: &str, parts: &[&[u8]]) -> [u8; 64] {
-    let mut out = [0u8; 64];
-    tarnet_api::bundle::h_into(label, parts, &mut out);
-    out
+    tarnet_api::bundle::h64(label, parts)
 }
 
 /// Probability that a node receiving a walking message ends the random phase
@@ -660,7 +658,7 @@ pub fn verify_incoming_record(
     if record_type == RecordType::Content {
         // These fields participate in storage identity and watch deduplication.
         // Unsigned content has exactly one canonical identity and version.
-        if *signer != PeerId([0; 32])
+        if *signer != PeerId([0; 64])
             || sequence != 0
             || signer_algo != 0
             || !signer_pubkey.is_empty()
@@ -806,7 +804,7 @@ impl VerifiedRecord {
             key,
             record_type: RecordType::Content,
             sequence: 0,
-            signer: PeerId([0u8; 32]),
+            signer: PeerId([0u8; 64]),
             signer_algo: 0,
             signer_pubkey: Vec::new(),
             value: blob,
@@ -1110,10 +1108,10 @@ pub struct DhtStore {
     /// TTL; instead, a record that died here is never stored here again,
     /// unless its owner signs a higher sequence. Remembered for the type's
     /// TTL cap, the longest any copy could claim to live.
-    dead: crate::bounded::BoundedMap<([u8; 64], [u8; 32]), ((u64, u64), Instant)>,
+    dead: crate::bounded::BoundedMap<([u8; 64], [u8; 64]), ((u64, u64), Instant)>,
     /// Records (key, signer) that must never reach the database: a
     /// throwaway identity's. They live in memory only.
-    memory_only: std::collections::HashSet<([u8; 64], [u8; 32])>,
+    memory_only: std::collections::HashSet<([u8; 64], [u8; 64])>,
     /// Last-known addresses for isolation recovery, independent of record expiry.
     recovery_hellos: VecDeque<RecoveryHello>,
 }
@@ -1331,7 +1329,7 @@ impl DhtStore {
         }
     }
 
-    fn mirror_delete(&self, key: &[u8; 64], signer: &[u8; 32]) {
+    fn mirror_delete(&self, key: &[u8; 64], signer: &[u8; 64]) {
         let Some(db) = &self.db else { return };
         if let Err(e) = db.delete_dht_record(key, signer) {
             log::warn!("Failed to delete DHT record: {}", e);
@@ -1340,14 +1338,14 @@ impl DhtStore {
 
     /// Keep a record that is about to be published only in memory: it never
     /// reaches the database (a throwaway identity's).
-    pub fn mark_memory_only(&mut self, key: &[u8; 64], signer: &[u8; 32]) {
+    pub fn mark_memory_only(&mut self, key: &[u8; 64], signer: &[u8; 64]) {
         self.memory_only.insert((*key, *signer));
     }
 
     /// Forget this node's own record at (key, signer): it stops being
     /// republished and is gone from the database. Copies already in the
     /// network run out their TTL. Returns whether one was held.
-    pub fn forget_local(&mut self, key: &[u8; 64], signer: &[u8; 32]) -> bool {
+    pub fn forget_local(&mut self, key: &[u8; 64], signer: &[u8; 64]) -> bool {
         self.memory_only.remove(&(*key, *signer));
         let mut found = false;
         if let Some(entries) = self.records.get_mut(key) {
@@ -1367,7 +1365,7 @@ impl DhtStore {
     }
 
     /// This node's own records signed by `signer`, as (key, signer).
-    pub fn local_records_by(&self, signer: &PeerId) -> Vec<([u8; 64], [u8; 32])> {
+    pub fn local_records_by(&self, signer: &PeerId) -> Vec<([u8; 64], [u8; 64])> {
         self.records
             .values()
             .flatten()
@@ -2015,7 +2013,7 @@ pub struct DhtWatch {
     pub expires_at: Instant,
     /// Newest sequence notified per signer, so a re-PUT of a record the
     /// watcher already has (a republish) notifies nothing.
-    pub notified: HashMap<[u8; 32], u64>,
+    pub notified: HashMap<[u8; 64], u64>,
 }
 
 /// Signers whose last notified sequence a watch remembers. Past this the
@@ -2245,7 +2243,7 @@ impl DhtWatchTable {
     pub fn watchers_needing_news(
         &self,
         key: &[u8; 64],
-        signer: &[u8; 32],
+        signer: &[u8; 64],
         sequence: u64,
     ) -> Vec<([u8; 32], PeerId)> {
         let now = Instant::now();
@@ -2270,7 +2268,7 @@ impl DhtWatchTable {
         key: &[u8; 64],
         query_token: &[u8; 32],
         via_peer: &PeerId,
-        signer: &[u8; 32],
+        signer: &[u8; 64],
         sequence: u64,
     ) {
         let now = Instant::now();
@@ -2407,7 +2405,7 @@ impl Default for BloomFilter {
 /// ```
 ///
 /// `chk` is under `H` and `enc_key` under the blob's hash, so with the
-/// BLAKE3 entry, substituting content under a handle needs second preimages
+/// BLAKE2b-256 entry, substituting content under a handle needs second preimages
 /// of two unrelated hashes together (`docs/spec/agility.md`, "Content").
 ///
 /// Returns the DHT key, the blob to store, and the handle a reader needs.
@@ -2526,7 +2524,7 @@ mod tests {
     /// is the sanctioned bypass for records the test itself constructs.
     /// Store a record as one a neighbour delivered (ours are never evicted).
     fn put(store: &mut DhtStore, record: DhtRecord) {
-        store.put_from(VerifiedRecord::locally_trusted(record), RecordSource::Peer(PeerId([0xEE; 32])));
+        store.put_from(VerifiedRecord::locally_trusted(record), RecordSource::Peer(PeerId([0xEE; 64])));
     }
 
     #[test]
@@ -2675,14 +2673,14 @@ mod tests {
     fn owner_bound_record_survives_flood_at_its_key() {
         let owner = Keypair::generate_throwaway();
         let key = zone_key(&owner.identity.service_id());
-        let mut store = DhtStore::with_limits(&PeerId([1; 32]), small_limits());
+        let mut store = DhtStore::with_limits(&PeerId([1; 64]), small_limits());
         let root = signed_record(&owner, key, RecordType::ZoneKey, 1, crate::tns::publication::KEY_MARKER.to_vec());
-        store.put_from(VerifiedRecord::verify_incoming(root, &crate::identity::CertStore::new()).unwrap(), RecordSource::Peer(PeerId([2; 32])));
+        store.put_from(VerifiedRecord::verify_incoming(root, &crate::identity::CertStore::new()).unwrap(), RecordSource::Peer(PeerId([2; 64])));
 
         // A flood of foreign SignedContent at the same key, each newer than the root.
         for _ in 0..10 {
             let junk = signed_record(&Keypair::generate_throwaway(), key, RecordType::SignedContent, 1, b"junk".to_vec());
-            store.put_from(VerifiedRecord::verify_incoming(junk, &crate::identity::CertStore::new()).unwrap(), RecordSource::Peer(PeerId([3; 32])));
+            store.put_from(VerifiedRecord::verify_incoming(junk, &crate::identity::CertStore::new()).unwrap(), RecordSource::Peer(PeerId([3; 64])));
         }
         let at_key = store.get(&key);
         assert_eq!(at_key.len(), 4);
@@ -2691,15 +2689,15 @@ mod tests {
 
     #[test]
     fn global_eviction_targets_the_flooding_source() {
-        let mut store = DhtStore::with_limits(&PeerId([1; 32]), small_limits());
-        let honest = RecordSource::Peer(PeerId([2; 32]));
-        let flooder = RecordSource::Peer(PeerId([3; 32]));
+        let mut store = DhtStore::with_limits(&PeerId([1; 64]), small_limits());
+        let honest = RecordSource::Peer(PeerId([2; 64]));
+        let flooder = RecordSource::Peer(PeerId([3; 64]));
         let rec = |i: u8| DhtRecord {
             ext: Default::default(),
             key: DhtId([i; 64]),
             record_type: RecordType::Unknown(9),
             sequence: 1,
-            signer: PeerId([i; 32]),
+            signer: PeerId([i; 64]),
             signer_algo: 1,
             signer_pubkey: vec![],
             value: vec![i; 8],
@@ -2734,10 +2732,10 @@ mod tests {
             max_total_bytes: stored.cost * 3,
             ..StorageLimits::default()
         };
-        let mut store = DhtStore::with_limits(&PeerId([0; 32]), limits);
+        let mut store = DhtStore::with_limits(&PeerId([0; 64]), limits);
         for i in 0..10u8 {
             let r = signed_record(&kp, DhtId([i; 64]), RecordType::SignedContent, 1, b"v".to_vec());
-            store.put_from(VerifiedRecord::verify_incoming(r, &crate::identity::CertStore::new()).unwrap(), RecordSource::Peer(PeerId([7; 32])));
+            store.put_from(VerifiedRecord::verify_incoming(r, &crate::identity::CertStore::new()).unwrap(), RecordSource::Peer(PeerId([7; 64])));
         }
         // Falcon signatures vary in length: two or three fit.
         assert!((2..=3).contains(&store.record_count()), "{} records", store.record_count());
@@ -2756,7 +2754,7 @@ mod tests {
         junk.value = vec![7; 48];
         assert!(VerifiedRecord::verify_incoming(junk, &crate::identity::CertStore::new()).is_err());
 
-        let mut store = DhtStore::new(&PeerId([1; 32]));
+        let mut store = DhtStore::new(&PeerId([1; 64]));
         assert!(store.put(genuine.clone()));
         assert!(store.put(genuine.clone()), "repeat of the one valid blob refused");
         assert_eq!(store.get(&key).len(), 1);
@@ -2959,10 +2957,10 @@ mod tests {
         let kp = Keypair::generate();
         let mut limits = StorageLimits::default();
         limits.max_records = 2; // dead table holds 4
-        let mut store = DhtStore::with_limits(&PeerId([0u8; 32]), limits);
+        let mut store = DhtStore::with_limits(&PeerId([0u8; 64]), limits);
         let now = Instant::now();
         for i in 0..4u8 {
-            let _ = store.dead.upsert(([i; 64], [i; 32]), ((0, 9), now));
+            let _ = store.dead.upsert(([i; 64], [i; 64]), ((0, 9), now));
         }
         let key = DhtId([0x0E; 64]);
         let short = signed_record_expiring(
@@ -2981,8 +2979,8 @@ mod tests {
         assert!(store.died_here(&replay));
         assert!(!store.put(VerifiedRecord::verify_incoming(replay, &crate::identity::CertStore::new()).unwrap()));
         // An entry past its own deadline no longer refuses anything.
-        let stale = DhtRecord { key: DhtId([0; 64]), signer: PeerId([0; 32]), ..signed_record(&kp, key, RecordType::SignedContent, 1, b"x".to_vec()) };
-        let _ = store.dead.upsert(([0; 64], [0; 32]), ((0, 9), Instant::now()));
+        let stale = DhtRecord { key: DhtId([0; 64]), signer: PeerId([0; 64]), ..signed_record(&kp, key, RecordType::SignedContent, 1, b"x".to_vec()) };
+        let _ = store.dead.upsert(([0; 64], [0; 64]), ((0, 9), Instant::now()));
         assert!(!store.died_here(&stale));
     }
 
@@ -2993,7 +2991,7 @@ mod tests {
         // higher sequence.
         let kp = Keypair::generate();
         let key = DhtId([0x0D; 64]);
-        let mut store = DhtStore::new(&PeerId([0u8; 32]));
+        let mut store = DhtStore::new(&PeerId([0u8; 64]));
         let short = signed_record_expiring(
             &kp,
             key,
@@ -3050,7 +3048,7 @@ mod tests {
 
     #[test]
     fn dht_store_expiry() {
-        let peer = PeerId([1u8; 32]);
+        let peer = PeerId([1u8; 64]);
         let mut store = DhtStore::new(&peer);
         let key = DhtId([0u8; 64]);
         put(&mut store, DhtRecord {
@@ -3058,7 +3056,7 @@ mod tests {
             key,
             record_type: RecordType::Content,
             sequence: 0,
-            signer: PeerId([0u8; 32]),
+            signer: PeerId([0u8; 64]),
             value: vec![1, 2, 3],
             expires: expires_in(Duration::from_secs(0)), // already expired
             stored_at: Instant::now() - Duration::from_secs(1),
@@ -3080,7 +3078,7 @@ mod tests {
         let identity = Keypair::generate();
         let peer = identity.peer_id();
         let key = identity_address_key(&peer);
-        let mut store = DhtStore::new(&PeerId([1; 32]));
+        let mut store = DhtStore::new(&PeerId([1; 64]));
         let mut hello = HelloRecord {
             peer_id: peer,
             capabilities: 0,
@@ -3137,10 +3135,10 @@ mod tests {
 
     #[test]
     fn hello_higher_sequence_replaces() {
-        let peer = PeerId([1u8; 32]);
+        let peer = PeerId([1u8; 64]);
         let mut store = DhtStore::new(&peer);
         let key = DhtId([0xAA; 64]);
-        let signer = PeerId([0x11; 32]);
+        let signer = PeerId([0x11; 64]);
 
         put(&mut store, DhtRecord {
             ext: Default::default(),
@@ -3179,10 +3177,10 @@ mod tests {
 
     #[test]
     fn hello_lower_sequence_ignored() {
-        let peer = PeerId([1u8; 32]);
+        let peer = PeerId([1u8; 64]);
         let mut store = DhtStore::new(&peer);
         let key = DhtId([0xBB; 64]);
-        let signer = PeerId([0x22; 32]);
+        let signer = PeerId([0x22; 64]);
 
         put(&mut store, DhtRecord {
             ext: Default::default(),
@@ -3219,7 +3217,7 @@ mod tests {
 
     #[test]
     fn signed_content_supplemental() {
-        let peer = PeerId([1u8; 32]);
+        let peer = PeerId([1u8; 64]);
         let mut store = DhtStore::new(&peer);
         let key = DhtId([0xCC; 64]);
 
@@ -3229,7 +3227,7 @@ mod tests {
             key,
             record_type: RecordType::SignedContent,
             sequence: 0,
-            signer: PeerId([0x11; 32]),
+            signer: PeerId([0x11; 64]),
             value: b"from signer A".to_vec(),
             expires: expires_in(Duration::from_secs(3600)),
             stored_at: Instant::now(),
@@ -3242,7 +3240,7 @@ mod tests {
             key,
             record_type: RecordType::SignedContent,
             sequence: 0,
-            signer: PeerId([0x22; 32]),
+            signer: PeerId([0x22; 64]),
             value: b"from signer B".to_vec(),
             expires: expires_in(Duration::from_secs(3600)),
             stored_at: Instant::now(),
@@ -3255,10 +3253,10 @@ mod tests {
 
     #[test]
     fn signed_content_same_signer_replaced_only_by_higher_sequence() {
-        let peer = PeerId([1u8; 32]);
+        let peer = PeerId([1u8; 64]);
         let mut store = DhtStore::new(&peer);
         let key = DhtId([0xDD; 64]);
-        let signer = PeerId([0x33; 32]);
+        let signer = PeerId([0x33; 64]);
 
         put(&mut store, DhtRecord {
             ext: Default::default(),
@@ -3308,10 +3306,10 @@ mod tests {
 
     #[test]
     fn signed_content_lower_sequence_ignored() {
-        let peer = PeerId([1u8; 32]);
+        let peer = PeerId([1u8; 64]);
         let mut store = DhtStore::new(&peer);
         let key = DhtId([0xDD; 64]);
-        let signer = PeerId([0x44; 32]);
+        let signer = PeerId([0x44; 64]);
 
         put(&mut store, DhtRecord {
             ext: Default::default(),
@@ -3347,10 +3345,10 @@ mod tests {
 
     #[test]
     fn signed_content_higher_sequence_replaces() {
-        let peer = PeerId([1u8; 32]);
+        let peer = PeerId([1u8; 64]);
         let mut store = DhtStore::new(&peer);
         let key = DhtId([0xDD; 64]);
-        let signer = PeerId([0x55; 32]);
+        let signer = PeerId([0x55; 64]);
 
         put(&mut store, DhtRecord {
             ext: Default::default(),
@@ -3398,13 +3396,13 @@ mod tests {
         // honest copies dedupe in storage.
         assert_eq!(blob1, blob2);
 
-        let mut store = DhtStore::new(&PeerId([0u8; 32]));
+        let mut store = DhtStore::new(&PeerId([0u8; 64]));
         put(&mut store, DhtRecord {
             ext: Default::default(),
             key: key1,
             record_type: RecordType::SignedContent,
             sequence: 1,
-            signer: PeerId([0x11; 32]),
+            signer: PeerId([0x11; 64]),
             value: blob1.clone(),
             expires: expires_in(Duration::from_secs(600)),
             stored_at: Instant::now(),
@@ -3417,7 +3415,7 @@ mod tests {
             key: key1,
             record_type: RecordType::SignedContent,
             sequence: 1,
-            signer: PeerId([0x22; 32]),
+            signer: PeerId([0x22; 64]),
             value: blob2.clone(),
             expires: expires_in(Duration::from_secs(600)),
             stored_at: Instant::now(),
@@ -3444,7 +3442,7 @@ mod tests {
 
     #[test]
     fn get_empty_key_returns_empty() {
-        let peer = PeerId([1u8; 32]);
+        let peer = PeerId([1u8; 64]);
         let store = DhtStore::new(&peer);
         let key = DhtId([0xFF; 64]);
         assert!(store.get(&key).is_empty());
@@ -3452,10 +3450,10 @@ mod tests {
 
     #[test]
     fn dht_store_unknown_record_type() {
-        let peer = PeerId([1u8; 32]);
+        let peer = PeerId([1u8; 64]);
         let mut store = DhtStore::new(&peer);
         let key = DhtId([0xAA; 64]);
-        let signer = PeerId([0x11; 32]);
+        let signer = PeerId([0x11; 64]);
 
         put(&mut store, DhtRecord {
             ext: Default::default(),
@@ -3497,7 +3495,7 @@ mod tests {
         let mut table = DhtWatchTable::new();
         let key = [0xAA; 64];
         let token = [0x11; 32];
-        let peer = PeerId([1u8; 32]);
+        let peer = PeerId([1u8; 64]);
         table.set_watch(key, token, peer, 300);
         let watchers = table.get_watchers(&key);
         assert_eq!(watchers.len(), 1);
@@ -3509,7 +3507,7 @@ mod tests {
         let mut table = DhtWatchTable::new();
         let key = [0xBB; 64];
         let token = [0x22; 32];
-        let peer = PeerId([2u8; 32]);
+        let peer = PeerId([2u8; 64]);
         table.set_watch(key, token, peer, 300);
         assert_eq!(table.get_watchers(&key).len(), 1);
         table.set_watch(key, token, peer, 0); // cancel
@@ -3521,31 +3519,31 @@ mod tests {
         let mut table = DhtWatchTable::new();
         let key = [0xAB; 64];
         let (a, b) = ([1u8; 32], [2u8; 32]);
-        assert!(table.set_watch(key, a, PeerId([3; 32]), 60));
-        let (signer, other) = ([7u8; 32], [8u8; 32]);
+        assert!(table.set_watch(key, a, PeerId([3; 64]), 60));
+        let (signer, other) = ([7u8; 64], [8u8; 64]);
         assert_eq!(table.watchers_needing_news(&key, &signer, 5).len(), 1);
         // Admission alone does not suppress a retry after a failed send.
         assert_eq!(table.watchers_needing_news(&key, &signer, 5).len(), 1);
-        table.mark_notified(&key, &a, &PeerId([3; 32]), &signer, 5);
+        table.mark_notified(&key, &a, &PeerId([3; 64]), &signer, 5);
         // A republish of the same record, or an older one: nothing.
         assert!(table.watchers_needing_news(&key, &signer, 5).is_empty());
         assert!(table.watchers_needing_news(&key, &signer, 4).is_empty());
         // Newer, or another signer: news.
         assert_eq!(table.watchers_needing_news(&key, &signer, 6).len(), 1);
-        table.mark_notified(&key, &a, &PeerId([3; 32]), &signer, 6);
+        table.mark_notified(&key, &a, &PeerId([3; 64]), &signer, 6);
         assert_eq!(table.watchers_needing_news(&key, &other, 1).len(), 1);
         // A refreshed watch keeps what it was told; a new watcher hears it.
-        assert!(table.set_watch(key, a, PeerId([3; 32]), 60));
-        assert!(table.set_watch(key, b, PeerId([4; 32]), 60));
+        assert!(table.set_watch(key, a, PeerId([3; 64]), 60));
+        assert!(table.set_watch(key, b, PeerId([4; 64]), 60));
         let news = table.watchers_needing_news(&key, &signer, 6);
-        assert_eq!(news, vec![(b, PeerId([4; 32]))]);
+        assert_eq!(news, vec![(b, PeerId([4; 64]))]);
     }
 
     #[test]
     fn watch_table_expiry() {
         let mut table = DhtWatchTable::new();
         let key = [0xCC; 64];
-        let peer = PeerId([3u8; 32]);
+        let peer = PeerId([3u8; 64]);
 
         // Add a watch that's already expired
         let entries = table.watches.entry(key).or_default();
@@ -3569,8 +3567,8 @@ mod tests {
     fn watch_table_remove_peer() {
         let mut table = DhtWatchTable::new();
         let key = [0xDD; 64];
-        let peer_a = PeerId([4u8; 32]);
-        let peer_b = PeerId([5u8; 32]);
+        let peer_a = PeerId([4u8; 64]);
+        let peer_b = PeerId([5u8; 64]);
         table.set_watch(key, [0x44; 32], peer_a, 300);
         table.set_watch(key, [0x55; 32], peer_b, 300);
         assert_eq!(table.get_watchers(&key).len(), 2);
@@ -3586,7 +3584,7 @@ mod tests {
         let mut table = DhtWatchTable::new();
         let key = [0xEE; 64];
         let token = [0x66; 32];
-        let peer = PeerId([6u8; 32]);
+        let peer = PeerId([6u8; 64]);
         table.set_watch(key, token, peer, 300);
         table.set_watch(key, token, peer, 600); // refresh
         let watchers = table.get_watchers(&key);
@@ -3601,7 +3599,7 @@ mod tests {
         // not honored as ~136 years — otherwise the entry is effectively permanent.
         let mut table = DhtWatchTable::new();
         let key = [0x01; 64];
-        let peer = PeerId([1u8; 32]);
+        let peer = PeerId([1u8; 64]);
         assert!(table.set_watch(key, [0xAB; 32], peer, u32::MAX));
         let expires_at = table.watches[&key][0].expires_at;
         let cap = Instant::now() + Duration::from_secs(MAX_WATCH_EXPIRATION_SECS as u64);
@@ -3615,7 +3613,7 @@ mod tests {
         let mut table = DhtWatchTable::new();
         let key = [0x02; 64];
         let token = [0xCD; 32];
-        let peer = PeerId([2u8; 32]);
+        let peer = PeerId([2u8; 64]);
         table.set_watch(key, token, peer, 300);
         assert_eq!(table.watch_count(), 1);
         table.set_watch(key, token, peer, 0);
@@ -3626,7 +3624,7 @@ mod tests {
     #[test]
     fn watch_table_per_peer_cap_refuses_new_but_allows_refresh() {
         let mut table = DhtWatchTable::new();
-        let peer = PeerId([3u8; 32]);
+        let peer = PeerId([3u8; 64]);
         // Fill the per-peer cap with distinct tokens (distinct keys to be safe).
         for i in 0..MAX_WATCHES_PER_PEER {
             let mut token = [0u8; 32];
@@ -3655,7 +3653,7 @@ mod tests {
         // Spread across many peers so the per-peer cap never trips first.
         let mut inserted = 0usize;
         'outer: for p in 0..=255u8 {
-            let peer = PeerId([p; 32]);
+            let peer = PeerId([p; 64]);
             for i in 0..MAX_WATCHES_PER_PEER {
                 if inserted >= MAX_WATCHES_TOTAL {
                     break 'outer;
@@ -3672,7 +3670,7 @@ mod tests {
         }
         assert_eq!(table.watch_count(), MAX_WATCHES_TOTAL);
         // A new watch from a fresh peer is refused at the global cap.
-        let fresh = PeerId([0xAA; 32]);
+        let fresh = PeerId([0xAA; 64]);
         assert!(!table.set_watch([0xBE; 64], [0xEF; 32], fresh, 300));
         assert_eq!(table.watch_count(), MAX_WATCHES_TOTAL);
     }
@@ -3680,8 +3678,8 @@ mod tests {
     #[test]
     fn watch_table_counts_stay_consistent_through_cancel_and_remove_peer() {
         let mut table = DhtWatchTable::new();
-        let peer_a = PeerId([7u8; 32]);
-        let peer_b = PeerId([8u8; 32]);
+        let peer_a = PeerId([7u8; 64]);
+        let peer_b = PeerId([8u8; 64]);
         table.set_watch([0x10; 64], [0x10; 32], peer_a, 300);
         table.set_watch([0x11; 64], [0x11; 32], peer_a, 300);
         table.set_watch([0x12; 64], [0x12; 32], peer_b, 300);
@@ -3703,10 +3701,10 @@ mod tests {
         // an equal one (a republish) is held but not news, a newer one is.
         let kp = Keypair::generate();
         let key = DhtId([0x70; 64]);
-        let mut store = DhtStore::new(&PeerId([0u8; 32]));
+        let mut store = DhtStore::new(&PeerId([0u8; 64]));
         let put = |store: &mut DhtStore, seq: u64| {
             let r = signed_record(&kp, key, RecordType::SignedContent, seq, format!("v{}", seq).into_bytes());
-            store.put_record(VerifiedRecord::verify_incoming(r, &crate::identity::CertStore::new()).unwrap(), RecordSource::Peer(PeerId([7; 32])))
+            store.put_record(VerifiedRecord::verify_incoming(r, &crate::identity::CertStore::new()).unwrap(), RecordSource::Peer(PeerId([7; 64])))
         };
         assert_eq!(put(&mut store, 5), PutOutcome { stored: true, news: true });
         assert_eq!(put(&mut store, 3), PutOutcome { stored: false, news: false });
@@ -3720,7 +3718,7 @@ mod tests {
         // held as it is; a higher sequence brings the owner's new deadline.
         let kp = Keypair::generate();
         let key = DhtId([0x72; 64]);
-        let mut store = DhtStore::new(&PeerId([0u8; 32]));
+        let mut store = DhtStore::new(&PeerId([0u8; 64]));
         let first = signed_record_expiring(&kp, key, RecordType::SignedContent, 4, b"v4".to_vec(), expires_in(Duration::from_secs(60)));
         store.put(VerifiedRecord::verify_incoming(first.clone(), &crate::identity::CertStore::new()).unwrap());
         let outcome = store.put_record(VerifiedRecord::verify_incoming(first.clone(), &crate::identity::CertStore::new()).unwrap(), RecordSource::Local);
@@ -3746,7 +3744,7 @@ mod tests {
         assert!(VerifiedRecord::verify_incoming(forged, &crate::identity::CertStore::new()).is_err());
         // Spoofed signer: the pubkey doesn't hash to it.
         let mut spoofed = genuine.clone();
-        spoofed.signer = PeerId([0x99; 32]);
+        spoofed.signer = PeerId([0x99; 64]);
         assert!(VerifiedRecord::verify_incoming(spoofed, &crate::identity::CertStore::new()).is_err());
         // No signature material at all.
         let mut bare = genuine;
@@ -3764,7 +3762,7 @@ mod tests {
             max_records_per_key: 1,
             ..StorageLimits::default()
         };
-        let mut store = DhtStore::with_limits(&PeerId([0u8; 32]), limits);
+        let mut store = DhtStore::with_limits(&PeerId([0u8; 64]), limits);
         let owner = Keypair::generate();
         let key = identity_address_key(&owner.peer_id());
         let hello = signed_record(&owner, key, RecordType::Hello, 1, b"hello".to_vec());
@@ -3774,7 +3772,7 @@ mod tests {
         let rec = signed_record(&other, key, RecordType::SignedContent, 1, b"junk".to_vec());
         let outcome = store.put_record(
             VerifiedRecord::verify_incoming(rec, &crate::identity::CertStore::new()).unwrap(),
-            RecordSource::Peer(PeerId([7; 32])),
+            RecordSource::Peer(PeerId([7; 64])),
         );
         assert!(!outcome.stored);
         assert!(!outcome.news);
@@ -3783,7 +3781,7 @@ mod tests {
 
     #[test]
     fn dht_store_rejects_oversized_values() {
-        let peer = PeerId([9u8; 32]);
+        let peer = PeerId([9u8; 64]);
         let mut store = DhtStore::with_limits(
             &peer,
             StorageLimits {
@@ -3800,7 +3798,7 @@ mod tests {
             key,
             record_type: RecordType::Content,
             sequence: 0,
-            signer: PeerId([0u8; 32]),
+            signer: PeerId([0u8; 64]),
             value: vec![0x55; 32],
             expires: expires_in(Duration::from_secs(60)),
             stored_at: Instant::now(),
@@ -3814,7 +3812,7 @@ mod tests {
 
     #[test]
     fn dht_store_enforces_global_record_limit() {
-        let peer = PeerId([10u8; 32]);
+        let peer = PeerId([10u8; 64]);
         let mut store = DhtStore::with_limits(
             &peer,
             StorageLimits {
@@ -3832,7 +3830,7 @@ mod tests {
                 key: DhtId([i; 64]),
                 record_type: RecordType::Unknown(9),
                 sequence: i as u64,
-                signer: PeerId([i; 32]),
+                signer: PeerId([i; 64]),
                 value: vec![i; 8],
                 expires: expires_in(Duration::from_secs(60)),
                 stored_at: Instant::now() + Duration::from_millis(i as u64),
@@ -4191,7 +4189,7 @@ mod tests {
 
     #[test]
     fn bloom_membership_depends_on_salt() {
-        let peer = PeerId([9; 32]);
+        let peer = PeerId([9; 64]);
         let mut bloom = BloomFilter::new();
         bloom.insert(1, &peer);
         assert!(bloom.contains(1, &peer));
@@ -4223,7 +4221,7 @@ mod tests {
             }
         }
         // Different pairs give different handles for the same content.
-        let a = content_address_put_with(Choice { hash: HashId::Blake3, cipher: CipherId::ChaCha }, b"x").2;
+        let a = content_address_put_with(Choice { hash: HashId::Blake2b256, cipher: CipherId::ChaCha }, b"x").2;
         let b = content_address_put_with(Choice { hash: HashId::Shake256, cipher: CipherId::ChaCha }, b"x").2;
         assert_ne!(a, b);
     }
@@ -4288,7 +4286,7 @@ mod admission_regressions {
 
     #[test]
     fn publishing_a_replica_acquires_and_persists_ownership() {
-        let peer = PeerId([7; 32]);
+        let peer = PeerId([7; 64]);
         let mut store = DhtStore::new(&peer);
         let (content, _) = VerifiedRecord::new_content(b"shared", Duration::from_secs(60));
         let deadline = content.record().expires;

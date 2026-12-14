@@ -351,8 +351,8 @@ pub async fn recv_frame<R: AsyncReadExt + Unpin>(reader: &mut R) -> ApiResult<Ip
 pub const IPC_VERSION: u16 = 0;
 /// Minimum IPC version we can talk to.
 pub const IPC_MIN_VERSION: u16 = 0;
-/// Magic bytes for version handshake.
-pub const IPC_MAGIC: &[u8; 4] = b"TNET";
+/// Magic for the BLAKE-512 identity network, before the IPC version handshake.
+pub const IPC_MAGIC: &[u8; 4] = b"TNB5";
 
 /// Our 8-byte hello: magic, our version, the minimum version we accept.
 fn hello_bytes() -> [u8; 8] {
@@ -668,9 +668,9 @@ pub fn defaults_path_for(config_dir: &std::path::Path) -> std::path::PathBuf {
 mod tests {
     #[test]
     fn reset_ipc_negotiates_v0_and_refuses_v7() {
-        assert_eq!(super::hello_bytes(), *b"TNET\0\0\0\0");
+        assert_eq!(super::hello_bytes(), *b"TNB5\0\0\0\0");
         assert_eq!(super::check_peer_hello("peer", &super::hello_bytes()).unwrap(), 0);
-        assert!(super::check_peer_hello("peer", b"TNET\0\x07\0\x07").is_err());
+        assert!(super::check_peer_hello("peer", b"TNB5\0\x07\0\x07").is_err());
     }
 
 
@@ -772,7 +772,7 @@ mod tests {
 
     #[test]
     fn msgpack_peer_id_roundtrip() {
-        let pid = PeerId([0xAB; 32]);
+        let pid = PeerId([0xAB; 64]);
         let encoded = encode_payload(&pid);
         let decoded: PeerId = decode_payload(&encoded).unwrap();
         assert_eq!(pid, decoded);
@@ -789,7 +789,7 @@ mod tests {
     #[test]
     fn msgpack_send_data_req_roundtrip() {
         let req = SendDataReq {
-            dest: PeerId([0xCD; 32]),
+            dest: PeerId([0xCD; 64]),
             data: vec![1, 2, 3, 4, 5],
         };
         let encoded = encode_payload(&req);

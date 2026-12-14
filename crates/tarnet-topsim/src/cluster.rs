@@ -1,3 +1,4 @@
+use tarnet_api::types::PeerId;
 use serde::{Deserialize, Serialize};
 
 use crate::topology::{NodeKind, TopologyPlan, TopologyStats};
@@ -107,8 +108,8 @@ pub struct ArmMsg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodePeerInventory {
     pub local_idx: usize,
-    pub peer_id: [u8; 32],
-    pub connected: Vec<[u8; 32]>,
+    pub peer_id: PeerId,
+    pub connected: Vec<PeerId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,7 +123,7 @@ pub struct ProbeTask {
     pub src_local_idx: usize,
     pub src_global_idx: usize,
     pub dst_global_idx: usize,
-    pub dst_peer_id: [u8; 32],
+    pub dst_peer_id: PeerId,
     pub label: String,
 }
 

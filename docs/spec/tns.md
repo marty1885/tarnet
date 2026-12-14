@@ -70,7 +70,7 @@ Label rules (the current rule; changing one moves every label's location):
 * A label contains no `.`: a name is split on `.` and each part is one label.
   A label is non-empty and at most 65535 bytes.
 * `@` names the apex of a zone.
-* A non-terminal label that parses as a ServiceId (exactly 52 Crockford
+* A non-terminal label that parses as a ServiceId (exactly 103 Crockford
   base32 characters, case-insensitive, hyphens ignored, the last
   character's 4 padding bits zero) is taken as that zone and never looked up. A
   label that happens to parse as one can therefore not be used as a
@@ -129,21 +129,21 @@ added to a record body (ignored by old readers) or in the bundle's `ext`
 
 ### Record kinds
 
-`body` is what follows `tag` and `len`. `sid` is a 32-byte ServiceId, `peer`
-a 32-byte PeerId; every `len` below is big-endian.
+`body` is what follows `tag` and `len`. `sid` is a 64-byte ServiceId, `peer`
+a 64-byte PeerId; every `len` below is big-endian.
 
 | Tag | Name | Body |
 |---|---|---|
-| `0x00` | Identity | `sid(32)`: this name is this identity (terminal) |
-| `0x01` | Zone | `sid(32)`: subnames are delegated to this zone (non-terminal) |
+| `0x00` | Identity | `sid(64)`: this name is this identity (terminal) |
+| `0x01` | Zone | `sid(64)`: subnames are delegated to this zone (non-terminal) |
 | `0x02` | ContentRef | `handle(64)`: a content-addressed DHT reference ([dht](dht.md), "Content") |
 | `0x03` | Text | `len(u32) \|\| utf8` |
 | `0x04` | Alias | `len(u32) \|\| utf8`: restart resolution with this name |
 | `0x05` | (reserved) | never assign: an old kind's tag. A reader skips it like any unknown tag |
 | `0x06` | IntroductionPoint | `relay(32) \|\| kem_algo(u8) \|\| pk_len(u32) \|\| kem_pubkey \|\| offer` |
-| `0x07` | Peer | `signing_algo(u8) \|\| pk_len(u32) \|\| signing_pubkey \|\| peer(32) \|\| sig_len(u32) \|\| signature` |
+| `0x07` | Peer | `signing_algo(u8) \|\| pk_len(u32) \|\| signing_pubkey \|\| peer(64) \|\| sig_len(u32) \|\| signature` |
 | `0x08` | Service | `port_len(u32) \|\| port(utf8) \|\| weight(u16) \|\| meta_len(u32) \|\| meta` |
-| `0x09` | VHost | `sid(32)`: a connectable endpoint (terminal); its wire port is derived from the record's label |
+| `0x09` | VHost | `sid(64)`: a connectable endpoint (terminal); its wire port is derived from the record's label |
 
 * **IntroductionPoint.** `kem_algo` is the KEM id (`0x04` or `0x05`,
   [agility](agility.md)) the service's static key `kem_pubkey` is under
@@ -152,7 +152,7 @@ a 32-byte PeerId; every `len` below is big-endian.
   its INTRODUCE pair from it.
 * **Peer.** `signing_pubkey` is the identity's key bundle and `signing_algo`
   its signer kind (2 direct, 3 rooted); the signature is the identity's
-  over `"tarnet peer record" || peer(32)`, so a reader checks that the
+  over `"tarnet peer record" || peer(64)`, so a reader checks that the
   bundle hashes to the zone's SID and the signature before using `peer`.
 * **Service** (pools): `port` is the listener's port name, `weight` a
   round-robin weight, `meta` an opaque descriptor.
@@ -271,7 +271,7 @@ The salt is fresh random per seal, so each key is used once and the nonce is
 zero. A reader refuses a blob naming a pair its policy refuses. Lane `i`
 seals under the publisher's ranked pair `(hash rank, cipher rank)` =
 `(0,0)`, `(1,1)`, `(0,2)`, `(1,0)` for lanes 0 to 3, indexes taken modulo the
-length of the publisher's lists (hashes: BLAKE3, SHAKE256; ciphers: ChaCha,
+length of the publisher's lists (hashes: BLAKE2b-256, SHAKE256; ciphers: ChaCha,
 AES, Serpent, by default).
 
 **Plaintext** (what `aead` seals):
@@ -288,7 +288,7 @@ sig_len(u32) || signature
 (post-quantum for rooted zones) over
 
 ```
-"tarnet tns label records v0\0" || sid(32) || len(label)(u16) || label ||
+"tarnet tns label records v0\0" || sid(64) || len(label)(u16) || label ||
 lane(u8) || sequence(u64) || expires_at(u64) || set_len(u32) || record_set
 ```
 
@@ -398,13 +398,13 @@ no fallback to the old SID-encrypted whole-zone root.
   a blinded key, the candidate identifier and the work puzzle. Labels move
   to `v4`: `"tarnet tns label location v4"`, `"tarnet tns candidate identity
   v3"`, `"tarnet tns candidate work v3"`. The 14-bit base difficulty stays;
-  SHAKE256 costs more per attempt than BLAKE3, which raises the price of
+  SHAKE256 is fixed here, so transport hash policy cannot affect the price of
   work for honest publishers and attackers alike.
 * **The envelope names its hash and cipher.** The envelope version becomes
   0, followed by `hash(u16) || cipher(u16)`, then a 32-byte random `salt`
   in place of the 24-byte nonce. Lanes 0–3 use the publisher's (hash,
-  cipher) ranks (0,0), (1,1), (0,2), (1,0); by default BLAKE3 + ChaCha,
-  SHAKE256 + AES, BLAKE3 + Serpent, SHAKE256 + ChaCha. A reader takes any
+  cipher) ranks (0,0), (1,1), (0,2), (1,0); by default BLAKE2b-256 + ChaCha,
+  SHAKE256 + AES, BLAKE2b-256 + Serpent, SHAKE256 + ChaCha. A reader takes any
   lane it can open, so one that refuses any one hash together with any one
   cipher still resolves the label:
 

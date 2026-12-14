@@ -1042,7 +1042,7 @@ impl Node {
             token,
             target,
             replica,
-            landmark: PeerId([0; 32]),
+            landmark: PeerId([0; 64]),
         };
         self.sender.request_until(&[first], &msg.to_wire().encode(), rx, deadline).await?
             .and_then(|r| dir::VerifiedAddress::verify_for(r, &target))
@@ -1223,7 +1223,7 @@ mod tests {
     use super::*;
 
     fn pid(n: u8) -> PeerId {
-        PeerId([n; 32])
+        PeerId([n; 64])
     }
 
     #[test]
@@ -1257,7 +1257,7 @@ mod cache_regressions {
         let node = Node::new(Keypair::generate());
         let kp = Keypair::generate();
         let entries = vec![AddressEntry {
-            landmark: PeerId([7; 32]),
+            landmark: PeerId([7; 64]),
             path: Vec::new(),
         }];
         let record = dir::VerifiedAddress::sign(&kp, 1, 60, entries.clone());
@@ -1276,12 +1276,12 @@ mod cache_regressions {
     #[tokio::test]
     async fn a_directory_token_cannot_be_reused_for_a_different_target() {
         let node = Node::new(Keypair::generate());
-        let from = PeerId([1; 32]);
-        let target = PeerId([2; 32]);
+        let from = PeerId([1; 64]);
+        let target = PeerId([2; 64]);
         assert!(node.remember_lookup([3; 32], from, target, false).await);
         assert!(
             !node
-                .remember_lookup([3; 32], from, PeerId([4; 32]), false)
+                .remember_lookup([3; 32], from, PeerId([4; 64]), false)
                 .await
         );
         assert_eq!(

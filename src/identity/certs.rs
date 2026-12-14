@@ -370,8 +370,7 @@ impl CertStore {
 
     fn insert_inner(&self, bytes: &[u8], pin: bool) -> Result<Arc<Cert>, CertError> {
         let id = cert::cert_id(bytes);
-        if let Some(sid) = bytes.get(1..33) {
-            let sid = ServiceId(sid.try_into().unwrap());
+        if let Some(sid) = cert::sid_of(bytes) {
             let mut g = self.inner.lock().unwrap();
             let tick = g.touch();
             if let Some(e) = g.certs.get_mut(&sid) {
@@ -536,7 +535,7 @@ impl CertStore {
                 return Ok(e.cert.clone());
             }
             let seq = cert::sequence_of(bytes);
-            let sid = bytes.get(1..33).map(|s| ServiceId(s.try_into().unwrap()));
+            let sid = cert::sid_of(bytes);
             let below = match (sid, seq) {
                 (Some(sid), Some(seq)) => g.floors.get(&sid).filter(|f| seq < f.seq).map(|f| (seq, f.revoked_below)),
                 _ => None,

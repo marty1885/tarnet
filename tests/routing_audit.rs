@@ -3,7 +3,7 @@ use tarnet::types::PeerId;
 use tarnet::wire::*;
 
 fn peer(n: u8) -> PeerId {
-    PeerId([n; 32])
+    PeerId([n; 64])
 }
 fn entry(n: u8, metric: u16) -> RouteEntry {
     RouteEntry {

@@ -295,8 +295,8 @@ impl LocalRuntime {
                     .unwrap_or_default();
                 NodePeerInventory {
                     local_idx: idx,
-                    peer_id: peer_id.0,
-                    connected: peers.into_iter().map(|peer| peer.0).collect(),
+                    peer_id,
+                    connected: peers,
                 }
             }));
         }
@@ -436,7 +436,7 @@ fn advertise_addr(addr: SocketAddr, override_host: Option<&str>) -> String {
 
 pub fn collect_link_snapshot_from_inventory(
     inventories: &[NodePeerInventory],
-    peer_map: &HashMap<[u8; 32], usize>,
+    peer_map: &HashMap<PeerId, usize>,
 ) -> (Vec<usize>, BTreeSet<(usize, usize)>) {
     let mut per_node_counts = vec![0; inventories.len()];
     let mut edges = BTreeSet::new();

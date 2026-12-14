@@ -151,9 +151,9 @@ impl Input {
             Self::SetName(_) => "Enter one label without dots, such as ssh. Use @ for the zone itself.\nSaving replaces all records at that label.",
             Self::SetType { .. } => "identity — Name an identity.\nzone — Use names from another zone.\nvhost — Name a hosted service.\nalias — Point to another name.\ntext — Save a note.",
             Self::SetValue { kind, .. } => match kind.to_ascii_lowercase().as_str() {
-                "identity" => "Paste the identity's 52-character Service ID.",
-                "zone" => "Paste the zone owner's 52-character Service ID.\nIf the label is alice, use ssh.alice to find ssh in that zone.",
-                "vhost" => "Paste the host's 52-character Service ID.\nThe host must serve this exact label.",
+                "identity" => "Paste the identity's 103-character Service ID.",
+                "zone" => "Paste the zone owner's 103-character Service ID.\nIf the label is alice, use ssh.alice to find ssh in that zone.",
+                "vhost" => "Paste the host's 103-character Service ID.\nThe host must serve this exact label.",
                 "alias" => "Enter one label in this zone, such as @ or ssh.\nFor a dotted name, end with the full Service ID of the zone.",
                 "text" => "Enter a note. Spaces are allowed.",
                 _ => "Press Esc. Start again and choose a record type from the list.",
@@ -1548,9 +1548,9 @@ mod tests {
 
     #[tokio::test]
     async fn recursive_lookup_traces_delegation_alias_and_apex() {
-        let home = ServiceId([1; 32]);
-        let friend = ServiceId([2; 32]);
-        let target = ServiceId([3; 32]);
+        let home = ServiceId([1; 64]);
+        let friend = ServiceId([2; 64]);
+        let target = ServiceId([3; 64]);
         let lookup = |zone, label: String| {
             std::future::ready(Ok(match (zone, label.as_str()) {
                 (z, "friend") if z == home => vec![TnsRecord::Zone(friend)],
@@ -1589,7 +1589,7 @@ mod tests {
 
     #[tokio::test]
     async fn recursive_lookup_bounds_cycles_and_reports_missing_labels() {
-        let zone = ServiceId([1; 32]);
+        let zone = ServiceId([1; 64]);
         let lookup = |_, label: String| {
             std::future::ready(Ok(if label == "loop" {
                 vec![TnsRecord::Alias("loop".into())]
@@ -1635,7 +1635,7 @@ mod tests {
 
         let identity = Identity {
             name: "svc".into(),
-            sid: ServiceId([1; 32]),
+            sid: ServiceId([1; 64]),
             privacy: PrivacyLevel::Hidden { intro_points: 3 },
             hops: 3,
             scheme: IdentityScheme::Rooted,
@@ -1674,8 +1674,8 @@ mod tests {
 
     #[test]
     fn deployment_diagnostic_distinguishes_target_and_record_type() {
-        let wanted = ServiceId([1; 32]);
-        let other = ServiceId([2; 32]);
+        let wanted = ServiceId([1; 64]);
+        let other = ServiceId([2; 64]);
         let answer = TnsResolution::VHost {
             serving: wanted,
             canonical_label: "ssh".into(),

@@ -616,8 +616,8 @@ also use a throwaway node key, since your SID is independent of the node key.
 
 ```
 address_record:
-  peer(32) || seq(u64) || ttl_secs(u32) || count(u8) ||
-  count × ( landmark(32) || path_len(u8) || path(32 × path_len) ) || ext ||
+  peer(64) || seq(u64) || ttl_secs(u32) || count(u8) ||
+  count × ( landmark(64) || path_len(u8) || path(64 × path_len) ) || ext ||
   signer_algo(u8) || pk_len(u32) || signer_pubkey ||
   sig_len(u32) || signature
 signature over "tarnet address v3" || peer || seq || count || entries || ext (TTL excluded)
@@ -1494,7 +1494,7 @@ RouteUpdate        (0x0110)
                      zero on ordinary updates
   chunk_index(u16)   zero-based position in a full dump; zero on ordinary updates
   count(u16)
-  count × ( dest(32) || seqno(u16) || metric(u16) || eflags(u8) )
+  count × ( dest(64) || seqno(u16) || metric(u16) || eflags(u8) )
                      metric 0xFFFF = retraction; eflags bit0 LANDMARK, others reserved
   ext                message-level extensions (per-route metadata can be keyed by dest)
 
@@ -1511,7 +1511,7 @@ RouteDigest        (0x0111)
 
 RouteRequest       (0x0112)
   flags(u8)          bit0 FULL_DUMP, bit1 SEQNO
-  [dest(32) || seqno(u16) || hop_count(u8)]      present iff SEQNO
+  [dest(64) || seqno(u16) || hop_count(u8)]      present iff SEQNO
   ext                extension block (preserved when a sequence request is forwarded)
 
 Every message below ends with `ext`, which forwarding nodes pass on
@@ -1519,15 +1519,15 @@ unchanged (wire v13), so a field added later reaches nodes beyond an old
 hop.
 
 DirPublish         (0x0130)
-  landmark(32) || replica(u8) || rec_len(u32) || address_record || ext
+  landmark(64) || replica(u8) || rec_len(u32) || address_record || ext
 
 DirLookup          (0x0131)
   flags(u8)          bit0 WALKING; bits 1-3 required, bits 4-7 advisory.
                      Hops pass every bit on unchanged; only the node that
                      answers (the landmark, or the target itself) drops a
                      lookup carrying a required bit it doesn't know.
-  lookup_token(32) || target(32) || replica(u8) ||
-  landmark(32)       all zero while WALKING; set by the node that ends the walk
+  lookup_token(32) || target(64) || replica(u8) ||
+  landmark(64)       all zero while WALKING; set by the node that ends the walk
   || ext
 
 DirResult          (0x0132)
@@ -1536,19 +1536,19 @@ DirResult          (0x0132)
   || ext
 
 PathTrace          (0x0133)
-  token(32) || target(32) || count(u8) || count × peer(32) || ext
+  token(32) || target(64) || count(u8) || count × peer(64) || ext
                      count ≤ PATH_MAX + 2; the origin first, each node
                      appends itself
 
 PathTraceResult    (0x0134)
-  token(32) || count(u8) || count × peer(32) || ext
+  token(32) || count(u8) || count × peer(64) || ext
                      the trace's list, target last; returns along it
 
 RouteSearch        (0x0140)
-  nonce(16) || target(32) || ttl(u8) || ext
+  nonce(16) || target(64) || ttl(u8) || ext
 
 RouteSearchFound   (0x0141)
-  nonce(16) || target(32) || count(u8) || count × peer(32) || ext
+  nonce(16) || target(64) || count(u8) || count × peer(64) || ext
                      hop list from the answering node back toward the searcher:
                      the answering node first, each relay appends itself;
                      count ≤ 17
@@ -1558,8 +1558,8 @@ SampleWalk         (0x0150)
 
 SampleResult       (0x0151)
   token(32) || status(u8)              0 sample, 1 no sample
-  [peer(32) || count(u8) ||            present iff sample; count ≤ PATH_MAX
-   count × path(32) ||                 path nearest the sample first
+  [peer(64) || count(u8) ||            present iff sample; count ≤ PATH_MAX
+   count × path(64) ||                 path nearest the sample first
    addr_len(u32) || address_record]    addr_len 0: the sample has no address
   || ext
 ```
@@ -1568,14 +1568,14 @@ Changed messages:
 
 ```
 Data / EncryptedData (0x0500 / 0x0501)
-  origin(32) || destination(32) || ttl(u8) ||
-  hint_count(u8) || hint_count × peer(32) || ext || data
+  origin(64) || destination(64) || ttl(u8) ||
+  hint_count(u8) || hint_count × peer(64) || ext || data
                      ext passed on unchanged. An EncryptedData plaintext is
                      kind(u8) || body. Kinds: 1 application data,
                      2 confirm, 3 WebRTC signaling (0 reserved).
 
 CircuitCreate (0x0700)
-  circuit_id(u32) || destination(32) || hint_count(u8) || hint_count × peer(32) ||
+  circuit_id(u32) || destination(64) || hint_count(u8) || hint_count × peer(64) ||
   body_len(u32) || body || route_ext
   body = version(u8) || hash(u16) || cipher(u16) || flags(u8) ||
          kem_algo(u8) || pk_len(u32) || eph_pk || auth_offer ||
@@ -1617,11 +1617,11 @@ EXTENDED payload (relay cell 0x06)
   the CREATED's fields after circuit_id; empty = failed
 
 IntroRegister (relay cell 0x0C)
-  service_id(32) || signing_pk_len(u32) || signing_pk || sig_len(u32) || sig || ext
+  service_id(64) || signing_pk_len(u32) || signing_pk || sig_len(u32) || sig || ext
                      (v13: ext added, inside the signature)
 
 Introduce (relay cell 0x07)                                         wire v13
-  service_id(32) || ext || hash(u16) || cipher(u16) || sealed
+  service_id(64) || ext || hash(u16) || cipher(u16) || sealed
                      ext: for the intro point, which consumes it (unknown
                      entries ignored, unknown critical ones refused) and
                      doesn't forward it; room for proof-of-work.
@@ -1635,7 +1635,7 @@ RendezvousJoined (relay cell 0x0B)  join
                      word to the client (an end-to-end layer version, say);
                      it is in the rendezvous transcript, so confirm covers it.
 
-StreamBegin (relay cell 0x03)       service_id(32) || mode(u8) || port_len(u16) || port
+StreamBegin (relay cell 0x03)       service_id(64) || mode(u8) || port_len(u16) || port
                                     || auth_len(u32) || client_auth || ext      (v13)
 RendezvousReady (relay cell 0x12)   client_auth
                      client_auth: the client's mandatory SID proof (wire
@@ -1667,16 +1667,16 @@ counts `u16` unless shown; `ext` is an extension block.
 |---|---|---|---|
 | `0x01` | Data | both | `seq(u32) \|\| timestamp(u16) \|\| kind(u8) \|\| body` (stream packet, "Stream message framing") |
 | `0x02` | (reserved) | — | an old SENDME, removed; never reassign. A receiver drops it as an unknown command (flow control is `StreamAck`) |
-| `0x03` | StreamBegin | initiator to end | `service_id(32) \|\| mode(u8) \|\| port_len(u16) \|\| port \|\| auth_len(u32) \|\| client_auth \|\| ext` |
+| `0x03` | StreamBegin | initiator to end | `service_id(64) \|\| mode(u8) \|\| port_len(u16) \|\| port \|\| auth_len(u32) \|\| client_auth \|\| ext` |
 | `0x04` | StreamEnd | both | empty to send; the payload is ignored on receipt |
-| `0x05` | Extend | initiator to waypoint | the routed CREATE after its `circuit_id`: `destination(32) \|\| hint_count(u8) \|\| hints \|\| body_len(u32) \|\| body \|\| route_ext` |
+| `0x05` | Extend | initiator to waypoint | the routed CREATE after its `circuit_id`: `destination(64) \|\| hint_count(u8) \|\| hints \|\| body_len(u32) \|\| body \|\| route_ext` |
 | `0x06` | Extended | waypoint to initiator | the CREATED payload: `kem_ct_len(u32) \|\| kem_ct \|\| pk_len(u32) \|\| signing_pk \|\| sig_len(u32) \|\| sig \|\| auth_algorithm(u32) \|\| granted_hold(u32) \|\| ext`; empty means the step failed |
-| `0x07` | Introduce | client to intro point; intro point to service | to the intro point `service_id(32) \|\| ext \|\| hash(u16) \|\| cipher(u16) \|\| sealed`; to the service `ext \|\| hash(u16) \|\| cipher(u16) \|\| sealed` (the intro point's own, empty, `ext`) |
+| `0x07` | Introduce | client to intro point; intro point to service | to the intro point `service_id(64) \|\| ext \|\| hash(u16) \|\| cipher(u16) \|\| sealed`; to the service `ext \|\| hash(u16) \|\| cipher(u16) \|\| sealed` (the intro point's own, empty, `ext`) |
 | `0x08` | IntroduceAck | intro point to client | empty |
 | `0x09` | RendezvousEstablish | client to rendezvous point | `cookie(32) \|\| ext` |
 | `0x0A` | RendezvousJoin | service to rendezvous point | `cookie(32) \|\| join_len(u32) \|\| join \|\| ext` |
 | `0x0B` | RendezvousJoined | rendezvous point to client | `join` = `ct_len(u32) \|\| kem_ct \|\| ext \|\| confirm(16)` |
-| `0x0C` | IntroRegister | service to intro point | `service_id(32) \|\| pk_len(u32) \|\| signing_pk \|\| sig_len(u32) \|\| sig \|\| ext` |
+| `0x0C` | IntroRegister | service to intro point | `service_id(64) \|\| pk_len(u32) \|\| signing_pk \|\| sig_len(u32) \|\| sig \|\| ext` |
 | `0x0D` | IntroRegistered | intro point to service | empty |
 | `0x0E` | StreamConnected | end to initiator | empty to send; the payload is ignored on receipt |
 | `0x0F` | StreamRefused | end to initiator | `reason(u8) \|\| rest`; an empty payload is allowed |
@@ -1689,8 +1689,8 @@ counts `u16` unless shown; `ext` is an extension block.
 | `0x16` | LayerRekey | initiator to end | `generation(u32) \|\| kem(u8) \|\| len(u32) \|\| kem_pk \|\| ext` |
 | `0x17` | LayerRekeyed | end to initiator | `generation(u32) \|\| kem(u8) \|\| len(u32) \|\| kem_ct \|\| ext` |
 | `0x18` | StreamDataAck | both | `ack_len(u16) \|\| StreamAck \|\| Data payload` |
-| `0x19` | CertRequest | circuit end to end | the `CertRequest` message of [dht](dht.md): `sid(32) \|\| cert_id(32) \|\| offset(u32) \|\| ext` |
-| `0x1A` | CertData | end to circuit end | the `CertChunk` message: `sid(32) \|\| cert_id(32) \|\| total(u32) \|\| offset(u32) \|\| ext \|\| data` |
+| `0x19` | CertRequest | circuit end to end | the `CertRequest` message of [dht](dht.md): `sid(64) \|\| cert_id(32) \|\| offset(u32) \|\| ext` |
+| `0x1A` | CertData | end to circuit end | the `CertChunk` message: `sid(64) \|\| cert_id(32) \|\| total(u32) \|\| offset(u32) \|\| ext \|\| data` |
 | `0x1B` | Repair | both | `stream_id(u16) \|\| msg_id(4) \|\| have(128)` |
 | `0x1C` | LegLost | waypoint to initiator | empty: the waypoint's downstream leg died and it is the circuit's end for now ([multipath](multipath.md)) |
 | `0x1D` | Close | initiator to any hop | empty: free the layer now (deliberate teardown, sent before DESTROY) |
@@ -1729,9 +1729,9 @@ not in the hello), at `key = H("tarnet dht id v1", peer_id, 64)`, sequence
 increasing, TTL at most 1 h. The value:
 
 ```
-peer_id(32) || capabilities(u32) || signaling_secret(16) || offer ||
+peer_id(64) || capabilities(u32) || signaling_secret(16) || offer ||
 transport_count(u16) || transport_count × transport(u16) ||
-introducer_count(u16) || introducer_count × peer(32) ||
+introducer_count(u16) || introducer_count × peer(64) ||
 addr_count(u16) || addr_count × address || ext
 
 address = scope(u8) || transport(u16) || addr_len(u16) || addr_bytes
@@ -1793,7 +1793,7 @@ Loss is handled at the ends, with no per-message state in the tunnel:
   mechanisms identify a message by a hash of its bytes (INTRODUCE replay,
   CREATE resend detection); appending junk must not make a copy look new.
 * **Lists.** Every peer list (hints, paths, hops) is `count(u8) || count ×
-  peer(32)` with a per-list maximum; a sender never builds a longer list.
+  peer(64)` with a per-list maximum; a sender never builds a longer list.
   Readers accept more than senders write (wire v13): up to 32 peers in any
   list, 8 address-record entries, 32 ids per offer list (nodes offer at
   most 8) and 256 selective acks. A later release can then lengthen paths or

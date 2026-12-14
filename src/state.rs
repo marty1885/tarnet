@@ -37,13 +37,13 @@ pub struct PersistedRecord {
     pub key: [u8; 64],
     pub record_type: u8,
     pub sequence: u64,
-    pub signer: [u8; 32],
+    pub signer: [u8; 64],
     pub ttl_secs: u64,
     pub expires_at_unix: u64,
     /// Who handed us the record: `None` if this node minted it, else the
     /// link peer that delivered it. Persisted so a restarted node still knows
     /// which records are its own to republish.
-    pub source: Option<[u8; 32]>,
+    pub source: Option<[u8; 64]>,
     pub value: Vec<u8>,
     pub signature: Vec<u8>,
     pub signer_algo: u8,
@@ -174,7 +174,7 @@ pub struct StateDb {
 /// Layout version, kept in [`META`] under [`SCHEMA_KEY`] (1 = the first redb
 /// layout). A later layout raises it and migrates up from each
 /// older one; this release refuses a higher one.
-const SCHEMA_VERSION: u64 = 1;
+const SCHEMA_VERSION: u64 = 3;
 const SCHEMA_KEY: &str = "schema_version";
 /// The clock that orders certificate floors by last update.
 const FLOOR_CLOCK_KEY: &str = "cert_floor_clock";
@@ -192,15 +192,15 @@ const IDENTITIES: TableDefinition<&str, &[u8]> = TableDefinition::new("identitie
 const TNS_LABELS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tns_labels");
 /// name → `kind(u8) || key`.
 const POOLS: TableDefinition<&str, &[u8]> = TableDefinition::new("pools");
-/// `sid(32) || label` → empty.
+/// `sid(64) || label` → empty.
 const TNS_TOMBSTONES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tns_tombstones");
-/// sid(32) → `seq(u64) || cert_id(32) || revoked_below(u64) || updated(u64)`.
+/// sid(64) → `seq(u64) || cert_id(32) || revoked_below(u64) || updated(u64)`.
 const CERT_FLOORS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("cert_floors");
-/// `sid(32) || order(u64)` → certificate bytes; order rises with each one kept.
+/// `sid(64) || order(u64)` → certificate bytes; order rises with each one kept.
 const REPLACED_CERTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("replaced_certs");
-/// sid(32) → seconds.
+/// sid(64) → seconds.
 const IDENTITY_HOLDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("identity_holds");
-/// `key(64) || signer(32)` → [`encode_record`]. One row per (key, signer):
+/// `key(64) || signer(64)` → [`encode_record`]. One row per (key, signer):
 /// every record type keeps at most one version per signer at a key, and
 /// unsigned content (zero signer) is self-certifying, one valid blob per key.
 const DHT_RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("dht_records");
@@ -244,7 +244,7 @@ impl StateDb {
                 e => Error::Protocol(format!("{} is not a usable state database ({e}); it is left untouched", path.display())),
             })?
         };
-        // A database a newer release laid out is refused untouched.
+        // Incompatible layouts are refused before creating or migrating tables.
         let version = {
             let tx = db.begin_read().map_err(db_err)?;
             match tx.open_table(META) {
@@ -253,10 +253,10 @@ impl StateDb {
                 Err(e) => return Err(db_err(e)),
             }
         };
-        if let Some(v) = version.filter(|v| *v > SCHEMA_VERSION) {
+        if let Some(v) = version.filter(|v| *v != SCHEMA_VERSION) {
             return Err(Error::Protocol(format!(
-                "the state database has schema version {v}, newer than this release's {SCHEMA_VERSION}; \
-                 run a newer tarnetd (the file is left untouched)"
+                "the state database has schema version {v}, expected {SCHEMA_VERSION}; \
+                 use a state file for this network"
             )));
         }
         {
@@ -370,7 +370,7 @@ impl StateDb {
                 let (k, v) = e.map_err(db_err)?;
                 // Skip a corrupt row rather than fail startup.
                 let (Ok(sid), Some((seq, cert_id, revoked_below, updated))) =
-                    (<[u8; 32]>::try_from(k.value()), decode_floor(v.value()))
+                    (<[u8; 64]>::try_from(k.value()), decode_floor(v.value()))
                 else {
                     continue;
                 };
@@ -402,7 +402,7 @@ impl StateDb {
             Ok(prefix_rows(t, sid.as_bytes())?
                 .into_iter()
                 .filter_map(|(k, v)| {
-                    let label = String::from_utf8(k[32..].to_vec()).ok()?;
+                    let label = String::from_utf8(k[64..].to_vec()).ok()?;
                     Some((label, v.as_slice().try_into().ok().map(u64::from_be_bytes)))
                 })
                 .collect())
@@ -445,7 +445,7 @@ impl StateDb {
             for e in t.iter().map_err(db_err)? {
                 let (k, v) = e.map_err(db_err)?;
                 let secs = v.value().get(..4).and_then(|b| <[u8; 4]>::try_from(b).ok()).map(u32::from_be_bytes);
-                if let (Ok(sid), Some(secs)) = (<[u8; 32]>::try_from(k.value()), secs) {
+                if let (Ok(sid), Some(secs)) = (<[u8; 64]>::try_from(k.value()), secs) {
                     out.push((tarnet_api::types::ServiceId(sid), secs));
                 }
             }
@@ -467,9 +467,9 @@ impl StateDb {
             .iter()
             .map(|s| tarnet_api::types::encode_base32(s.as_bytes()).into_bytes())
             .collect();
-        let sids: std::collections::HashSet<[u8; 32]> = live.iter().map(|s| s.0).collect();
-        let signers: std::collections::HashSet<[u8; 32]> = own_signers.iter().map(|p| p.0).collect();
-        let sid_gone = |k: &[u8]| k.get(..32).and_then(|s| <[u8; 32]>::try_from(s).ok()).map_or(true, |s| !sids.contains(&s));
+        let sids: std::collections::HashSet<[u8; 64]> = live.iter().map(|s| s.0).collect();
+        let signers: std::collections::HashSet<[u8; 64]> = own_signers.iter().map(|p| p.0).collect();
+        let sid_gone = |k: &[u8]| k.get(..64).and_then(|s| <[u8; 64]>::try_from(s).ok()).map_or(true, |s| !sids.contains(&s));
         self.write(|tx| {
             let mut deleted = 0;
             // Labels: "" files the default identity's (it can't be deleted).
@@ -485,7 +485,7 @@ impl StateDb {
                     .map_err(db_err)?
                     .filter_map(|e| e.ok())
                     .map(|(k, _)| k.value().to_vec())
-                    .filter(|k| k.len() != 32 || sid_gone(k))
+                    .filter(|k| k.len() != 64 || sid_gone(k))
                     .collect();
                 for k in &gone {
                     t.remove(k.as_slice()).map_err(db_err)?;
@@ -660,7 +660,7 @@ impl StateDb {
     }
 
     /// Delete the row of a record the store no longer holds.
-    pub fn delete_dht_record(&self, key: &[u8; 64], signer: &[u8; 32]) -> Result<()> {
+    pub fn delete_dht_record(&self, key: &[u8; 64], signer: &[u8; 64]) -> Result<()> {
         let key = record_key(key, signer);
         self.write(|tx| {
             tx.open_table(DHT_RECORDS).map_err(db_err)?.remove(key.as_slice()).map_err(db_err)?;
@@ -797,7 +797,7 @@ fn remove_where(
 
 /// The order number at the end of a [`REPLACED_CERTS`] key.
 fn order_of(key: &[u8]) -> u64 {
-    key.get(32..40).and_then(|b| b.try_into().ok()).map_or(0, u64::from_be_bytes)
+    key.get(64..72).and_then(|b| b.try_into().ok()).map_or(0, u64::from_be_bytes)
 }
 
 /// A [`TNS_LABELS`] key: `len(identity)(u16) || identity || label`, so one
@@ -883,7 +883,7 @@ fn decode_identity(label: &str, v: &[u8]) -> Result<PersistedIdentity> {
     })
 }
 
-fn record_key(key: &[u8; 64], signer: &[u8; 32]) -> Vec<u8> {
+fn record_key(key: &[u8; 64], signer: &[u8; 64]) -> Vec<u8> {
     [key.as_slice(), signer.as_slice()].concat()
 }
 
@@ -912,7 +912,7 @@ fn encode_record(r: &PersistedRecord) -> Vec<u8> {
 /// A [`DHT_RECORDS`] row back, or `None` if it is corrupt.
 fn decode_record(key: &[u8], v: &[u8]) -> Option<PersistedRecord> {
     let k: [u8; 64] = key.get(..64)?.try_into().ok()?;
-    let signer: [u8; 32] = key.get(64..)?.try_into().ok()?;
+    let signer: [u8; 64] = key.get(64..)?.try_into().ok()?;
     let mut r = crate::codec::Reader::new(v);
     let record_type = r.read_u8().ok()?;
     let sequence = r.read_u64().ok()?;
@@ -920,7 +920,7 @@ fn decode_record(key: &[u8], v: &[u8]) -> Option<PersistedRecord> {
     let expires_at_unix = r.read_u64().ok()?;
     let source = match r.read_u8().ok()? {
         0 => None,
-        1 => Some(r.read_array::<32>().ok()?),
+        1 => Some(r.read_array::<64>().ok()?),
         _ => return None,
     };
     let signer_algo = r.read_u8().ok()?;
@@ -1028,7 +1028,7 @@ mod tests {
             key: [1u8; 64],
             record_type: RecordType::SignedContent.as_u8(),
             sequence: 3,
-            signer: [2u8; 32],
+            signer: [2u8; 64],
             ttl_secs: 42,
             expires_at_unix: crate::dht::unix_secs() + 42,
             source: None,
@@ -1070,7 +1070,7 @@ mod tests {
             key: [1u8; 64],
             record_type: 1,
             sequence: 1,
-            signer: [2u8; 32],
+            signer: [2u8; 64],
             ttl_secs: 100,
             expires_at_unix: crate::dht::unix_secs() + 100,
             source: None,
@@ -1105,7 +1105,7 @@ mod tests {
         let path = temp_db_path("dht-content-candidates");
         let db = StateDb::open(&path).unwrap();
         let key = [9u8; 64];
-        let signer = [0u8; 32];
+        let signer = [0u8; 64];
 
         for (seq, value) in [(0u64, b"first".to_vec()), (0u64, b"second".to_vec())] {
             let record = PersistedRecord {
@@ -1137,7 +1137,7 @@ mod tests {
         let path = temp_db_path("dht-expired");
         let db = StateDb::open(&path).unwrap();
         let key = [7u8; 64];
-        let signer = [8u8; 32];
+        let signer = [8u8; 64];
         let record = PersistedRecord {
             ext: vec![0],
             key,
@@ -1193,7 +1193,7 @@ mod tests {
         assert!(db.load_identities().unwrap().is_empty());
 
         // Holds round-trip; the identity and its state go in one delete.
-        let sid = tarnet_api::types::ServiceId([9; 32]);
+        let sid = tarnet_api::types::ServiceId([9; 64]);
         db.save_identity(&id).unwrap();
         db.save_identity_hold(&sid, Some(1234)).unwrap();
         assert_eq!(db.load_identity_holds().unwrap(), vec![(sid, 1234)]);
@@ -1333,7 +1333,7 @@ mod tests {
     #[test]
     fn replaced_certs_keep_the_newest_without_repeats() {
         let db = StateDb::open(Path::new(":memory:")).unwrap();
-        let sid = tarnet_api::types::ServiceId([5; 32]);
+        let sid = tarnet_api::types::ServiceId([5; 64]);
         for i in 0..(MAX_REPLACED_CERTS as u8 + 3) {
             db.save_replaced_cert(&sid, &[i; 40]).unwrap();
         }
@@ -1383,13 +1383,13 @@ mod tests {
     fn cert_floors_only_rise_and_list_newest_first() {
         use crate::identity::certs::FloorRow;
         let db = StateDb::open(Path::new(":memory:")).unwrap();
-        let row = |s: u8, seq, id: u8, rev| FloorRow { sid: tarnet_api::types::ServiceId([s; 32]), seq, cert_id: [id; 32], revoked_below: rev };
+        let row = |s: u8, seq, id: u8, rev| FloorRow { sid: tarnet_api::types::ServiceId([s; 64]), seq, cert_id: [id; 32], revoked_below: rev };
         db.save_cert_floors(&[row(1, 5, 1, 2), row(2, 1, 9, 0)]).unwrap();
         db.save_cert_floors(&[row(1, 3, 7, 4)]).unwrap();
         let floors = db.cert_floors().unwrap();
-        assert_eq!(floors[0].sid.0, [1; 32], "most recently updated first");
+        assert_eq!(floors[0].sid.0, [1; 64], "most recently updated first");
         assert_eq!((floors[0].seq, floors[0].cert_id, floors[0].revoked_below), (5, [1; 32], 4));
-        assert_eq!(floors[1].sid.0, [2; 32]);
+        assert_eq!(floors[1].sid.0, [2; 64]);
     }
 
     fn cleanup(path: &Path) {

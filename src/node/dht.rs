@@ -1194,7 +1194,7 @@ impl Node {
         if !self.identity_store.lock().await.is_ephemeral(owner) {
             return;
         }
-        let ids: Vec<([u8; 64], [u8; 32])> =
+        let ids: Vec<([u8; 64], [u8; 64])> =
             records.iter().map(|r| (*r.key.as_bytes(), *r.signer.as_bytes())).collect();
         {
             let mut store = self.dht_store.lock().await;
@@ -1805,7 +1805,7 @@ mod lifetime_regressions {
 
     #[test]
     fn refresh_keeps_all_unexpired_watch_paths() {
-        let peer = PeerId([1; 32]);
+        let peer = PeerId([1; 64]);
         let mut watch = LocalWatch::new(Instant::now() + WATCH_REGISTRATION);
         for token in 0..3 {
             watch.last_round = Instant::now().checked_sub(Duration::from_secs(31));
@@ -1826,7 +1826,7 @@ mod lifetime_regressions {
         let (tx, _rx) = mpsc::channel(1);
         registry.lock().unwrap().insert([1; 32], tx);
         queries.lock().unwrap().try_insert([1; 32], QueryToken {
-            prev: PeerId([0; 32]), key: [0; 64], next: vec![], cancelled: false,
+            prev: PeerId([0; 64]), key: [0; 64], next: vec![], cancelled: false,
         }).unwrap();
         let round = SearchRound { registry: registry.clone(), query_tokens: queries.clone(), tokens: vec![[1; 32]], task: None, cancel: None };
         drop(round);
@@ -1935,19 +1935,19 @@ mod lifetime_regressions {
     fn an_offline_watch_does_not_delay_its_first_real_launch() {
         let mut watch = LocalWatch::new(Instant::now() + WATCH_REGISTRATION);
         assert!(!watch.new_round(Vec::new(), WATCH_REGISTRATION));
-        assert!(watch.new_round(vec![([1; 32], PeerId([2; 32]))], WATCH_REGISTRATION));
+        assert!(watch.new_round(vec![([1; 32], PeerId([2; 64]))], WATCH_REGISTRATION));
     }
     #[test]
     fn short_watch_extensions_remain_bounded_without_dropping_live_paths() {
         let mut watch = LocalWatch::new(Instant::now() + WATCH_REGISTRATION);
         for round in 0..4 {
             assert!(watch.new_round(
-                vec![([round; 32], PeerId([2; 32])); crate::dht::MAX_WALKS],
+                vec![([round; 32], PeerId([2; 64])); crate::dht::MAX_WALKS],
                 Duration::from_secs(1)
             ));
         }
-        assert!(!watch.new_round(vec![([9; 32], PeerId([2; 32]))], Duration::from_secs(1)));
-        assert!(watch.owns(&[0; 32], &PeerId([2; 32])));
+        assert!(!watch.new_round(vec![([9; 32], PeerId([2; 64]))], Duration::from_secs(1)));
+        assert!(watch.owns(&[0; 32], &PeerId([2; 64])));
         assert_eq!(watch.tokens.len(), 4 * crate::dht::MAX_WALKS);
     }
 }

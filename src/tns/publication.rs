@@ -238,7 +238,7 @@ fn blob(value: &[u8]) -> Option<&[u8]> {
 }
 
 pub fn candidate_id(q: &DhtId, value: &[u8]) -> Option<PeerId> {
-    Some(PeerId(tarnet_api::bundle::h("tarnet tns candidate identity v3", &[q.as_bytes(), blob(value)?])))
+    Some(PeerId(tarnet_api::bundle::h64("tarnet tns candidate identity v3", &[q.as_bytes(), blob(value)?])))
 }
 
 fn work_bits(blob_len: usize) -> u32 {
@@ -568,7 +568,7 @@ mod tests {
             assert!(open_or_need(&certs, &z, "www", 0, rec).is_err());
             assert!(open_or_need(&certs, &z, "ssh", 1, rec).is_err());
             let wrong = ZoneKeys {
-                sid: ServiceId([3; 32]),
+                sid: ServiceId([3; 64]),
                 ..z.clone()
             };
             assert!(open_or_need(&certs, &wrong, "ssh", 0, rec).is_err());
@@ -613,7 +613,7 @@ mod tests {
             .collect();
         assert_eq!(keys.len(), LANES as usize * 2);
         let other = ZoneKeys {
-            sid: ServiceId([1; 32]),
+            sid: ServiceId([1; 64]),
             ..z.clone()
         };
         assert_ne!(label_key(&z, "ssh", 0).unwrap(), label_key(&other, "ssh", 0).unwrap());
@@ -661,7 +661,7 @@ mod tests {
     #[test]
     fn lane_seal_names_its_pair() {
         use crate::suite::{CipherId, Choice, HashId, SuitePolicy};
-        let sid = ServiceId([9; 32]);
+        let sid = ServiceId([9; 64]);
         let q = DhtId([3; 64]);
         for &hash in HashId::ALL {
             for &cipher in CipherId::ALL {
@@ -719,7 +719,7 @@ mod tests {
         let mut limits = StorageLimits::default();
         limits.max_records_per_key = 3;
         let mut store = DhtStore::with_limits(&owner.peer_id(), limits);
-        let source = RecordSource::Peer(PeerId([2; 32]));
+        let source = RecordSource::Peer(PeerId([2; 64]));
         assert!(store.put_from(first.clone(), source));
         let deadline = store.get(&q)[0].expires;
         assert!(store.put_from(first.clone(), source));
@@ -748,7 +748,7 @@ mod tests {
         let mut limits = StorageLimits::default();
         limits.max_records_per_key = 2;
         let mut store = DhtStore::with_limits(&owner.peer_id(), limits);
-        assert!(store.put_from(genuine.clone(), RecordSource::Peer(PeerId([1; 32]))));
+        assert!(store.put_from(genuine.clone(), RecordSource::Peer(PeerId([1; 64]))));
         for _ in 0..8 {
             let attacker = Keypair::generate_throwaway();
             let junk = VerifiedRecord::new_signed_at_key(
@@ -758,7 +758,7 @@ mod tests {
                 u64::MAX,
                 std::time::Duration::from_secs(TTL as u64),
             );
-            store.put_from(junk, RecordSource::Peer(PeerId([2; 32])));
+            store.put_from(junk, RecordSource::Peer(PeerId([2; 64])));
         }
         assert!(store
             .get(&q)

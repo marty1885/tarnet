@@ -117,7 +117,7 @@ mod tests {
     #[test]
     fn a_peer_over_its_cpu_share_waits_for_refill() {
         let gate = VerifyGate::with_budget(1.0, 1.0);
-        let (a, b) = (PeerId([1; 32]), PeerId([2; 32]));
+        let (a, b) = (PeerId([1; 64]), PeerId([2; 64]));
         assert!(gate.reserve(a).is_some());
         gate.charge(a, Duration::from_millis(1500));
         assert!(gate.reserve(a).is_none(), "a peer in debt got another check");
@@ -131,16 +131,16 @@ mod tests {
     #[test]
     fn pending_checks_are_capped_per_peer_and_overall() {
         let gate = VerifyGate::with_budget(1.0, 1000.0);
-        let a = PeerId([1; 32]);
+        let a = PeerId([1; 64]);
         let held: Vec<_> = (0..MAX_PENDING_PER_PEER).map(|_| gate.reserve(a).unwrap()).collect();
         assert!(gate.reserve(a).is_none());
         drop(held);
         assert!(gate.reserve(a).is_some());
         let mut held = Vec::new();
         for i in 0..MAX_PENDING {
-            let peer = PeerId([(i / MAX_PENDING_PER_PEER) as u8 + 10; 32]);
+            let peer = PeerId([(i / MAX_PENDING_PER_PEER) as u8 + 10; 64]);
             held.push(gate.reserve(peer).unwrap());
         }
-        assert!(gate.reserve(PeerId([99; 32])).is_none());
+        assert!(gate.reserve(PeerId([99; 64])).is_none());
     }
 }

@@ -903,9 +903,9 @@ fn print_usage() {
     eprintln!("  --no-tcp                Disable direct TCP peer links");
     eprintln!("  --bluetooth             Enable Bluetooth LE peer links (default on macOS and Linux)");
     eprintln!("  --no-bluetooth          Disable Bluetooth LE peer links");
-    eprintln!("  --identity <file>       Identity key file (default: <data-dir>/identity.key)");
+    eprintln!("  --identity <file>       Identity key file (default: <data-dir>/identity-blake512.key)");
     eprintln!(
-        "  --state <file>          Persistent state database (default: <data-dir>/state.redb)"
+        "  --state <file>          Persistent state database (default: <data-dir>/state-blake512.redb)"
     );
     eprintln!("  --bootstrap <uri>       Bootstrap peer transport URI (repeatable):");
     eprintln!(
@@ -955,7 +955,7 @@ fn load_or_generate_identity(path: &PathBuf) -> Keypair {
             eprintln!("Identity file is empty");
             std::process::exit(1);
         }
-        // Only identity v3 machine keys load; anything else is fatal rather
+        // Only identity v5 machine keys load; anything else is fatal rather
         // than silently becoming a weaker or different node.
         let kp = match Keypair::from_full_bytes(&bytes) {
             Ok(k) if k.identity.signing_algo() == tarnet_api::types::SigningAlgo::Machine => k,

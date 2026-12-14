@@ -6,7 +6,8 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u16)]
 pub enum HashId {
-    Blake3 = 0x0001,
+    // 0x0001 is retired.
+    Blake2b256 = 0x0003,
     Shake256 = 0x0002,
 }
 
@@ -21,7 +22,7 @@ pub enum CipherId {
 
 impl HashId {
     /// Every hash this build implements.
-    pub const ALL: &'static [HashId] = &[HashId::Blake3, HashId::Shake256];
+    pub const ALL: &'static [HashId] = &[HashId::Blake2b256, HashId::Shake256];
 
     pub fn as_u16(self) -> u16 {
         self as u16
@@ -34,7 +35,7 @@ impl HashId {
 
     pub fn name(self) -> &'static str {
         match self {
-            HashId::Blake3 => "blake3",
+            HashId::Blake2b256 => "blake2b-256",
             HashId::Shake256 => "shake256",
         }
     }
@@ -238,7 +239,7 @@ mod tests {
     #[test]
     fn ids_round_trip_and_are_stable() {
         // The registry is wire contract: these numbers never change.
-        assert_eq!(HashId::Blake3.as_u16(), 1);
+        assert_eq!(HashId::Blake2b256.as_u16(), 3);
         assert_eq!(HashId::Shake256.as_u16(), 2);
         assert_eq!(CipherId::ChaCha.as_u16(), 1);
         assert_eq!(CipherId::Aes.as_u16(), 2);
@@ -251,6 +252,7 @@ mod tests {
             assert_eq!(CipherId::from_u16(c.as_u16()), Some(*c));
             assert_eq!(CipherId::from_name(c.name()), Some(*c));
         }
+        assert_eq!(HashId::from_u16(0x0001), None);
         assert_eq!(HashId::from_u16(0x7777), None);
     }
 

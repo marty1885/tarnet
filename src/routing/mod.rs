@@ -1130,7 +1130,7 @@ mod tests {
     use crate::wire::{ROUTE_FULL, ROUTE_FULL_END, ROUTE_FULL_START};
 
     fn pid(b: u8) -> PeerId {
-        PeerId([b; 32])
+        PeerId([b; 64])
     }
 
     #[tokio::test]

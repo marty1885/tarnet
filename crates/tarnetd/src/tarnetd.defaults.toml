@@ -99,7 +99,7 @@ landmark = "auto"
 [crypto]
 # Hashes, ciphers and KEMs to stop trusting, e.g. after news of a break.
 # Links, circuits and stored objects using them are refused. Refusing every
-# hash, every cipher or every KEM is an error. Names: blake3, shake256,
+# hash, every cipher or every KEM is an error. Names: blake2b-256, shake256,
 # chacha, aes, serpent, mlkem1024_p521, hqc256_p521.
 # refuse = []
 

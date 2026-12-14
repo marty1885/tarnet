@@ -261,7 +261,7 @@ mod tests {
     fn established_follows_what_the_link_sent() {
         let mut fw = Firewall::with_policy(Action::Drop);
         fw.add_rule(Match::State(ConnState::Established), Action::Accept);
-        let peer = PeerId([1; 32]);
+        let peer = PeerId([1; 64]);
         let get = WireMessage::new(MessageType::DhtGet, vec![]);
         assert_eq!(fw.evaluate(&peer, &get, false), Action::Drop);
         assert_eq!(fw.evaluate(&peer, &get, true), Action::Accept);

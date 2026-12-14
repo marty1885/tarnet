@@ -821,7 +821,7 @@ mod tests {
             )>,
         ) -> Self {
             Self {
-                peer_id: PeerId([0xAA; 32]),
+                peer_id: PeerId([0xAA; 64]),
                 identities,
                 hidden_identity_leaked: Arc::new(AtomicBool::new(false)),
                 listen_hidden_called: Arc::new(AtomicBool::new(false)),
@@ -1373,7 +1373,7 @@ mod tests {
         let sid = ServiceId::from_signing_pubkey(&[0xBB; 32]);
         let safe_records = vec![
             TnsRecord::IntroductionPoint {
-                relay_peer_id: PeerId([0xCC; 32]),
+                relay_peer_id: PeerId([0xCC; 64]),
                 kem_algo: 0x01,
                 kem_pubkey: vec![0; 32],
                 offer: Default::default(),

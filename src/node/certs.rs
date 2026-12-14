@@ -382,7 +382,9 @@ where
         }
     }
     let bytes = got.bytes;
-    (bytes.get(1..33) == Some(r.sid.as_bytes()) && tarnet_api::cert::cert_id(&bytes) == r.cert_id).then_some(bytes)
+    (tarnet_api::cert::sid_of(&bytes) == Some(r.sid)
+        && tarnet_api::cert::cert_id(&bytes) == r.cert_id)
+        .then_some(bytes)
 }
 
 /// How long to wait for a chunk after `misses` unanswered asks: doubling
@@ -877,7 +879,7 @@ mod tests {
     fn chunk(total: u32, offset: u32, len: usize) -> CertChunkMsg {
         CertChunkMsg {
             ext: Default::default(),
-            sid: [0; 32],
+            sid: [0; 64],
             cert_id: [0; 32],
             total,
             offset,
@@ -940,7 +942,7 @@ mod tests {
     #[tokio::test]
     async fn a_second_fetch_waits_for_the_first() {
         let map: InFlight = StdMutex::new(HashMap::new());
-        let reference = RootedRef { sid: tarnet_api::types::ServiceId([2; 32]), cert_id: [1; 32] };
+        let reference = RootedRef { sid: tarnet_api::types::ServiceId([2; 64]), cert_id: [1; 32] };
         let Turn::Lead(lead) = take_turn(&map, reference) else { panic!("first must lead") };
         let Turn::Follow(mut rx) = take_turn(&map, reference) else { panic!("second must follow") };
         lead.finish(true);

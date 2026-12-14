@@ -175,7 +175,7 @@ fn algo_list(list: &[u32], allowed: Option<&[u32]>, what: &'static str) -> Resul
 enum Role {
     Machine {
         /// Leaves of the committed backups (ML-DSA-87, SLH-DSA-SHAKE-128f).
-        backups: [[u8; 32]; 2],
+        backups: [[u8; 64]; 2],
     },
     Direct,
     Rooted {
@@ -196,17 +196,17 @@ pub struct SigningKeypair {
 }
 
 impl SigningKeypair {
-    fn machine(seed: &[u8; 32], backups: Option<[[u8; 32]; 2]>) -> Result<Self, &'static str> {
+    fn machine(seed: &[u8; 32], backups: Option<[[u8; 64]; 2]>) -> Result<Self, &'static str> {
         Self::machine_using(seed, backups, &policy::machine())
     }
 
     /// [`machine`](Self::machine) signing with the first of `prefer` it has.
-    fn machine_using(seed: &[u8; 32], backups: Option<[[u8; 32]; 2]>, prefer: &[u32]) -> Result<Self, &'static str> {
+    fn machine_using(seed: &[u8; 32], backups: Option<[[u8; 64]; 2]>, prefer: &[u32]) -> Result<Self, &'static str> {
         let sk = derive_or_err(MACHINE_LABEL, seed, algo::MLDSA44, &[])?;
         let backups = match backups {
             Some(b) => b,
             None => {
-                let mut leaves = [[0u8; 32]; 2];
+                let mut leaves = [[0u8; 64]; 2];
                 for (leaf, a) in leaves.iter_mut().zip([algo::MLDSA87, algo::SLHDSA_SHAKE_128F]) {
                     *leaf = bundle::leaf(a, &derive_or_err(MACHINE_LABEL, seed, a, &[])?.public());
                 }
@@ -396,7 +396,7 @@ impl SigningKeypair {
 
     /// The id this signer is known by: a machine's PeerId bytes, an
     /// identity's SID bytes.
-    fn signer_id(&self) -> [u8; 32] {
+    fn signer_id(&self) -> [u8; 64] {
         signer_id(&self.signer).expect("own signer is canonical")
     }
 }
@@ -444,7 +444,7 @@ pub struct IdentityKeypair {
 }
 
 /// Persisted format version.
-const STORED_VERSION: u8 = 3;
+const STORED_VERSION: u8 = 5;
 
 impl IdentityKeypair {
     pub(crate) fn machine_signer(&self, algorithm: u32) -> Result<SigningKeypair, &'static str> {
@@ -679,8 +679,8 @@ impl IdentityKeypair {
     /// Serialize for persistence:
     ///
     /// ```text
-    /// version(3) || kind(u8) || seed(32) || kem_generation(u32) || id(32) || body
-    ///   machine: mldsa87_leaf(32) || slhdsa_shake_128f_leaf(32)
+    /// version(5) || kind(u8) || seed(32) || kem_generation(u32) || id(64) || body
+    ///   machine: mldsa87_leaf(64) || slhdsa_shake_128f_leaf(64)
     ///   direct:  count(u8) || algo(u32)*
     ///   rooted:  generation(u32) || falcon_sk_len(u32) || falcon_sk || cert_len(u32) || cert
     /// ```
@@ -731,10 +731,10 @@ impl IdentityKeypair {
         let kind = SigningAlgo::from_u8(r.read_u8().map_err(bad)?)?;
         let seed = Zeroizing::new(r.read_array::<32>().map_err(bad)?);
         let kem_generation = r.read_u32().map_err(bad)?;
-        let id = r.read_array::<32>().map_err(bad)?;
+        let id = r.read_array::<64>().map_err(bad)?;
         let signing = match kind {
             SigningAlgo::Machine => {
-                let backups = [r.read_array::<32>().map_err(bad)?, r.read_array::<32>().map_err(bad)?];
+                let backups = [r.read_array::<64>().map_err(bad)?, r.read_array::<64>().map_err(bad)?];
                 SigningKeypair::machine(&seed, Some(backups))?
             }
             SigningAlgo::Direct => {
@@ -961,12 +961,12 @@ impl Keypair {
 pub fn peer_id_from_signing_pubkey(signing_pubkey: &[u8]) -> PeerId {
     match Bundle::parse(signing_pubkey) {
         Some(b) if b.kind == Kind::Machine => b.peer_id(),
-        _ => PeerId(bundle::h("tarnet invalid signer v3", &[signing_pubkey])),
+        _ => PeerId(bundle::h64("tarnet invalid signer v5", &[signing_pubkey])),
     }
 }
 
 /// The id a signer is known by: a machine's PeerId, an identity's SID.
-pub fn signer_id(signer: &[u8]) -> Option<[u8; 32]> {
+pub fn signer_id(signer: &[u8]) -> Option<[u8; 64]> {
     Some(match Signer::parse(signer)? {
         Signer::Bundle(b) if b.kind == Kind::Machine => b.peer_id().0,
         s => s.service_id().0,
@@ -999,7 +999,7 @@ pub enum SignedBy<'a> {
     /// A direct or rooted identity with this SID.
     Service(&'a ServiceId),
     /// Any kind, known by this signer id (DHT records: PeerId or SID).
-    Signer(&'a [u8; 32]),
+    Signer(&'a [u8; 64]),
     /// A machine bound to an identity already (a link's authenticated peer
     /// key).
     BoundKey,
@@ -1459,7 +1459,7 @@ mod tests {
         );
         assert_eq!(
             hex(&id.peer_id().0),
-            "4728b8cb883b05bab8ef2017400aef426148cb303177636d52d969055fa66427",
+            "ad8f8e35ca47a83423f576e2b208ec01d32d3baf3de32c651ff5b2c7bf8eaab786d17824cdf6e8a42f4e9267863760afeea2ac690259eb8eca7972bd756afa0c",
             "machine key derivation changed: every PeerId would change"
         );
     }
@@ -1486,10 +1486,10 @@ mod tests {
             digest(&StaticKem::hqc(&seed, 0).kem_pubkey_bytes()),
         ];
         let want = [
-            "8b3b3a79273ba3850aee21359d2eb5cef9115dd3a5bd0fd22e8c2fbcd6ac3fa1", // rooted SID
+            "b7701fe615b13855cdf1af65d8f3d0ac712fd551e3f06142c9b74da65bde114b4a31b69d68c306ff96e93295c1f47c34d1a065cc5ddc6835faed55d0dd965cb6", // rooted SID
             "31a42972c3e46a00b22714a1e24e51f3f9e7e077cbd3e6264fa028235ef09c09", // everyday keys
             "e9e1dfd72b05bc6fb1a5efb78b7282e268a669b449c151a916ae78a35641a818", // P-521 blind key
-            "2ea7523c3113430cc9dc94c37d22fced26aca9854dad0bb8bd8e532016ffb43c", // direct P-521 SID
+            "a34a828a93d5601100a70c6f0ae555a19d47a28735bfe3457fa5ffe1033e132295530edd9130aa6e41660b43f6be424f4dc80c57a7aabab0065feacbbf3a0836", // direct P-521 SID
             "51dcbb0b26601e806581a3f60ea61ca587e2c832c8eaed33d43188ef2ffd7915", // static ML-KEM
             "8111944384ab3712194b82d677abf242f27a89ba1e1d8347ccb03489e5f51e2c", // static HQC
         ];

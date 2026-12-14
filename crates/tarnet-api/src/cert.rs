@@ -8,7 +8,7 @@ use crate::bundle::{self, key_len};
 use crate::types::ServiceId;
 
 /// Certificate format version.
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 3;
 
 /// Domain of the message the roots sign.
 pub const SIGNED_LABEL: &[u8] = b"tarnet keyset v1";
@@ -28,7 +28,7 @@ pub mod field {
     pub const BLIND_KEY: u32 = 0x0002;
     /// Empty, critical: the identity is retired.
     pub const RETIRED: u32 = 0x0003;
-    /// `sid(32)`: the identity continues as another SID.
+    /// `sid(64)`: the identity continues as another SID.
     pub const SUCCESSOR: u32 = 0x0004;
     /// `seq(u64)`, at most the certificate's own sequence: certificates of
     /// this identity below `seq` are compromised, and signatures under them
@@ -47,13 +47,22 @@ pub const FLAG_CRITICAL: u8 = 0x01;
 /// unknown, so a later release can add advisory flags without a break.
 pub const FLAGS_RESERVED: u8 = 0x0e;
 
+/// Read the claimed SID from the certificate header. This does not authenticate it.
+pub fn sid_of(bytes: &[u8]) -> Option<ServiceId> {
+    if bytes.first() != Some(&VERSION) {
+        return None;
+    }
+    Some(ServiceId(bytes.get(1..1 + crate::types::ID_LEN)?.try_into().ok()?))
+}
+
 /// A certificate's sequence, read without parsing the rest (storage nodes
 /// order descriptors by it). `None` for an unknown version or short input.
 pub fn sequence_of(bytes: &[u8]) -> Option<u64> {
     if bytes.first() != Some(&VERSION) {
         return None;
     }
-    Some(u64::from_be_bytes(bytes.get(33..41)?.try_into().ok()?))
+    let seq_at = 1 + crate::types::ID_LEN;
+    Some(u64::from_be_bytes(bytes.get(seq_at..seq_at + 8)?.try_into().ok()?))
 }
 
 /// One field, for encoding.
@@ -156,7 +165,7 @@ impl Cert {
         if r.u8()? != VERSION {
             return Err("unknown certificate version");
         }
-        let sid = ServiceId(r.take(32)?.try_into().unwrap());
+        let sid = ServiceId(r.take(crate::types::ID_LEN)?.try_into().unwrap());
         let seq = r.u64()?;
 
         let root_count = r.u8()?;
@@ -331,7 +340,7 @@ fn body_len(bytes: &[u8]) -> Option<usize> {
         }
         let mut r = Reader(bytes);
         r.u8()?;
-        r.take(32)?;
+        r.take(crate::types::ID_LEN)?;
         r.u64()?;
         for _ in 0..r.u8()? {
             r.u32()?;
@@ -489,7 +498,7 @@ mod tests {
         let bytes = sample(vec![sign_key()]);
         assert!(Cert::parse(&bytes[..bytes.len() - 1]).is_err(), "truncated signatures");
         let mut v = bytes.clone();
-        v[0] = 2;
+        v[0] = VERSION - 1;
         assert!(Cert::parse(&v).is_err(), "unknown version");
     }
 
@@ -505,11 +514,11 @@ mod tests {
             Field {
                 ty: field::SUCCESSOR,
                 flags: 0,
-                value: vec![9; 32],
+                value: vec![9; 64],
             },
         ]);
         let c = Cert::parse(&bytes).unwrap();
         assert!(c.retired);
-        assert_eq!(c.successor, Some(ServiceId([9; 32])));
+        assert_eq!(c.successor, Some(ServiceId([9; 64])));
     }
 }

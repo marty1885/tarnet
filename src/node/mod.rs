@@ -817,7 +817,7 @@ pub struct Node {
     /// DHT records (key, signer) published for throwaway identities, so
     /// dropping one forgets them. They are never persisted.
     ephemeral_records:
-        Arc<Mutex<HashMap<tarnet_api::types::ServiceId, Vec<([u8; 64], [u8; 32])>>>>,
+        Arc<Mutex<HashMap<tarnet_api::types::ServiceId, Vec<([u8; 64], [u8; 64])>>>>,
     /// Publication sequences of throwaway identities, kept in memory: the
     /// node-wide counter is persisted, and a throwaway leaves no trace on
     /// disk. Its keys are fresh, so its sequences may start over.
@@ -1446,8 +1446,8 @@ impl Node {
             .map(|kp| kp.clone())
     }
 
-    /// The node's default ServiceId as raw bytes (52 bytes: pubkey + hash).
-    pub async fn default_service_address(&self) -> [u8; 32] {
+    /// The node's default ServiceId as raw bytes.
+    pub async fn default_service_address(&self) -> [u8; 64] {
         self.identity_store.lock().await.default_service_id().0
     }
 
@@ -3888,7 +3888,7 @@ mod tests {
         };
         let node = Node::with_db(Keypair::generate(), db.clone(), limits);
         let attacker = Keypair::generate();
-        let from = PeerId([7; 32]);
+        let from = PeerId([7; 64]);
         for i in 0..50u8 {
             let rec = signed(&attacker, DhtId([i; 64]), 1, vec![i; 100]);
             node.dht_store.lock().await.put_record(rec, RecordSource::Peer(from));
@@ -3934,7 +3934,7 @@ mod tests {
             ke.to_bytes()
         };
         let first = offer([1; 32]);
-        let from = PeerId([7; 32]);
+        let from = PeerId([7; 64]);
         // Sending the response fails (no route); the tunnel is made first.
         let _ = responder.handle_tunnel_key_exchange(from, &first).await;
         let _ = responder.handle_tunnel_key_exchange(from, &offer([2; 32])).await;
@@ -3958,7 +3958,7 @@ mod tests {
         let node = Node::new(Keypair::generate());
         let victim = Keypair::generate();
         let key = DhtId([0x31; 64]);
-        node.dht_watches.lock().await.set_watch(*key.as_bytes(), [9; 32], PeerId([4; 32]), 60);
+        node.dht_watches.lock().await.set_watch(*key.as_bytes(), [9; 32], PeerId([4; 64]), 60);
         let mut forged = signed(&victim, key, 1, b"real".to_vec()).record().to_put_msg();
         forged.sequence = u64::MAX;
         node.dht_put_seen(&forged, None, None).await;
@@ -3977,7 +3977,7 @@ mod tests {
         let key = DhtId([0x32; 64]);
         for _ in 0..10 {
             let rec = signed(&Keypair::generate(), key, 1, b"v".to_vec());
-            node.dht_store.lock().await.put_record(rec, RecordSource::Peer(PeerId([7; 32])));
+            node.dht_store.lock().await.put_record(rec, RecordSource::Peer(PeerId([7; 64])));
         }
         let mut search = node.dht_search(key, Instant::now()).await;
         let mut got = 0;
@@ -3999,7 +3999,7 @@ mod tests {
         node.dht_store
             .lock()
             .await
-            .put_record(replica, RecordSource::Peer(PeerId([7; 32])));
+            .put_record(replica, RecordSource::Peer(PeerId([7; 64])));
         assert_eq!(node.own_records_to_republish().await.len(), 1);
 
         let restarted = Node::with_db(identity, db.clone(), StorageLimits::default());
@@ -4016,7 +4016,7 @@ mod tests {
     #[tokio::test]
     async fn watch_churn_is_charged_to_the_dht_budget() {
         let node = Node::new(Keypair::generate());
-        let from = PeerId([7; 32]);
+        let from = PeerId([7; 64]);
         node.governor.lock().await.peer_connected(from);
         let watch = |token: u16, secs: u32| {
             let mut query_token = [0; 32];
@@ -4058,12 +4058,12 @@ mod tests {
             let mut qt = node.query_tokens.lock().unwrap();
             let mut i = 0u64;
             let entry = || dht::QueryToken {
-                prev: PeerId([1; 32]),
+                prev: PeerId([1; 64]),
                 key: [0; 64],
                 next: Vec::new(),
                 cancelled: false,
             };
-            while qt.try_insert(blake3::hash(&i.to_be_bytes()).into(), entry()).is_ok() {
+            while qt.try_insert(tarnet_api::bundle::h("tarnet test rekey queue", &[&i.to_be_bytes()]), entry()).is_ok() {
                 i += 1;
             }
             assert_eq!(qt.len(), 65_536);
@@ -4076,7 +4076,7 @@ mod tests {
         assert!(launched.is_empty());
         assert_eq!(node.query_tokens.lock().unwrap().len(), 65_536);
         // A relayed GET is refused the same way.
-        let from = PeerId([7; 32]);
+        let from = PeerId([7; 64]);
         node.governor.lock().await.peer_connected(from);
         let get = DhtGetMsg {
             walk: crate::wire::WalkHeader::origin(),
@@ -4157,7 +4157,7 @@ mod tests {
 
     #[test]
     fn connect_backoff_doubles_only_when_there_is_nothing_to_try() {
-        let (a, b) = (PeerId([1; 32]), PeerId([2; 32]));
+        let (a, b) = (PeerId([1; 64]), PeerId([2; 64]));
         let mut backoff = ConnectBackoff::default();
         let now = Instant::now();
         assert!(backoff.ready(&a, now));
@@ -4199,7 +4199,7 @@ mod tests {
     #[tokio::test]
     async fn put_walks_are_checked_off_the_control_lane() {
         let node = running(Node::new(Keypair::generate()));
-        let from = PeerId([7; 32]);
+        let from = PeerId([7; 64]);
         node.governor.lock().await.peer_connected(from);
         let key = DhtId([0x41; 64]);
         let record = signed(&Keypair::generate(), key, 1, b"value".to_vec());
@@ -4220,7 +4220,7 @@ mod tests {
         let mut node = Node::new(Keypair::generate());
         node.dht_verify = dht_verify::VerifyGate::with_budget(0.0, 1.0);
         let node = running(node);
-        let (greedy, other) = (PeerId([7; 32]), PeerId([8; 32]));
+        let (greedy, other) = (PeerId([7; 64]), PeerId([8; 64]));
         for p in [greedy, other] {
             node.governor.lock().await.peer_connected(p);
         }
@@ -4246,7 +4246,7 @@ mod tests {
         // shared as it is when running.
         let node = Arc::new(Node::new(Keypair::generate()));
         let _ = node.weak_self.set(Arc::downgrade(&node));
-        let from = PeerId([7; 32]);
+        let from = PeerId([7; 64]);
         node.governor.lock().await.peer_connected(from);
         let asked = DhtId([0x10; 64]);
         let other = DhtId([0x20; 64]);
@@ -4280,7 +4280,7 @@ mod tests {
         node.handle_message(from, 0, respond(other)).await.unwrap();
         assert!(rx.try_recv().is_err());
         // The right key, but not from where the walk went.
-        let stranger = PeerId([8; 32]);
+        let stranger = PeerId([8; 64]);
         node.governor.lock().await.peer_connected(stranger);
         node.handle_message(stranger, 0, respond(asked)).await.unwrap();
         assert!(rx.try_recv().is_err());
@@ -4297,7 +4297,7 @@ mod tests {
     #[tokio::test]
     async fn cancelled_get_drops_relayed_responses() {
         let node = Node::new(Keypair::generate());
-        let (prev, next, stranger) = (PeerId([7; 32]), PeerId([8; 32]), PeerId([9; 32]));
+        let (prev, next, stranger) = (PeerId([7; 64]), PeerId([8; 64]), PeerId([9; 64]));
         for p in [prev, next, stranger] {
             node.governor.lock().await.peer_connected(p);
         }
@@ -4403,7 +4403,7 @@ mod recertify_tests {
         certs.insert(&c.bytes).unwrap();
         assert!(crate::dht::VerifiedRecord::verify_incoming(archive.record().clone(), &certs).is_ok());
         let mut moved_key = archive.record().clone();
-        moved_key.key = crate::dht::cert_archive_key(&tarnet_api::types::ServiceId([9; 32]), &tarnet_api::cert::cert_id(&old[0]));
+        moved_key.key = crate::dht::cert_archive_key(&tarnet_api::types::ServiceId([9; 64]), &tarnet_api::cert::cert_id(&old[0]));
         assert!(crate::dht::VerifiedRecord::verify_incoming(moved_key, &certs).is_err());
         assert_eq!(crate::dht::cert_archive_id(&archive.record().value), Some(tarnet_api::cert::cert_id(&old[0])));
         drop(db);

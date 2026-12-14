@@ -1,14 +1,8 @@
-# Identity and cryptography v3
+# Identity and cryptography v5
 
-Status: **in progress (2026-12)**. This is the spec for the identity reset at
-wire version 12. It replaces v2 (Ed25519 + Falcon-512 with committed
-backups), whose identities are refused.
-
-v2 tried to survive algorithm changes by committing each identity to four
-fixed backup keys. Two of the four were spent within two months: Curve25519 is
-now considered weak, and Falcon's lattice family is under pressure. v3 makes
-the identity independent of every algorithm it signs with day to day, so this
-is the last identity reset.
+Identity v5 uses 64-byte PeerIds and SIDs. The 512-bit network uses wire v0
+with a separate bootstrap namespace and IPC handshake magic. See
+[rollout](agility.md#512-bit-identity-rollout) for the reset.
 
 ## Goals
 
@@ -39,7 +33,7 @@ is the last identity reset.
 * **A ServiceId (SID) is an IP address.** Applications talk to SIDs. Every
   connection carries the client's authenticated SID.
 * **Three kinds of key holder:**
-  * **Machine** (PeerId): one per node, stored in `identity.key`. Signs link
+  * **Machine** (PeerId): one per node, stored in `identity-blake512.key`. Signs link
     handshakes, rekeys, circuit hops, hello and directory records.
   * **Rooted identity** (persistent SIDs: the default identity, named
     identities, pseudonyms): its SID commits to root keys; a certificate
@@ -58,7 +52,7 @@ wire format or local policy and can change by release.
 
 | Frozen | Section |
 |---|---|
-| The hash function `H` and its labels | "Encoding" |
+| The paired address commitment and its labels | "Encoding" |
 | Algorithm ids (`u32`, never reused) | "Algorithm registry" |
 | How PeerIds and SIDs are computed from keys | "Identifiers" |
 | Root and machine key derivation from the seed | "Key derivation" |
@@ -66,23 +60,22 @@ wire format or local policy and can change by release.
 | The signature container and the rule for checking it | "Signatures and trust policy" |
 | The machine key's committed slots (one everyday key plus ML-DSA-87 and SLH-DSA-SHAKE-128f backups): if all three are refused the node needs a new PeerId, which is cheap since nobody shares PeerIds | "Identifiers" |
 
-The stored identity blob (`version(u8) || kind(u8) || seed || generations
-|| kind-specific body`, version 3) is not frozen: a later release reads
-older versions and writes a new one. Fields a later release appends to
-version 3 are ignored by this one, so a rollback still loads the identity.
+The stored identity blob starts with version 5. The 512-bit network uses
+new state and identity files. The seed-to-key derivations retain their
+v3 encodings.
 
 The trust policy itself (which algorithms are currently trusted) is not
 frozen: it is a table in code, changed by release.
 
 Beyond identities, these are fixed for the network (changing them is a wire
 break, or for names under `H` the migration in [agility](agility.md),
-"Changing `H`"):
+"512-bit identity rollout"):
 
 * Names every node computes alike under `H`: DHT ids, directory placement,
   the bloom index, TNS locations and lanes, pool roots, port ids (including
   vhost ports), route digests, content `chk` and keys, certificate ids
-  (stored in every node's certificate floors and revocations), and the 32-
-  and 64-byte id sizes.
+  (stored in every node's certificate floors and revocations), and the
+  32-byte hash and 64-byte ID sizes.
 * The wire header (`version(u8) || type(u16) || length(u32)`; receivers
   accept at most 256 KiB, a cap a later release can raise without a format
   change) and message type ids; the 512-byte cell (only a new
@@ -99,21 +92,16 @@ break, or for names under `H` the migration in [agility](agility.md),
 ## Encoding
 
 * All integers are big-endian. Lengths are `u32` unless stated.
-* The one hash, used for every frozen derivation:
-
-  ```
-  H(label, data, n = 32) = SHAKE256(len(label)(u8) || label || data)[..n]
-  ```
-
-  SHAKE256 (Keccak) is used for everything frozen because it has kept the
-  widest margin against cryptanalysis: published attacks reach about 6 of
-  Keccak's 24 rounds, against 37–39 of SHA-256's 64 steps after a jump in 2026.
-  `H` also derives every *name* (DHT ids and locations, port ids). Everything
-  else (KDFs, MACs, transcripts, AEADs) uses a hash and cipher negotiated or
-  named per use, from wire v13 on; see [agility](agility.md).
-* Addresses are 32 bytes. Impersonating an existing SID or PeerId needs a
-  second preimage: 2^256 classically, about 2^128 with Grover. A collision
-  only lets an attacker give two of its own identities one address.
+* Let `frame(label, data) = len(label)(u8) || label || data`. Seed-derived
+  keys and the existing shorter digests keep
+  `H(label, data, n) = SHAKE256(frame(label, data))[..n]`.
+* The 64-byte public commitment is
+  `H64(label, data) = SHA3-512(frame(label, data))[..32] || BLAKE-512(frame(label, data))[..32]`.
+  BLAKE-512 is the original 16-round SHA-3 finalist.
+* PeerIds and SIDs have two independent 32-byte halves. A substitute for
+  an existing identity must match both halves and satisfy the signature
+  policy. SIDs use 103 Crockford Base32 characters, with three zero
+  padding bits. PeerIds use 128 hex characters.
 
 ## Algorithm registry
 
@@ -189,33 +177,25 @@ P-521 half (both KEMs):
 ## Identifiers
 
 ```
-leaf(algo, pk) = H("tarnet key leaf v3", algo(u32) || pk)
+leaf(algo, pk) = H64("tarnet key leaf v5", algo(u32) || pk)
 
-bundle = version(u8)=3 || kind(u8) || count(u8) || slot*      strictly increasing algo
+bundle = version(u8)=5 || kind(u8) || count(u8) || slot*      strictly increasing algo
 slot   = algo(u32) || form(u8) || len(u32) || bytes
            form 0: bytes = the public key
-           form 1: bytes = its leaf (32), the key not revealed
+           form 1: bytes = its leaf (64), the key not revealed
 
-id(domain) = H(domain, version || kind || count || leaf_1 || … || leaf_n)
-PeerId     = id("tarnet peer-id v3")    kind 0x01 machine
-SID        = id("tarnet sid v3")        kind 0x02 direct, 0x03 rooted
+header   = version || kind || count
+sha_half = SHA3-512(frame(domain, header || each leaf's first 32 bytes))[..32]
+blake_half = BLAKE-512(frame(domain, header || each leaf's last 32 bytes))[..32]
+PeerId   = sha_half || blake_half        domain "tarnet peer-id v5", kind 0x01
+SID      = sha_half || blake_half        domain "tarnet sid v5", kind 0x02 or 0x03
 ```
 
-* **A revealed slot for an algorithm a node doesn't know** (a later
-  release's backup key) may hold up to 256 KiB (`MAX_UNKNOWN_KEY`; was
-  64 KiB). Keys of known algorithms must have exactly their size.
-* **Unparseable signers.** Bytes offered as a signer that aren't a
-  canonical bundle (or, for a PeerId, aren't a machine bundle) still map to
-  an id: `H("tarnet invalid signer v3", bytes)`, with `bytes` the signer
-  exactly as offered. The domain is separate from `"tarnet peer-id v3"` and
-  `"tarnet sid v3"`, so the id matches no identity and signature checks
-  against it fail. It exists so id functions stay total.
-* **The kind is part of the preimage,** so the three kinds can never collide,
-  and a new kind can be added later without touching existing ones.
-* **Which keys a bundle reveals doesn't change the id.** A machine reveals the
-  keys it signs with and gives only leaves for its committed backups.
-* **A rooted identity's committed keys are its roots.** They are revealed in
-  its certificate, never in a bundle on the wire.
+Revealing a committed key leaves the ID unchanged. A rooted identity's
+leaves commit to the roots listed in its certificate. The decoder allows
+up to 256 KiB for a revealed key of an unknown algorithm. Signer lookup
+maps unparseable bytes under the separate `tarnet invalid signer v5`
+domain, and signature verification refuses those bytes.
 
 ### Machines
 
@@ -253,7 +233,7 @@ A rooted identity's key-set certificate binds its SID to the keys it uses day
 to day.
 
 ```
-cert   = version(u8)=1 || sid(32) || seq(u64) || roots || fields || sigs
+cert   = version(u8)=3 || sid(64) || seq(u64) || roots || fields || sigs
 roots  = count(u8) || (algo(u32) || len(u32) || pk)*        strictly increasing algo
 fields = count(u16) || field*                               increasing (type, bytes)
 field  = type(u32) || flags(u8) || len(u32) || value
@@ -293,7 +273,7 @@ cert_id = H("tarnet keyset id v2", body)
   | `0x0001` | `sign-key` | `algo(u32) \|\| pk` | At least one; at most one per algorithm |
   | `0x0002` | `blind-key` | `algo(u32) \|\| pk` | At most one per algorithm; the TNS envelope key (P-521 today) |
   | `0x0003` | `retired` | empty, critical | Refuse signatures by the identity except on the ZoneKey descriptor carrying this certificate |
-  | `0x0004` | `successor` | `sid(32)` | At most one. A hint that the identity continues as another SID |
+  | `0x0004` | `successor` | `sid(64)` | At most one. A hint that the identity continues as another SID |
   | `0x0005` | `revokes-below` | `seq(u64)` | At most one, at most the certificate's own sequence. Certificates of this identity below `seq` are compromised (see "Replaced certificates") |
 
 * **Replaced certificates (wire v13).** A network message is checked only
@@ -619,14 +599,14 @@ The structure is unchanged ([routing](routing.md), "Onion circuits").
   * Message types: `TunnelKeyExchange` `0x0300`, `TunnelKeyResponse`
     `0x0301`.
   * `TunnelKeyExchange` =
-    `kem_algo(u8) || offer || pk_len(u32) || ephemeral_pk || initiator(32) ||
+    `kem_algo(u8) || offer || pk_len(u32) || ephemeral_pk || initiator(64) ||
     nonce(32) || ext || signer_algo(u8) || len(u32) || signer_pk || len(u32)
     || sig`. `offer` is the encoding of [agility](agility.md). The signed
-    bytes are `"tarnet tunnel kex v2" || destination(32) || body_len(u32) ||
+    bytes are `"tarnet tunnel kex v2" || destination(64) || body_len(u32) ||
     body`, `body` being everything before `signer_algo`.
   * `TunnelKeyResponse` =
     `kem_algo(u8) || hash(u16) || cipher(u16) || ct_len(u32) || kem_ct ||
-    responder(32) || nonce(32) || initiator_nonce(32) || ext || signer_algo(u8)
+    responder(64) || nonce(32) || initiator_nonce(32) || ext || signer_algo(u8)
     || len(u32) || signer_pk || len(u32) || sig`. Signed: `"tarnet tunnel
     kex-resp v2" || len32 || exchange_signed || len32 || body`, where
     `exchange_signed` is the exchange's signed bytes as the responder
@@ -808,17 +788,17 @@ record, `K_s` the service's static KEM key of the intro record's KEM id
 ```
 client: (static_secret, kem_ct) = Encaps_kem(K_s, hash)           the combiner above
         enc_key = hash("tarnet introduce v3 enc", static_secret, 32)
-        intro   = rendezvous(32) || cookie(32) || mode(u8) || port_len(u16) || port
-                  || hint_count(u8) || hint_count × peer(32)
+        intro   = rendezvous(64) || cookie(32) || mode(u8) || port_len(u16) || port
+                  || hint_count(u8) || hint_count × peer(64)
                   || client_kem(u8) || pk_len(u32) || client_eph_pk || ext
-        aad     = "tarnet introduce v3" || service_id(32) || suite(4) || kem(u8) || kem_ct
+        aad     = "tarnet introduce v3" || service_id(64) || suite(4) || kem(u8) || kem_ct
         sealed  = kem(u8) || ct_len(u32) || kem_ct
                   || cipher.aead(enc_key, nonce = 0¹², aad, intro)
 ```
 
 The key is used once, so the nonce is zero. `mode` is 0 reliable ordered, 1
 reliable unordered, 2 unreliable unordered. The cell that carries `sealed`
-is `service_id(32) || ext || suite(4) || sealed`; the intro point forwards
+is `service_id(64) || ext || suite(4) || sealed`; the intro point forwards
 `ext(empty, 1 byte) || suite(4) || sealed` to the service on the service's
 registered circuit.
 
@@ -857,7 +837,7 @@ join       = ct_len(u32) || join_ct || join_ext || confirm(16)
 * `transcript` is also the binding of the client's proof ("Client
   authentication").
 * **IntroRegister** is signed over `"tarnet intro register v2" ||
-  intro_point_peer(32) || transcript(32) || ext`, `transcript` being the
+  intro_point_peer(64) || transcript(32) || ext`, `transcript` being the
   `H("tarnet circuit create transcript v2", …)` digest of the service's
   CREATE with the intro point (the circuit's last hop).
 
@@ -870,12 +850,12 @@ The first message to reach the host carries the client's proof:
 
 ```
 StreamBegin (relay cell 0x03)
-  service_id(32) || mode(u8) || port_len(u16) || port || auth_len(u32) || client_auth || ext
+  service_id(64) || mode(u8) || port_len(u16) || port || auth_len(u32) || client_auth || ext
 RendezvousReady (relay cell 0x12)
   client_auth                                     (empty in v1)
 
 client_auth = len(u32) || bundle || ext || len(u32) || signature
-signed: "tarnet client auth v4" || binding(32) || target_sid(32) || mode(u8)
+signed: "tarnet client auth v4" || binding(32) || target_sid(64) || mode(u8)
         || hash_port_name(port)(32) || ext
 ```
 
@@ -1128,7 +1108,7 @@ No wire change.
 * **The daemon refuses to start on v2 identities,** whether in the identity
   file or `state.redb`, and explains why, so the data directory has to be
   moved aside.
-* **DHT records** carry v3 signers. A rooted signer's certificate travels
+* **DHT records** on the 512-bit network carry v5 signers. A rooted signer's certificate travels
   separately: in its `ZoneKey` descriptor, which is published before the
   identity's first signed record or label, and by `CertRequest`/`CertChunk`
   from the neighbour a record came from (see [DHT](dht.md)).
@@ -1137,7 +1117,7 @@ No wire change.
   identity's post-quantum signature.
 * People who saved SIDs (TNS delegations, `tns set … zone …`) re-enter them.
 * **Frozen test vector:** the machine key derived from an all-`07` seed has
-  PeerId `4728b8cb883b05bab8ef2017400aef426148cb303177636d52d969055fa66427`
+  PeerId `ad8f8e35ca47a83423f576e2b208ec01d32d3baf3de32c651ff5b2c7bf8eaab786d17824cdf6e8a42f4e9267863760afeea2ac690259eb8eca7972bd756afa0c`
   (`machine_derivation_is_frozen`). A change to it is an identity reset.
 * **Transport hardening** shipped with v3 (local policy, no wire change
   except `DhtGetCancel`):
@@ -1235,5 +1215,5 @@ No wire change.
   format holds, otherwise a policy switch to ML-DSA.
 * **A deniable client-auth algorithm,** if the messenger needs one.
 * **`successor` as a verified redirect** for a change of `H`: the plan is in
-  [agility](agility.md), "Changing `H`"; the certificate field exists, the
+  [agility](agility.md), "512-bit identity rollout"; the certificate field exists, the
   client behaviour doesn't.

@@ -617,7 +617,7 @@ mod tests {
     }
 
     fn pid(b: u8) -> PeerId {
-        PeerId([b; 32])
+        PeerId([b; 64])
     }
 
     #[test]

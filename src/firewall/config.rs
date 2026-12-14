@@ -402,10 +402,10 @@ impl Parser {
 }
 
 fn parse_peer(value: &str) -> Option<PeerId> {
-    if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if value.len() != 128 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let mut id = [0; 32];
+    let mut id = [0; 64];
     for (offset, byte) in id.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&value[offset * 2..offset * 2 + 2], 16).ok()?;
     }
@@ -419,11 +419,11 @@ mod tests {
 
     #[test]
     fn sample_exercises_service_and_wire_syntax() {
-        let gateway = ServiceId([1; 32]);
-        let caller_a = ServiceId([2; 32]);
-        let caller_b = ServiceId([3; 32]);
-        let backend = ServiceId([4; 32]);
-        let peer = PeerId([5; 32]);
+        let gateway = ServiceId([1; 64]);
+        let caller_a = ServiceId([2; 64]);
+        let caller_b = ServiceId([3; 64]);
+        let backend = ServiceId([4; 64]);
+        let peer = PeerId([5; 64]);
 
         let sample = include_str!("../../crates/tarnetd/src/firewall.example.conf");
         let uncommented = ["# table gateway", "# table node"]
