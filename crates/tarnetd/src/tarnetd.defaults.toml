@@ -34,9 +34,11 @@ listen = "0.0.0.0:8080"
 # HTTP path for WebSocket upgrade (configurable to hide behind a website)
 path = "/tarnet"
 
-# Public URL to advertise in hello records. Without this, WS listens but
-# is not advertised — only usable via explicit --connect ws://... bootstrap.
-# public_url = "wss://relay.example.com/tarnet"
+# Public URL to advertise in hello records. If only the origin is given,
+# the listener path above is appended. An explicit URL path is kept as-is
+# for reverse proxies that rewrite it. Without this, WS listens but is not
+# advertised — only usable via explicit --connect ws://... bootstrap.
+# public_url = "wss://relay.example.com"
 
 [transport.bluetooth]
 # Enable Bluetooth LE peer links alongside other transports (macOS and Linux).

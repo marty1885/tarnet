@@ -927,7 +927,7 @@ fn print_usage() {
     );
     eprintln!("  --ws-path <path>        WebSocket upgrade path (default: /tarnet; implies --ws)");
     eprintln!(
-        "  --ws-public-url <url>   Advertise WS URL in hello (e.g. wss://host/path; implies --ws)"
+        "  --ws-public-url <url>   Advertise WS URL in hello (e.g. wss://host; appends --ws-path; implies --ws)"
     );
     eprintln!("  --no-ws                 Disable WebSocket transport");
     eprintln!("  --no-mdns               Disable mDNS LAN discovery");

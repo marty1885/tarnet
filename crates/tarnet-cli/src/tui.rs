@@ -85,6 +85,7 @@ struct App {
     message: String,
     input: Option<Input>,
     form: Option<IdentityForm>,
+    identity_save: Option<IdentitySave>,
     last_refresh: Instant,
     dht_ops: Vec<DhtOp>,
     pending: Option<Pending>,
@@ -99,6 +100,11 @@ impl Drop for LookupTask {
     }
 }
 
+struct IdentitySave {
+    form: IdentityForm,
+    task: tokio::task::JoinHandle<Result<String, String>>,
+}
+
 /// One entry in the DHT playground history (newest first).
 struct DhtOp {
     kind: &'static str,
@@ -109,11 +115,10 @@ struct DhtOp {
     note: String,
 }
 
-/// A slow daemon call, deferred so the "working" state is drawn first.
+/// A DHT call, deferred so the "working" state is drawn first.
 enum Pending {
     DhtPut(Vec<u8>),
     DhtGet([u8; 64]),
-    SaveIdentity(IdentityForm),
 }
 
 enum Input {
@@ -479,6 +484,7 @@ pub(super) async fn run(cli: &Cli, services_dir: Option<&Path>) {
         message: String::new(),
         input: None,
         form: None,
+        identity_save: None,
         last_refresh: Instant::now(),
         dht_ops: Vec::new(),
         pending: None,
@@ -656,6 +662,7 @@ impl App {
     async fn event_loop(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
         loop {
             self.poll_lookup().await;
+            self.poll_identity_save().await;
             if self.last_refresh.elapsed() >= STATUS_REFRESH {
                 self.refresh_status().await;
             }
@@ -742,10 +749,10 @@ impl App {
                     self.input = Some(Input::Resolve(String::new()));
                 }
                 // Identities
-                KeyCode::Char('n') if self.tab == IDENTITIES => {
+                KeyCode::Char('n') if self.tab == IDENTITIES && self.identity_save.is_none() => {
                     self.form = Some(IdentityForm::create());
                 }
-                KeyCode::Char('e') if self.tab == IDENTITIES => {
+                KeyCode::Char('e') if self.tab == IDENTITIES && self.identity_save.is_none() => {
                     if let Some(identity) = self.identities.get(self.selected) {
                         if identity.scheme == IdentityScheme::Throwaway {
                             self.message = "Throwaway identities are configured when created".into();
@@ -854,11 +861,7 @@ impl App {
                     return;
                 }
                 let form = self.form.take().unwrap();
-                self.message = match &form.editing {
-                    None => format!("Generating keys for '{}'…", form.name),
-                    Some((name, ..)) => format!("Updating '{name}'…"),
-                };
-                self.pending = Some(Pending::SaveIdentity(form));
+                self.start_identity_save(form);
             }
             _ => {}
         }
@@ -983,7 +986,6 @@ impl App {
 
     async fn run_pending(&mut self, pending: Pending) {
         let op = match pending {
-            Pending::SaveIdentity(form) => return self.save_identity(form).await,
             Pending::DhtPut(data) => match self.client.dht_put(&data).await {
                 Ok(handle) => DhtOp {
                     kind: "PUT",
@@ -1034,40 +1036,59 @@ impl App {
         self.tab = DHT;
     }
 
-    /// Create or update the identity the form describes. On failure the
-    /// form comes back with the daemon's error.
-    async fn save_identity(&mut self, mut form: IdentityForm) {
-        let privacy = form.privacy();
-        let result = match &form.editing {
-            None => self
-                .client
-                .create_identity(&form.name, privacy, form.hops, IdentityScheme::DEFAULT)
-                .await
-                .map(|_| format!("Created identity '{}'", form.name)),
-            Some((name, ..)) => self
-                .client
-                .update_identity(name, privacy, form.hops)
-                .await
-                .map(|_| format!("Updated '{name}' ({})", describe_privacy(privacy, form.hops))),
+    fn start_identity_save(&mut self, form: IdentityForm) {
+        let client = Arc::clone(&self.client);
+        let request = form.clone();
+        let task = tokio::spawn(async move {
+            let privacy = request.privacy();
+            let hops = request.hops;
+            match &request.editing {
+                None => client
+                    .create_identity(&request.name, privacy, hops, IdentityScheme::DEFAULT)
+                    .await
+                    .map(|_| format!("Created identity '{}'", request.name)),
+                Some((name, ..)) => client
+                    .update_identity(name, privacy, hops)
+                    .await
+                    .map(|_| format!("Updated '{name}' ({})", describe_privacy(privacy, hops))),
+            }
+            .map_err(|e| e.to_string())
+        });
+        self.identity_save = Some(IdentitySave { form, task });
+    }
+
+    async fn poll_identity_save(&mut self) {
+        let Some(save) = self.identity_save.as_ref() else {
+            return;
         };
+        if !save.task.is_finished() {
+            return;
+        }
+        let IdentitySave { mut form, task } = self.identity_save.take().unwrap();
+        let result = task.await.unwrap_or_else(|e| Err(e.to_string()));
+        let on_identities = self.tab == IDENTITIES && self.input.is_none();
         match result {
             Ok(message) => {
                 self.message = message;
                 self.refresh_identities().await;
-                if let Some(i) = self.identities.iter().position(|i| i.name == form.name) {
-                    self.selected = i;
-                    if form.editing.is_none() {
-                        self.use_identity(i).await;
-                        self.message = format!("Created '{}' and selected it as the TNS zone", form.name);
+                if on_identities {
+                    if let Some(i) = self.identities.iter().position(|i| i.name == form.name) {
+                        self.selected = i;
+                        if form.editing.is_none() {
+                            self.use_identity(i).await;
+                            self.message =
+                                format!("Created '{}' and selected it as the TNS zone", form.name);
+                        }
                     }
                 }
-                self.tab = IDENTITIES;
             }
             Err(e) => {
-                self.message = format!("Saving the identity failed: {e}");
-                form.error = Some(e.to_string());
-                form.confirmed = false;
-                self.form = Some(form);
+                self.message = format!("Saving identity '{}' failed: {e}", form.name);
+                if on_identities {
+                    form.error = Some(e);
+                    form.confirmed = false;
+                    self.form = Some(form);
+                }
             }
         }
     }

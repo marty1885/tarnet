@@ -129,7 +129,8 @@ pub struct WsConfig {
     pub enabled: bool,
     pub listen: String,
     pub path: String,
-    /// Public URL to advertise in hello records (e.g. "wss://relay.example.com/tarnet").
+    /// Public URL to advertise in hello records. An origin-only URL uses
+    /// `path`; an explicit URL path is kept for reverse-proxy rewrites.
     /// Without this, WS accepts incoming connections but is not advertised.
     pub public_url: Option<String>,
 }
@@ -142,6 +143,20 @@ impl Default for WsConfig {
             path: "/tarnet".into(),
             public_url: None,
         }
+    }
+}
+
+/// An origin-only public URL uses the listener path. Keep an explicit path:
+/// a reverse proxy may expose a different path from the local listener.
+fn advertised_ws_url(url: String, path: &str) -> String {
+    let authority_and_path = url.strip_prefix("ws://").or_else(|| url.strip_prefix("wss://"));
+    let origin_only = authority_and_path.is_some_and(|rest| {
+        !rest.is_empty() && rest.find('/').is_none_or(|i| rest[i..].bytes().all(|b| b == b'/'))
+    });
+    if origin_only {
+        format!("{}{path}", url.trim_end_matches('/'))
+    } else {
+        url
     }
 }
 
@@ -350,7 +365,8 @@ pub fn resolve(
     let ws_enabled = cli.ws_enabled.unwrap_or(config.transport.ws.enabled);
     let ws_listen = cli.ws_listen.unwrap_or(config.transport.ws.listen);
     let ws_path = cli.ws_path.unwrap_or(config.transport.ws.path);
-    let ws_public_url = cli.ws_public_url.or(config.transport.ws.public_url);
+    let ws_public_url = cli.ws_public_url.or(config.transport.ws.public_url)
+        .map(|url| advertised_ws_url(url, &ws_path));
 
     let max_inbound = cli.max_inbound.unwrap_or(config.core.max_inbound);
     let max_outbound = cli.max_outbound.unwrap_or(config.core.max_outbound);
@@ -479,6 +495,32 @@ pub async fn load_firewall(node: &tarnet::node::Node, path: &Path) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ws_public_origin_uses_listener_path() {
+        let path = Path::new("/tmp");
+        for url in ["wss://relay.example", "wss://relay.example/"] {
+            let config: Config = toml::from_str(&format!(
+                "[transport.ws]\npath = '/tarnet'\npublic_url = '{url}'"
+            )).unwrap();
+            assert_eq!(
+                resolve(path, path, config, CliOverrides::default()).ws_public_url.as_deref(),
+                Some("wss://relay.example/tarnet"),
+            );
+        }
+    }
+
+    #[test]
+    fn ws_public_explicit_path_is_preserved() {
+        let path = Path::new("/tmp");
+        let config: Config = toml::from_str(
+            "[transport.ws]\npath = '/tarnet'\npublic_url = 'wss://relay.example/proxy-path'"
+        ).unwrap();
+        assert_eq!(
+            resolve(path, path, config, CliOverrides::default()).ws_public_url.as_deref(),
+            Some("wss://relay.example/proxy-path"),
+        );
+    }
 
     #[test]
     fn identity_defaults_are_optional_and_reject_untrusted_algorithms() {

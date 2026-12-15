@@ -152,7 +152,13 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let (icon, style, text) = if app.message.is_empty() {
+    let (icon, style, text) = if let Some(save) = &app.identity_save {
+        let text = match &save.form.editing {
+            None => format!("Generating keys for '{}'…", save.form.name),
+            Some((name, ..)) => format!("Updating '{name}'…"),
+        };
+        ("…", fg(WARN), text)
+    } else if app.message.is_empty() {
         ("·", faint(), "Ready".to_string())
     } else if is_bad(&app.message) {
         ("✗", fg(BAD), app.message.clone())
@@ -173,10 +179,13 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     let contextual: &[(&str, &str)] = match app.tab {
         NODE => &[("↑↓", "select peer")],
         IDENTITIES => {
-            let mut hints = vec![("n", "new identity")];
+            let mut hints = Vec::new();
+            if app.identity_save.is_none() {
+                hints.push(("n", "new identity"));
+            }
             if let Some(identity) = app.identities.get(app.selected) {
                 hints.push(("enter", "use as TNS zone"));
-                if identity.scheme != IdentityScheme::Throwaway {
+                if app.identity_save.is_none() && identity.scheme != IdentityScheme::Throwaway {
                     hints.push(("e", "edit privacy"));
                 }
                 if identity.name != "default" {
