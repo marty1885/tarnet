@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -48,6 +49,17 @@ impl WebRtcTransport {
     }
 }
 
+impl Drop for WebRtcTransport {
+    fn drop(&mut self) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let pc = self._pc.clone();
+            runtime.spawn(async move {
+                let _ = pc.close().await;
+            });
+        }
+    }
+}
+
 #[async_trait]
 impl Transport for WebRtcTransport {
     async fn send(&self, data: &[u8]) -> Result<()> {
@@ -92,7 +104,14 @@ impl Transport for WebRtcTransport {
 }
 
 type Pending =
-    Arc<Mutex<HashMap<PeerId, (Arc<RTCPeerConnection>, oneshot::Sender<WebRtcTransport>)>>>;
+    Arc<Mutex<HashMap<u64, (Arc<RTCPeerConnection>, oneshot::Sender<WebRtcTransport>)>>>;
+
+/// Identifies one connection attempt even when both peers send offers at once.
+pub struct WebRtcAttempt {
+    id: u64,
+    peer_id: PeerId,
+    pc: Arc<RTCPeerConnection>,
+}
 
 /// Manages pending WebRTC connection establishments.
 pub struct WebRtcConnector {
@@ -100,8 +119,10 @@ pub struct WebRtcConnector {
     config: RTCConfiguration,
     stun_servers: Vec<String>,
     udp_path_usable: OnceCell<bool>,
-    /// Pending connections: peer_id → (RTCPeerConnection, completion sender)
+    /// Pending connections keyed by attempt, since a peer may have both an
+    /// incoming and an outgoing offer in progress simultaneously.
     pending: Pending,
+    next_attempt: AtomicU64,
 }
 
 impl WebRtcConnector {
@@ -152,6 +173,7 @@ impl WebRtcConnector {
             stun_servers,
             udp_path_usable: OnceCell::new(),
             pending: Arc::new(Mutex::new(HashMap::new())),
+            next_attempt: AtomicU64::new(0),
         })
     }
 
@@ -273,10 +295,10 @@ impl WebRtcConnector {
     }
 
     /// Bridge data channel messages to an mpsc, and when the channel opens
-    /// resolve the pending entry for `peer_id` with a `WebRtcTransport`.
+    /// resolve the pending entry for this attempt with a `WebRtcTransport`.
     fn wire_channel(
         pending: Pending,
-        peer_id: PeerId,
+        attempt_id: u64,
         pc: Arc<RTCPeerConnection>,
         dc: Arc<RTCDataChannel>,
     ) {
@@ -288,15 +310,22 @@ impl WebRtcConnector {
             })
         }));
 
-        let dc_for_open = dc.clone();
+        let dc_for_open = Arc::downgrade(&dc);
+        let pc_for_open = Arc::downgrade(&pc);
         dc.on_open(Box::new(move || {
             let pending = pending.clone();
-            let pc = pc.clone();
             let dc_for_open = dc_for_open.clone();
+            let pc_for_open = pc_for_open.clone();
             Box::pin(async move {
+                let (Some(dc), Some(pc)) = (dc_for_open.upgrade(), pc_for_open.upgrade()) else {
+                    return;
+                };
                 let mut p = pending.lock().await;
-                if let Some((_, tx)) = p.remove(&peer_id) {
-                    let transport = WebRtcTransport::new(dc_for_open, msg_rx, pc);
+                if p.get(&attempt_id)
+                    .is_some_and(|(current, _)| Arc::ptr_eq(current, &pc))
+                {
+                    let (_, tx) = p.remove(&attempt_id).expect("matching pending connection");
+                    let transport = WebRtcTransport::new(dc, msg_rx, pc);
                     let _ = tx.send(transport);
                 }
             })
@@ -309,8 +338,9 @@ impl WebRtcConnector {
     pub async fn initiate(
         &self,
         peer_id: PeerId,
-    ) -> Result<(String, oneshot::Receiver<WebRtcTransport>)> {
+    ) -> Result<(String, oneshot::Receiver<WebRtcTransport>, WebRtcAttempt)> {
         let pc = self.new_pc().await?;
+        let id = self.next_attempt.fetch_add(1, Ordering::Relaxed);
 
         // Create a reliable, ordered data channel
         let dc = pc
@@ -325,7 +355,7 @@ impl WebRtcConnector {
             .map_err(|e| Error::Protocol(format!("WebRTC create_data_channel: {}", e)))?;
 
         let (tx, rx) = oneshot::channel();
-        Self::wire_channel(self.pending.clone(), peer_id, pc.clone(), dc);
+        Self::wire_channel(self.pending.clone(), id, pc.clone(), dc);
 
         // Generate offer
         let offer = pc
@@ -337,9 +367,10 @@ impl WebRtcConnector {
             .map_err(|e| Error::Protocol(format!("WebRTC set_local_description: {}", e)))?;
 
         let sdp = Self::gathered_sdp(&pc).await?;
-        self.pending.lock().await.insert(peer_id, (pc, tx));
+        let attempt = WebRtcAttempt { id, peer_id, pc: pc.clone() };
+        self.pending.lock().await.insert(id, (pc, tx));
 
-        Ok((sdp, rx))
+        Ok((sdp, rx, attempt))
     }
 
     /// Handle an incoming SDP offer from a remote peer.
@@ -349,19 +380,22 @@ impl WebRtcConnector {
         &self,
         peer_id: PeerId,
         sdp_offer: &str,
-    ) -> Result<(String, oneshot::Receiver<WebRtcTransport>)> {
+    ) -> Result<(String, oneshot::Receiver<WebRtcTransport>, WebRtcAttempt)> {
         let pc = self.new_pc().await?;
+        let id = self.next_attempt.fetch_add(1, Ordering::Relaxed);
 
         let (tx, rx) = oneshot::channel();
 
         // Handle incoming data channel (responder side)
         let pending = self.pending.clone();
-        let pc_clone = pc.clone();
+        let pc_clone = Arc::downgrade(&pc);
         pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
             let pending = pending.clone();
             let pc_clone = pc_clone.clone();
             Box::pin(async move {
-                Self::wire_channel(pending, peer_id, pc_clone, dc);
+                if let Some(pc) = pc_clone.upgrade() {
+                    Self::wire_channel(pending, id, pc, dc);
+                }
             })
         }));
 
@@ -381,25 +415,41 @@ impl WebRtcConnector {
             .map_err(|e| Error::Protocol(format!("WebRTC set_local_description: {}", e)))?;
 
         let sdp = Self::gathered_sdp(&pc).await?;
-        self.pending.lock().await.insert(peer_id, (pc, tx));
+        let attempt = WebRtcAttempt { id, peer_id, pc: pc.clone() };
+        self.pending.lock().await.insert(id, (pc, tx));
 
-        Ok((sdp, rx))
+        Ok((sdp, rx, attempt))
     }
 
     /// Drop and close a pending connection that will not complete.
-    pub async fn cancel(&self, peer_id: PeerId) {
-        let entry = self.pending.lock().await.remove(&peer_id);
+    pub async fn cancel(&self, attempt: &WebRtcAttempt) {
+        let entry = {
+            let mut pending = self.pending.lock().await;
+            if pending.get(&attempt.id)
+                .is_some_and(|(pc, _)| Arc::ptr_eq(pc, &attempt.pc))
+            {
+                pending.remove(&attempt.id)
+            } else {
+                None
+            }
+        };
         if let Some((pc, _)) = entry {
             let _ = pc.close().await;
         }
     }
 
     /// Handle an incoming SDP answer for a pending outbound connection.
-    pub async fn handle_answer(&self, peer_id: PeerId, sdp_answer: &str) -> Result<()> {
-        let pending = self.pending.lock().await;
-        let (pc, _) = pending.get(&peer_id).ok_or_else(|| {
-            Error::Protocol(format!("no pending WebRTC connection to {:?}", peer_id))
-        })?;
+    pub async fn handle_answer(&self, attempt: &WebRtcAttempt, sdp_answer: &str) -> Result<()> {
+        let pc = {
+            let pending = self.pending.lock().await;
+            pending
+                .get(&attempt.id)
+                .filter(|(pc, _)| Arc::ptr_eq(pc, &attempt.pc))
+                .map(|(pc, _)| pc.clone())
+                .ok_or_else(|| {
+                    Error::Protocol(format!("no pending WebRTC connection to {:?}", attempt.peer_id))
+                })?
+        };
 
         let answer = RTCSessionDescription::answer(sdp_answer.to_string())
             .map_err(|e| Error::Protocol(format!("WebRTC parse answer: {}", e)))?;
@@ -412,8 +462,49 @@ impl WebRtcConnector {
 }
 
 #[cfg(test)]
-mod udp_path_tests {
+mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn channel_callbacks_do_not_retain_their_channel_or_connection() {
+        let connector = WebRtcConnector::new(Vec::new()).unwrap();
+        let pc = connector.new_pc().await.unwrap();
+        let dc = pc.create_data_channel("test", None).await.unwrap();
+        let pc_refs = Arc::strong_count(&pc);
+        let dc_refs = Arc::strong_count(&dc);
+
+        WebRtcConnector::wire_channel(
+            connector.pending.clone(),
+            0,
+            pc.clone(),
+            dc.clone(),
+        );
+        assert_eq!(Arc::strong_count(&pc), pc_refs);
+        assert_eq!(Arc::strong_count(&dc), dc_refs);
+
+        pc.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn simultaneous_attempts_to_one_peer_remain_independent() {
+        let connector = WebRtcConnector::new(Vec::new()).unwrap();
+        let peer_id = PeerId([1; 64]);
+        let old = connector.new_pc().await.unwrap();
+        let current = connector.new_pc().await.unwrap();
+        let old_attempt = WebRtcAttempt { id: 0, peer_id, pc: old.clone() };
+        let current_attempt = WebRtcAttempt { id: 1, peer_id, pc: current.clone() };
+        let (old_tx, _old_rx) = oneshot::channel();
+        let (current_tx, _current_rx) = oneshot::channel();
+        let mut pending = connector.pending.lock().await;
+        pending.insert(0, (old.clone(), old_tx));
+        pending.insert(1, (current, current_tx));
+        drop(pending);
+
+        connector.cancel(&old_attempt).await;
+        assert!(connector.pending.lock().await.contains_key(&1));
+        connector.cancel(&current_attempt).await;
+        assert!(connector.pending.lock().await.is_empty());
+    }
 
     #[tokio::test]
     async fn detects_destination_pinned_stun_replies() {

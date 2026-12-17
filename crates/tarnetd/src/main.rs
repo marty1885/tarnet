@@ -473,20 +473,23 @@ async fn daemon() {
                             by_scope.entry(scope).or_default().push(addr);
                         }
                         for (scope, addrs) in by_scope {
-                            if scope == 0 && !peer_prefix.is_empty()
-                                && mdns_node.connected_peers().await.iter()
-                                    .any(|p| p.to_string().starts_with(&peer_prefix))
-                            {
-                                continue;
+                            // A Bluetooth or WebRTC link does not replace the
+                            // LAN TCP link advertised by mDNS.
+                            let mut missing = Vec::new();
+                            for addr in addrs {
+                                if !mdns_node.has_tcp_peer_addr(&peer_prefix, addr).await {
+                                    missing.push(addr);
+                                }
                             }
+                            if missing.is_empty() { continue; }
                             // A separate queue per IPv6 interface lets a wired link
                             // be discovered alongside existing links to the peer.
                             let key = if peer_prefix.is_empty() {
-                                addrs[0].to_string()
+                                missing[0].to_string()
                             } else {
                                 format!("{peer_prefix}%{scope}")
                             };
-                            if !dials.offer(&key, &addrs) {
+                            if !dials.offer(&key, &missing) {
                                 continue;
                             }
                             let peer_prefix = peer_prefix.clone();

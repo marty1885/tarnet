@@ -133,7 +133,7 @@ impl Node {
             .await
             .map_err(|_| Error::Protocol("tunnel setup cancelled".into()))?;
 
-        let (sdp_offer, transport_rx) = connector.initiate(peer_id).await?;
+        let (sdp_offer, transport_rx, attempt) = connector.initiate(peer_id).await?;
         let session: u64 = rand::random();
         let (answer_tx, mut answer_rx) = oneshot::channel();
         self.webrtc_signal
@@ -147,7 +147,7 @@ impl Node {
             .await
         {
             self.webrtc_signal.awaiting.lock().await.remove(&(peer_id, session));
-            connector.cancel(peer_id).await;
+            connector.cancel(&attempt).await;
             return Err(e);
         }
 
@@ -171,15 +171,15 @@ impl Node {
             node.webrtc_signal.awaiting.lock().await.remove(&(peer_id, session));
             let Some(sdp) = answer else {
                 log::debug!("WebRTC offer to {:?} went unanswered", peer_id);
-                connector.cancel(peer_id).await;
+                connector.cancel(&attempt).await;
                 return;
             };
-            if let Err(e) = connector.handle_answer(peer_id, &sdp).await {
+            if let Err(e) = connector.handle_answer(&attempt, &sdp).await {
                 log::warn!("WebRTC handle_answer failed: {}", e);
-                connector.cancel(peer_id).await;
+                connector.cancel(&attempt).await;
                 return;
             }
-            node.finish_webrtc_link(&connector, peer_id, transport_rx, true).await;
+            node.finish_webrtc_link(&connector, peer_id, transport_rx, &attempt, true).await;
         });
         Ok(())
     }
@@ -237,7 +237,7 @@ impl Node {
                 };
                 let offer = sdp.to_string();
                 tokio::spawn(async move {
-                    let (answer, transport_rx) = match connector.handle_offer(remote, &offer).await {
+                    let (answer, transport_rx, attempt) = match connector.handle_offer(remote, &offer).await {
                         Ok(v) => v,
                         Err(e) => {
                             log::warn!("WebRTC handle_offer failed: {}", e);
@@ -253,7 +253,7 @@ impl Node {
                     let _ = node
                         .send_tunnel_payload(&remote, crate::tunnel::PAYLOAD_SIGNAL, &msg)
                         .await;
-                    node.finish_webrtc_link(&connector, remote, transport_rx, false).await;
+                    node.finish_webrtc_link(&connector, remote, transport_rx, &attempt, false).await;
                 });
             }
             _ => log::debug!("WebRTC signaling: unknown tag {} from {:?}", tag, remote),
@@ -266,6 +266,7 @@ impl Node {
         connector: &WebRtcConnector,
         peer_id: PeerId,
         transport_rx: oneshot::Receiver<crate::transport::webrtc::WebRtcTransport>,
+        attempt: &crate::transport::webrtc::WebRtcAttempt,
         initiator: bool,
     ) {
         let role = if initiator { "initiator" } else { "responder" };
@@ -273,7 +274,7 @@ impl Node {
             Ok(Ok(t)) => t,
             _ => {
                 log::debug!("WebRTC data channel with {:?} never opened ({role})", peer_id);
-                connector.cancel(peer_id).await;
+                connector.cancel(attempt).await;
                 return;
             }
         };

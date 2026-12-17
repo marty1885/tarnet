@@ -1577,8 +1577,8 @@ impl Node {
             });
         }
 
-        // WebRTC auto-upgrade: periodically try to establish direct WebRTC
-        // links to peers we can only reach via relay (cost > 1).
+        // WebRTC auto-upgrade: periodically try to establish fast direct
+        // links to peers reached through relays or only linked by BLE.
         if let Some(connector) = &self.webrtc_connector {
             if connector.udp_path_usable().await {
                 let node = self.clone();
@@ -1692,7 +1692,7 @@ impl Node {
         self.proactive_room(links.iter().count(), links.outbound_count())
     }
 
-    /// Attempt WebRTC upgrades to peers reachable only via relay.
+    /// Attempt WebRTC upgrades to peers without a fast direct link.
     async fn try_webrtc_upgrades(&self, backoff: &mut ConnectBackoff) {
         // A node with a link floor reaches it in `try_fill_outbound_links`,
         // one peer at a time, so that two passes don't overshoot it together.
@@ -1704,23 +1704,19 @@ impl Node {
             return;
         }
 
-        // Collect peers with cost > 1 (relay-only)
+        // Include peers whose only direct link is slow (for example BLE).
+        // Their best route may already go through a relay, but that direct
+        // link must not suppress a faster WebRTC attempt.
         let candidates: Vec<PeerId> = {
             let table = self.routing_table.lock().await;
+            let links = self.links.lock().await;
             table
                 .all_destinations()
-                .filter(|(_, route)| route.cost > 1)
+                .filter(|(pid, route)| route.cost > 1
+                    && links.get(pid).map_or(true, |link| link.is_slow()))
                 .map(|(pid, _)| *pid)
                 .collect()
         };
-
-        // Filter out peers we already have direct links to
-        let links = self.links.lock().await;
-        let candidates: Vec<PeerId> = candidates
-            .into_iter()
-            .filter(|pid| !links.contains_key(pid))
-            .collect();
-        drop(links);
         backoff.retain(&candidates);
         let now = Instant::now();
         let due: Vec<PeerId> = candidates.into_iter().filter(|p| backoff.ready(p, now)).collect();
@@ -3197,6 +3193,23 @@ impl Node {
             link.remote_peer().to_string().starts_with(peer_prefix)
                 && matches!(link.tcp_peer_addr(), Some(std::net::SocketAddr::V6(addr))
                     if addr.ip() == endpoint.ip() && addr.scope_id() == endpoint.scope_id())
+        })
+    }
+
+    /// Whether an authenticated TCP link already reaches this discovered IP.
+    /// An inbound TCP link has an ephemeral source port, so ignore the port.
+    pub async fn has_tcp_peer_addr(&self, peer_prefix: &str, endpoint: std::net::SocketAddr) -> bool {
+        if peer_prefix.is_empty() { return false; }
+        self.links.lock().await.all_links().iter().any(|link| {
+            link.remote_peer().to_string().starts_with(peer_prefix)
+                && link.tcp_peer_addr().is_some_and(|addr| match (addr, endpoint) {
+                    (std::net::SocketAddr::V6(a), std::net::SocketAddr::V6(b))
+                        if b.ip().is_unicast_link_local() =>
+                    {
+                        a.ip() == b.ip() && a.scope_id() == b.scope_id()
+                    }
+                    (a, b) => a.ip() == b.ip(),
+                })
         })
     }
 

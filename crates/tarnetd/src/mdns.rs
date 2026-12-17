@@ -78,7 +78,23 @@ pub fn start(
     let our_instance = instance_name.clone();
 
     std::thread::spawn(move || {
-        while let Ok(event) = receiver.recv() {
+        let mut resolved = std::collections::HashMap::<String, (String, Vec<SocketAddr>)>::new();
+        let retry_every = std::time::Duration::from_secs(30);
+        let mut retry_at = std::time::Instant::now() + retry_every;
+        loop {
+            let event = match receiver.recv_deadline(retry_at) {
+                Ok(event) => event,
+                Err(_) if !receiver.is_disconnected() => {
+                    // Reoffer cached addresses so a LAN link that fell back
+                    // to Bluetooth can recover without another mDNS answer.
+                    for (prefix, addrs) in resolved.values() {
+                        if tx.send((prefix.clone(), addrs.clone())).is_err() { return; }
+                    }
+                    retry_at = std::time::Instant::now() + retry_every;
+                    continue;
+                }
+                Err(_) => return,
+            };
             match event {
                 ServiceEvent::ServiceResolved(info) => {
                     let name = info.get_fullname();
@@ -116,13 +132,15 @@ pub fn start(
                                 candidates.len(),
                                 addrs.len()
                             );
-                            let _ = tx.send((peer_prefix, candidates));
+                            resolved.insert(name.to_string(), (peer_prefix.clone(), candidates.clone()));
+                            if tx.send((peer_prefix, candidates)).is_err() { return; }
                         }
                         None => {
                             log::debug!("mDNS: {} has no usable address yet ({:?})", name, addrs)
                         }
                     }
                 }
+                ServiceEvent::ServiceRemoved(_, name) => { resolved.remove(&name); }
                 _ => {}
             }
         }
