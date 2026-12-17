@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use rand::Rng;
 
-use crate::wire;
+use tarnet_api::types::PortId;
 
 use crate::wire::MAX_SELECTIVE_ACKS;
 
@@ -61,7 +61,7 @@ const CHANNEL_DEATH_RETRIES: u32 = 24;
 ///   - reliable ordered:   reliable,  ordered   — ACKs + retransmit + reorder buffer
 pub struct Channel {
     pub channel_id: u32,
-    pub port: [u8; 32],
+    pub port: PortId,
     pub reliable: bool,
     pub ordered: bool,
     state: ChannelState,
@@ -290,12 +290,12 @@ impl ChannelState {
 
 impl Channel {
     /// Create a new channel with independent reliable/ordered flags.
-    pub fn new(channel_id: u32, port: [u8; 32], reliable: bool, ordered: bool) -> Self {
+    pub fn new(channel_id: u32, port: PortId, reliable: bool, ordered: bool) -> Self {
         Self::with_window(channel_id, port, reliable, ordered, DEFAULT_WINDOW_SIZE)
     }
 
     /// Create a channel with a custom send window size.
-    pub fn with_window(channel_id: u32, port: [u8; 32], reliable: bool, ordered: bool, window: u32) -> Self {
+    pub fn with_window(channel_id: u32, port: PortId, reliable: bool, ordered: bool, window: u32) -> Self {
         let state = match (reliable, ordered) {
             (false, false) => ChannelState::RawDatagram,
             (false, true) => ChannelState::SequencedDatagram(SequencedState::new()),
@@ -352,7 +352,7 @@ impl Channel {
 
     /// Create a channel from a port name string.
     pub fn from_port_name(channel_id: u32, port_name: &str, reliable: bool, ordered: bool) -> Self {
-        let port = wire::hash_port_name(port_name);
+        let port = PortId::named(port_name);
         Self::new(channel_id, port, reliable, ordered)
     }
 
@@ -783,8 +783,8 @@ mod reliability_tests {
 
     #[test]
     fn lost_data_and_ack_recover_without_duplicate_delivery() {
-        let mut sender = Channel::new(0, [0; 32], true, true);
-        let mut receiver = Channel::new(0, [0; 32], true, true);
+        let mut sender = Channel::new(0, PortId::from_wire([0; 64]), true, true);
+        let mut receiver = Channel::new(0, PortId::from_wire([0; 64]), true, true);
         let first = sender.prepare_send(b"first".to_vec()).remove(0);
         let second = sender.prepare_send(b"second".to_vec()).remove(0);
         assert!(receiver.receive_data(second.0, second.1.clone()).is_empty());
@@ -804,7 +804,7 @@ mod reliability_tests {
 
     #[test]
     fn future_ack_cannot_discard_pending_data() {
-        let mut channel = Channel::new(0, [0; 32], true, true);
+        let mut channel = Channel::new(0, PortId::from_wire([0; 64]), true, true);
         channel.prepare_send(vec![1]);
         assert!(channel.process_ack(100, &[0]).is_empty());
         assert_eq!(channel.pending_retransmit().len(), 1);
@@ -814,7 +814,7 @@ mod reliability_tests {
 
     #[test]
     fn lossy_live_channel_is_not_declared_dead_on_time_alone() {
-        let mut channel = Channel::new(0, [0; 32], true, true);
+        let mut channel = Channel::new(0, PortId::from_wire([0; 64]), true, true);
         channel.prepare_send(vec![1]);
         let state = channel.state.reliable_state_mut().unwrap();
         state.last_ack_at -= Duration::from_secs(120);
@@ -830,7 +830,7 @@ mod reliability_tests {
 
     #[test]
     fn backoff_is_capped() {
-        let mut channel = Channel::new(0, [0; 32], true, true);
+        let mut channel = Channel::new(0, PortId::from_wire([0; 64]), true, true);
         let (seq, _) = channel.prepare_send(vec![1]).remove(0);
         for _ in 0..10 {
             let state = channel.state.reliable_state_mut().unwrap();
@@ -844,7 +844,7 @@ mod reliability_tests {
 
     #[test]
     fn idle_channel_gets_a_fresh_ack_deadline() {
-        let mut channel = Channel::new(0, [0; 32], true, true);
+        let mut channel = Channel::new(0, PortId::from_wire([0; 64]), true, true);
         let state = channel.state.reliable_state_mut().unwrap();
         state.last_ack_at -= Duration::from_secs(120);
         state.created_at = state.last_ack_at;
@@ -854,7 +854,7 @@ mod reliability_tests {
 
     #[test]
     fn retransmission_preserves_sequence_and_payload() {
-        let mut channel = Channel::new(0, [0; 32], true, true);
+        let mut channel = Channel::new(0, PortId::from_wire([0; 64]), true, true);
         let packet = channel.prepare_send(vec![7, 8]).remove(0);
         *channel
             .state
@@ -869,7 +869,7 @@ mod reliability_tests {
 
     #[test]
     fn retrying_a_batch_does_not_postpone_other_due_packets() {
-        let mut channel = Channel::new(0, [0; 32], true, true);
+        let mut channel = Channel::new(0, PortId::from_wire([0; 64]), true, true);
         for _ in 0..32 {
             channel.prepare_send(vec![1]);
         }
@@ -908,7 +908,7 @@ mod reliability_tests {
 
     #[test]
     fn ack_progress_clears_backoff_on_outstanding_packets() {
-        let mut channel = Channel::new(0, [0; 32], true, true);
+        let mut channel = Channel::new(0, PortId::from_wire([0; 64]), true, true);
         let first = channel.prepare_send(vec![1]).remove(0);
         let _second = channel.prepare_send(vec![2]).remove(0);
         // Both time out twice: backoff grows.
@@ -942,7 +942,7 @@ mod reliability_tests {
     /// never yield a sample, and the timeout would never adapt.
     #[test]
     fn a_slow_path_stops_spurious_retransmits_after_one_timeout() {
-        let mut channel = Channel::new(0, [0; 32], true, true);
+        let mut channel = Channel::new(0, PortId::from_wire([0; 64]), true, true);
         let slow = Duration::from_millis(INITIAL_RTO_MS + 500);
         // First packet: the ACK takes longer than the initial timeout.
         let p1 = channel.prepare_send(vec![1]).remove(0);
@@ -965,7 +965,7 @@ mod reliability_tests {
     /// copy that arrived, and the backed-off floor goes.
     #[test]
     fn an_echoed_timestamp_times_a_retransmitted_packet() {
-        let mut channel = Channel::new(0, [0; 32], true, true);
+        let mut channel = Channel::new(0, PortId::from_wire([0; 64]), true, true);
         let p = channel.prepare_send(vec![1]).remove(0);
         for _ in 0..3 {
             age_all(&mut channel, Duration::from_secs(10));
@@ -1001,8 +1001,8 @@ mod reliability_tests {
     #[test]
     fn selective_acks_cannot_run_past_a_receive_window_hole() {
         for ordered in [false, true] {
-            let mut sender = Channel::new(0, [0; 32], true, ordered);
-            let mut receiver = Channel::new(0, [0; 32], true, ordered);
+            let mut sender = Channel::new(0, PortId::from_wire([0; 64]), true, ordered);
+            let mut receiver = Channel::new(0, PortId::from_wire([0; 64]), true, ordered);
             // Also exercise sequence wrap, with an otherwise fresh channel.
             let start = u32::MAX - 5;
             let state = sender.state.reliable_state_mut().unwrap();
@@ -1035,8 +1035,8 @@ mod reliability_tests {
     #[test]
     fn interactive_acks_do_not_inflate_the_window() {
         for ordered in [false, true] {
-            let mut sender = Channel::new(0, [0; 32], true, ordered);
-            let mut receiver = Channel::new(0, [0; 32], true, ordered);
+            let mut sender = Channel::new(0, PortId::from_wire([0; 64]), true, ordered);
+            let mut receiver = Channel::new(0, PortId::from_wire([0; 64]), true, ordered);
             for _ in 0..4096 {
                 let (seq, data) = sender.prepare_send(vec![0; 10]).remove(0);
                 receiver.receive_data(seq, data);
@@ -1050,8 +1050,8 @@ mod reliability_tests {
 
     #[test]
     fn bulk_window_grows_with_individual_acks() {
-        let mut sender = Channel::new(0, [0; 32], true, true);
-        let mut receiver = Channel::new(0, [0; 32], true, true);
+        let mut sender = Channel::new(0, PortId::from_wire([0; 64]), true, true);
+        let mut receiver = Channel::new(0, PortId::from_wire([0; 64]), true, true);
         for _ in 0..8 {
             let before = cwnd(&sender);
             for (seq, data) in fill(&mut sender) {
@@ -1065,8 +1065,8 @@ mod reliability_tests {
 
     #[test]
     fn congestion_window_starts_small_and_grows_with_acks() {
-        let mut sender = Channel::new(0, [0; 32], true, true);
-        let mut receiver = Channel::new(0, [0; 32], true, true);
+        let mut sender = Channel::new(0, PortId::from_wire([0; 64]), true, true);
+        let mut receiver = Channel::new(0, PortId::from_wire([0; 64]), true, true);
         let first = fill(&mut sender);
         assert_eq!(first.len(), INITIAL_CWND as usize);
         for (seq, data) in first {
@@ -1099,8 +1099,8 @@ mod reliability_tests {
     #[test]
     fn full_window_survives_a_delayed_first_packet() {
         for ordered in [false, true] {
-            let mut sender = Channel::new(0, [0; 32], true, ordered);
-            let mut receiver = Channel::new(0, [0; 32], true, ordered);
+            let mut sender = Channel::new(0, PortId::from_wire([0; 64]), true, ordered);
+            let mut receiver = Channel::new(0, PortId::from_wire([0; 64]), true, ordered);
             // Warm up through slow start using real acknowledgements.
             while cwnd(&sender) < DEFAULT_WINDOW_SIZE as f64 {
                 for (seq, data) in fill(&mut sender) {
@@ -1130,8 +1130,8 @@ mod reliability_tests {
 
     #[test]
     fn congestion_window_halves_once_per_loss_event() {
-        let mut sender = Channel::new(0, [0; 32], true, true);
-        let mut receiver = Channel::new(0, [0; 32], true, true);
+        let mut sender = Channel::new(0, PortId::from_wire([0; 64]), true, true);
+        let mut receiver = Channel::new(0, PortId::from_wire([0; 64]), true, true);
         // Open the window to 16.
         for _ in 0..2 {
             for (seq, data) in fill(&mut sender) {
@@ -1163,7 +1163,7 @@ mod reliability_tests {
 
     #[test]
     fn timeouts_cover_airtime_of_queued_packets() {
-        let mut c = Channel::new(0, [0; 32], true, true);
+        let mut c = Channel::new(0, PortId::from_wire([0; 64]), true, true);
         c.set_path_airtime(Duration::from_millis(400));
         let sent = fill(&mut c);
         assert_eq!(sent.len(), 4);
@@ -1177,8 +1177,8 @@ mod reliability_tests {
 
     #[test]
     fn selective_ack_hole_is_fast_retransmitted() {
-        let mut sender = Channel::new(0, [0; 32], true, true);
-        let mut receiver = Channel::new(0, [0; 32], true, true);
+        let mut sender = Channel::new(0, PortId::from_wire([0; 64]), true, true);
+        let mut receiver = Channel::new(0, PortId::from_wire([0; 64]), true, true);
         let lost = sender.prepare_send(b"lost".to_vec()).remove(0);
         let arrived = sender.prepare_send(b"arrived".to_vec()).remove(0);
         age_all(&mut sender, Duration::from_millis(FAST_RETRANSMIT_FLOOR_MS));
@@ -1194,7 +1194,7 @@ mod reliability_tests {
 
     #[test]
     fn rtt_samples_shrink_the_timeout_and_skip_retransmitted_packets() {
-        let mut channel = Channel::new(0, [0; 32], true, true);
+        let mut channel = Channel::new(0, PortId::from_wire([0; 64]), true, true);
         channel.prepare_send(vec![1]);
         channel.process_ack(1, &[]);
         let state = channel.state.reliable_state().unwrap();
@@ -1202,7 +1202,7 @@ mod reliability_tests {
         assert_eq!(state.base_rto_ms(), MIN_RTO_MS, "a fast local path hits the floor");
 
         // A retransmitted packet's ACK is ambiguous and gives no sample.
-        let mut channel = Channel::new(0, [0; 32], true, true);
+        let mut channel = Channel::new(0, PortId::from_wire([0; 64]), true, true);
         channel.prepare_send(vec![1]);
         age_all(&mut channel, Duration::from_secs(5));
         assert_eq!(channel.retransmit_due().len(), 1);
@@ -1215,8 +1215,8 @@ mod reliability_tests {
     #[test]
     fn heavy_random_loss_recovers_quickly() {
         let mut rng = rand::thread_rng();
-        let mut sender = Channel::new(0, [0; 32], true, true);
-        let mut receiver = Channel::new(0, [0; 32], true, true);
+        let mut sender = Channel::new(0, PortId::from_wire([0; 64]), true, true);
+        let mut receiver = Channel::new(0, PortId::from_wire([0; 64]), true, true);
         let mut delivered = Vec::new();
         let mut wire: Vec<(u32, Vec<u8>)> = Vec::new();
         for i in 0..20u8 {

@@ -1458,9 +1458,9 @@ mod tests {
             vhost_wire_port("blog", "80"),
             vhost_wire_port("blog", "80")
         );
-        // 64-char lowercase hex.
+        // 128-char lowercase hex.
         let p = vhost_wire_port("blog", "80");
-        assert_eq!(p.len(), 64);
+        assert_eq!(p.len(), 128);
         assert!(p.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
     }
 

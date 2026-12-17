@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::error::{ApiError, ApiResult};
-use crate::types::{ContentHandle, DhtId, PeerId, ServiceId};
+use crate::types::{ContentHandle, DhtId, PeerId, PortId, ServiceId};
 
 /// A single entry returned from a signed DHT get.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,30 +141,14 @@ pub enum TnsRecord {
     },
 }
 
-/// Context for the VHost wire-port derivation key.
-const VHOST_LABEL_CTX: &str = "tarnet vhost label v2";
-const VHOST_PORT_CTX: &str = "tarnet vhost port v2";
-
-/// Derive the opaque wire port for a VHost endpoint from its canonical label
-/// and the connector's supplied port.
+/// The port name a VHost endpoint listens on and connectors dial:
+/// [`PortId::vhost`] in hex. One-way, so it never shows a label or port.
 ///
-/// Two-stage MAC chain, each stage consuming exactly one variable-length input,
-/// so there is no concatenation boundary to alias: `("ab","c")` and `("a","bc")`
-/// derive distinct ports. Stage 1 derives a per-label key; stage 2 keys a hash
-/// of the supplied port. The result is a 64-char lowercase hex string used as
-/// the circuit demux port — it is one-way (a connection arriving on it cannot be
-/// reversed to label or port) and never surfaces to a human.
-///
-/// Both the connector (deriving where to dial) and the publisher (deciding which
-/// derived port to listen on) call this with the same `(canonical_label,
-/// supplied_port)` and arrive at the identical wire port. The apex is not
-/// special: it uses canonical label `"@"`.
+/// The connector (deriving where to dial) and the publisher (deciding where to
+/// listen) both call this with the same canonical label and supplied port. The
+/// apex isn't special: its canonical label is `"@"`.
 pub fn vhost_wire_port(canonical_label: &str, supplied_port: &str) -> String {
-    // A name, so `H` (`docs/spec/agility.md`, "The two roles"):
-    // `H("tarnet vhost port v2", H("tarnet vhost label v2", label) || port)`.
-    let label = crate::bundle::h(VHOST_LABEL_CTX, &[canonical_label.as_bytes()]);
-    let port = crate::bundle::h(VHOST_PORT_CTX, &[&label, supplied_port.as_bytes()]);
-    port.iter().map(|b| format!("{b:02x}")).collect()
+    PortId::vhost(canonical_label, supplied_port).to_string()
 }
 
 /// The result of a TNS name resolution.

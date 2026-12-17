@@ -2028,11 +2028,11 @@ fn client_auth_signed(
     port: &str,
     ext: &Ext,
 ) -> Vec<u8> {
-    let mut msg = b"tarnet client auth v4".to_vec();
+    let mut msg = b"tarnet client auth v5".to_vec();
     msg.extend_from_slice(binding);
     msg.extend_from_slice(target.as_bytes());
     msg.push(mode as u8);
-    msg.extend_from_slice(&crate::wire::hash_port_name(port));
+    msg.extend_from_slice(tarnet_api::types::PortId::named(port).as_bytes());
     ext.encode(&mut msg);
     msg
 }
@@ -2857,6 +2857,41 @@ mod tests {
             service.identity.static_kem(KemAlgo::Hqc256P521).kem_pubkey_bytes(),
             service.identity.clone().static_kem(KemAlgo::Hqc256P521).kem_pubkey_bytes()
         );
+    }
+
+    /// Releases before 512-bit port ids signed the port's 32-byte SHAKE256
+    /// hash. That proof is refused, under its own label or the new one, and
+    /// so is one whose port id is right in only one half.
+    #[test]
+    fn client_auth_with_an_old_or_half_right_port_is_refused() {
+        use crate::identity::{CertStore, Keypair};
+        use tarnet_api::{service::PortMode::ReliableOrdered, types::PortId};
+        let target = Keypair::generate_throwaway().identity.service_id();
+        let client = Keypair::generate_throwaway();
+        let old = tarnet_api::bundle::h("tarnet port v1", &[b"80"]).to_vec();
+        let new = PortId::named("80").as_bytes().to_vec();
+        let (mut sha3_only, mut blake_only) = (new.clone(), new.clone());
+        sha3_only[32..].fill(0);
+        blake_only[..32].fill(0);
+        for (label, port, fine) in [
+            (&b"tarnet client auth v4"[..], &old, false),
+            (b"tarnet client auth v5", &old, false),
+            (b"tarnet client auth v4", &new, false),
+            (b"tarnet client auth v5", &sha3_only, false),
+            (b"tarnet client auth v5", &blake_only, false),
+            (b"tarnet client auth v5", &new, true),
+        ] {
+            let msg = [label, &[1; 32], &target.as_bytes()[..], &[ReliableOrdered as u8], port, &[0]].concat();
+            let (bundle, sig) = (client.identity.signing.signing_pubkey_bytes(), client.sign(&msg));
+            let mut proof = Vec::new();
+            crate::codec::write_len(&mut proof, bundle.len());
+            proof.extend_from_slice(&bundle);
+            proof.push(0);
+            crate::codec::write_len(&mut proof, sig.len());
+            proof.extend_from_slice(&sig);
+            let got = verify_client_auth(&CertStore::new(), &proof, &[1; 32], &target, ReliableOrdered, "80");
+            assert_eq!(got.is_ok(), fine, "{}", String::from_utf8_lossy(label));
+        }
     }
 
     #[test]

@@ -190,6 +190,58 @@ impl<'de> Deserialize<'de> for ContentHandle {
     }
 }
 
+/// The id of a port (64 bytes): a commitment like a SID or PeerId, half
+/// SHA3-512 and half BLAKE-512 (`docs/spec/agility.md`, "The two roles"), so
+/// forging or colliding one takes breaking both families. Every port id comes
+/// from one of the constructors, each under its own label.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PortId([u8; Self::LEN]);
+
+impl PortId {
+    pub const LEN: usize = ID_LEN;
+
+    /// The id of a port name, as client authentication signs it.
+    pub fn named(name: &str) -> Self {
+        Self(crate::bundle::h64("tarnet port v2", &[name.as_bytes()]))
+    }
+
+    /// The port of a virtual host, from its canonical label ("@" for the
+    /// apex) and the port the connector asked for. The label is hashed first:
+    /// its digest has a fixed length, so `("ab", "c")` and `("a", "bc")`
+    /// can't meet.
+    pub fn vhost(canonical_label: &str, supplied_port: &str) -> Self {
+        let label = crate::bundle::h64("tarnet vhost label v3", &[canonical_label.as_bytes()]);
+        Self(crate::bundle::h64("tarnet vhost port v3", &[&label, supplied_port.as_bytes()]))
+    }
+
+    /// Where a node takes WebRTC signaling, from the secret in its hello.
+    pub fn webrtc_signaling(secret: &[u8; 16]) -> Self {
+        Self(crate::bundle::h64("tarnet webrtc signaling port v3", &[secret]))
+    }
+
+    /// A port id a peer sent, to be compared with our own.
+    pub fn from_wire(bytes: [u8; Self::LEN]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8; Self::LEN] {
+        &self.0
+    }
+}
+
+/// 128 lowercase hex characters.
+impl fmt::Display for PortId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
+}
+
+impl fmt::Debug for PortId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PortId({})", hex(&self.0[..8]))
+    }
+}
+
 /// Privacy level for an identity. Strictly local configuration — never transmitted on the wire
 /// or stored in DHT. Relay nodes cannot distinguish privacy levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -678,6 +730,35 @@ mod tests {
         // Different pubkey gives different ServiceId
         let other = ServiceId::from_signing_pubkey(&[0xCD; 32]);
         assert_ne!(sid, other);
+    }
+
+    /// Computed by a separate implementation of the spec (SHA3-512 and the
+    /// original BLAKE-512). A change here cuts nodes off from each other.
+    #[test]
+    fn port_ids_match_an_independent_implementation() {
+        let secret: [u8; 16] = std::array::from_fn(|i| i as u8);
+        let long = "x".repeat(300);
+        for (id, want) in [
+            (PortId::named("80"), "521181c2c4df3d016acba6ffd1323ded021628ad2b5afcc7126fe85affaeafd5c72dfefabaef118f8f672572a369e1f1c7d4bbaed7d2cfd72b31988b5787f2ad"),
+            (PortId::named(&long), "4f23594ec4ce73f32b2b78057f3f1f7ca2e617ead131d0cea8c3cbe9567a22f51c83e2ae34a0a4949ab45c701215a9951a0941c5bbee904380173c88aa4b9c46"),
+            (PortId::vhost("@", "22"), "4ab6a877e277bb3ef63d5ab5bdb793d1bdae28a14ab823093984f1312d4032eb53dc01090ee0789b8f4f3380f139ef6d6d33a74eab2b5bcf4d6a66f0e25e630c"),
+            (PortId::vhost("ssh", "22"), "3664fee28513f36e7959fa4bd48985e1efc4db97d76dd3b004863d2dac6423a48c94fe554674a46f004e78b70474bf93187d92a2d4f0e56c2b03ab268fcffa15"),
+            (PortId::webrtc_signaling(&secret), "75c9efe7e61b7950361e03faf1c2e0a0a42a6ea5d24ea6393f1bd41b2cc0ad59ad8aa03e130b1fd4083b62ea70bc3183c42d017a0acd0fe0bbe4fe4d9bd96f0c"),
+        ] {
+            assert_eq!(id.to_string(), want);
+            assert_eq!(PortId::from_wire(*id.as_bytes()), id);
+        }
+    }
+
+    /// Both halves must depend on the whole input, or one hash would stand
+    /// alone for what the other half misses.
+    #[test]
+    fn both_halves_of_a_port_id_cover_everything() {
+        let base = PortId::vhost("ab", "c");
+        for other in [PortId::vhost("a", "bc"), PortId::vhost("ab", "d"), PortId::vhost("b", "c"), PortId::vhost("ab", ""), PortId::named("c")] {
+            assert_ne!(base.0[..32], other.0[..32], "SHA3 half");
+            assert_ne!(base.0[32..], other.0[32..], "BLAKE half");
+        }
     }
 
     #[test]

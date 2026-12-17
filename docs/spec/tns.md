@@ -157,8 +157,8 @@ a 64-byte PeerId; every `len` below is big-endian.
 * **Service** (pools): `port` is the listener's port name, `weight` a
   round-robin weight, `meta` an opaque descriptor.
 * **VHost wire port.** A VHost record's connection port is
-  `hex(H("tarnet vhost port v2", H("tarnet vhost label v2", canonical_label)
-  || supplied_port)`, 64 lowercase hex characters, where `canonical_label`
+  `hex(H64("tarnet vhost port v3", H64("tarnet vhost label v3", canonical_label)
+  || supplied_port)`, 128 lowercase hex characters, where `canonical_label`
   is the label the record sits at (`"@"` for the apex).
 * **Publisher rules** (not part of the encoding): a published set is
   non-empty (a withdrawal is the empty tombstone) and has at most 65535

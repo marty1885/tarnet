@@ -2544,13 +2544,6 @@ impl CircuitDestroyMsg {
 }
 impl_to_wire!(CircuitDestroyMsg => MessageType::CircuitDestroy);
 
-/// Hash a port name string to a 32-byte port identifier.
-pub fn hash_port_name(name: &str) -> [u8; 32] {
-    // A name: every node computes it the same way without talking, so `H`
-    // (`docs/spec/agility.md`, "The two roles").
-    tarnet_api::bundle::h("tarnet port v1", &[name.as_bytes()])
-}
-
 #[cfg(test)]
 mod tests {
 
@@ -2961,15 +2954,6 @@ mod tests {
             ..ack.clone()
         };
         assert_eq!(StreamAckMsg::from_bytes(&more.to_bytes()).unwrap().selective_acks.len(), MAX_SELECTIVE_ACKS + 8);
-    }
-
-    #[test]
-    fn port_hash_deterministic() {
-        let h1 = hash_port_name("echo");
-        let h2 = hash_port_name("echo");
-        assert_eq!(h1, h2);
-        let h3 = hash_port_name("other");
-        assert_ne!(h1, h3);
     }
 
     #[test]

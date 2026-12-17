@@ -72,10 +72,11 @@ break, or for names under `H` the migration in [agility](agility.md),
 "512-bit identity rollout"):
 
 * Names every node computes alike under `H`: DHT ids, directory placement,
-  the bloom index, TNS locations and lanes, pool roots, port ids (including
-  vhost ports), route digests, content `chk` and keys, certificate ids
-  (stored in every node's certificate floors and revocations), and the
-  32-byte hash and 64-byte ID sizes.
+  the bloom index, TNS locations and lanes, pool roots, route digests,
+  content `chk` and keys, certificate ids (stored in every node's
+  certificate floors and revocations), and the 32-byte hash and 64-byte ID
+  sizes.
+* Port ids (including vhost ports) under `H64`.
 * The wire header (`version(u8) || type(u16) || length(u32)`; receivers
   accept at most 256 KiB, a cap a later release can raise without a format
   change) and message type ids; the 512-byte cell (only a new
@@ -855,8 +856,8 @@ RendezvousReady (relay cell 0x12)
   client_auth                                     (empty in v1)
 
 client_auth = len(u32) || bundle || ext || len(u32) || signature
-signed: "tarnet client auth v4" || binding(32) || target_sid(64) || mode(u8)
-        || hash_port_name(port)(32) || ext
+signed: "tarnet client auth v5" || binding(32) || target_sid(64) || mode(u8)
+        || port_id(64) || ext
 ```
 
 Both messages span several cells, which the loss-tolerant multi-cell
@@ -865,8 +866,8 @@ assembly makes affordable (see "Circuits").
 * **`binding`:** the destination waypoint's CREATED transcript on direct
   circuits, or the hash the rendezvous end-to-end key is derived from. A
   proof can't be replayed onto another circuit or presented to another host.
-* **Wire v13** signs `"tarnet client auth v4" || binding(32) || target_sid
-  || mode || H("tarnet port v1", port) || ext`; `ext` is the proof's own
+* **Today** it signs `"tarnet client auth v5" || binding(32) || target_sid
+  || mode || H64("tarnet port v2", port) || ext`; `ext` is the proof's own
   block, for signed fields authorization may need later. `binding` is the CREATED
   transcript digest or the rendezvous transcript digest, taken with the
   accepted hash for that exchange ([agility](agility.md), "Live exchanges").

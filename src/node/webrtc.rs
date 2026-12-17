@@ -1,8 +1,9 @@
 use super::*;
+use tarnet_api::types::PortId;
 
 // WebRTC signaling rides tunnel payloads of kind `PAYLOAD_SIGNAL`:
 //
-//   port(32) || tag(u8) || session(u64 BE) || sdp (UTF-8)
+//   port(64) || tag(u8) || session(u64 BE) || sdp (UTF-8)
 //
 // The initiator sends an OFFER carrying its whole SDP (every gathered ICE
 // candidate in it) and resends it, backing off, until an ANSWER for that
@@ -11,6 +12,8 @@ use super::*;
 // again. Every message is self-contained and idempotent: loss, duplication and
 // reordering need no reliable channel underneath. Unknown tags are ignored.
 
+/// Bytes in front of the SDP.
+const SIGNAL_HEADER: usize = PortId::LEN + 1 + 8;
 /// Offer: the initiator's SDP.
 const TAG_OFFER: u8 = 0x01;
 /// Answer: the responder's SDP for the offer with the same session.
@@ -35,29 +38,20 @@ pub(super) struct WebRtcSignaling {
     answered: Mutex<HashMap<(PeerId, u64), (Instant, Option<String>)>>,
 }
 
-fn signal_msg(port: &[u8; 32], tag: u8, session: u64, sdp: &str) -> Vec<u8> {
-    let mut msg = Vec::with_capacity(41 + sdp.len());
-    msg.extend_from_slice(port);
+fn signal_msg(port: &PortId, tag: u8, session: u64, sdp: &str) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(SIGNAL_HEADER + sdp.len());
+    msg.extend_from_slice(port.as_bytes());
     msg.push(tag);
     msg.extend_from_slice(&session.to_be_bytes());
     msg.extend_from_slice(sdp.as_bytes());
     msg
 }
 
-fn parse_signal(body: &[u8]) -> Option<([u8; 32], u8, u64, &str)> {
-    if body.len() < 41 {
-        return None;
-    }
-    let port: [u8; 32] = body[..32].try_into().ok()?;
-    let session = u64::from_be_bytes(body[33..41].try_into().ok()?);
-    Some((port, body[32], session, std::str::from_utf8(&body[41..]).ok()?))
-}
-
-/// Derive the 32-byte signaling port hash from a hello record's secret: a
-/// name both ends compute alone, so `H`. Only peers holding our hello record
-/// can signal us.
-fn signaling_port_hash(secret: &[u8; 16]) -> [u8; 32] {
-    tarnet_api::bundle::h("tarnet webrtc signaling port v2", &[secret])
+fn parse_signal(body: &[u8]) -> Option<(PortId, u8, u64, &str)> {
+    let (port, rest) = body.split_first_chunk::<{ PortId::LEN }>()?;
+    let (&tag, rest) = rest.split_first()?;
+    let (session, sdp) = rest.split_first_chunk::<8>()?;
+    Some((PortId::from_wire(*port), tag, u64::from_be_bytes(*session), std::str::from_utf8(sdp).ok()?))
 }
 
 impl Node {
@@ -126,7 +120,8 @@ impl Node {
             .find_hello(&peer_id, Duration::from_secs(5))
             .await
             .ok_or_else(|| Error::Protocol("no hello record for WebRTC target".into()))?;
-        let port = signaling_port_hash(&hello.signaling_secret);
+        // Only peers holding the hello can compute it.
+        let port = PortId::webrtc_signaling(&hello.signaling_secret);
 
         let tunnel_rx = self.create_tunnel(peer_id).await?;
         let _ = tunnel_rx
@@ -204,7 +199,7 @@ impl Node {
                 if !connector.udp_path_usable().await {
                     return;
                 }
-                if port != signaling_port_hash(&self.signaling_secret) {
+                if port != PortId::webrtc_signaling(&self.signaling_secret) {
                     log::debug!("WebRTC offer from {:?} on a port that isn't ours", remote);
                     return;
                 }
@@ -298,6 +293,36 @@ impl Node {
                     .await;
             }
             Err(e) => log::warn!("WebRTC PeerLink handshake failed ({role}): {}", e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signals_round_trip_and_short_ones_are_refused() {
+        let port = PortId::webrtc_signaling(&[7; 16]);
+        let msg = signal_msg(&port, TAG_OFFER, 42, "v=0");
+        assert_eq!(msg.len(), 64 + 1 + 8 + 3);
+        assert_eq!(parse_signal(&msg), Some((port, TAG_OFFER, 42, "v=0")));
+        assert_eq!(parse_signal(&msg[..SIGNAL_HEADER]), Some((port, TAG_OFFER, 42, "")));
+        for n in 0..SIGNAL_HEADER {
+            assert_eq!(parse_signal(&msg[..n]), None, "{n} bytes");
+        }
+        assert_eq!(parse_signal(&[&msg[..], &[0xFF]].concat()), None, "not UTF-8");
+    }
+
+    /// Releases before 512-bit port ids put a 32-byte port in front.
+    #[test]
+    fn an_old_signal_never_names_our_port() {
+        let secret = [7; 16];
+        let old_port = tarnet_api::bundle::h("tarnet webrtc signaling port v2", &[&secret]);
+        let sdp = "v=0\r\n".repeat(40);
+        let old = [&old_port[..], &[TAG_OFFER], &42u64.to_be_bytes(), sdp.as_bytes()].concat();
+        if let Some((port, ..)) = parse_signal(&old) {
+            assert_ne!(port, PortId::webrtc_signaling(&secret));
         }
     }
 }

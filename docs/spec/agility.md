@@ -21,10 +21,10 @@ The 512-bit identity network uses wire v0 and the mainline DHT namespace
 
 | Role | Hash | Changes by |
 |---|---|---|
-| **64-byte commitments and DHT keys**: SIDs, PeerIds, key leaves, and DHT locations | The first 32 bytes of SHA3-512 and of original BLAKE-512, concatenated | a versioned namespace or identity migration |
+| **64-byte commitments and DHT keys**: SIDs, PeerIds, key leaves, DHT locations, and port ids | The first 32 bytes of SHA3-512 and of original BLAKE-512, concatenated | a versioned namespace or identity migration |
 | **Everything else**: KDFs, transcripts, MACs, AEADs, cell crypto, the KEM combiner, content encryption | a hash and a cipher from the registries below, negotiated live or named in the object | a policy change |
 
-Fixed-width protocol digests such as port IDs and certificate IDs retain
+Fixed-width protocol digests such as certificate IDs retain
 `H` (SHAKE256). Stored seed derivation also retains its original encoding.
 
 ## Registries
@@ -376,7 +376,7 @@ context.
 | TNS lane encryption | BLAKE3 + XChaCha20, random nonce | object, salt | `src/tns/publication.rs` (`seal`, `seal_lane`) |
 | Pool location, seal | BLAKE3 + XChaCha20 | `H64`, object | `src/pool.rs` (`pool_location`, `with_pool_domain`) |
 | Directory placement, landmark tie | BLAKE3 | `H` | `src/directory.rs` (`placement_key`, `landmark_key`), `src/node/directory.rs` (landmark tie) |
-| Port id, vhost port, WebRTC signaling port | BLAKE3 | `H("tarnet port v1", name)`; `H("tarnet vhost port v2", H("tarnet vhost label v2", label) ‖ port)`; `H("tarnet webrtc signaling port v2", secret)` | `src/wire.rs` (`hash_port_name`), `crates/tarnet-api/src/service.rs` (`vhost_wire_port`), `src/node/webrtc.rs` (`signaling_port_hash`) |
+| Port id, vhost port, WebRTC signaling port | BLAKE3 | `H64("tarnet port v2", name)`; `H64("tarnet vhost port v3", H64("tarnet vhost label v3", label) ‖ port)`; `H64("tarnet webrtc signaling port v3", secret)` | `PortId` in `crates/tarnet-api/src/types.rs` |
 | Local digests: `check_id`, dedup and replay sets, test keys | BLAKE3 | unchanged; local | `src/identity/certs.rs` (`check_id`), `src/node/dht.rs`, `src/node/hidden_service.rs`, `src/node/circuit.rs`, `src/circuit.rs` |
 | Addresses, bundles, certificates, signatures | SHAKE256 and the signature algorithms | unchanged | `crates/tarnet-api/src/bundle.rs` |
 

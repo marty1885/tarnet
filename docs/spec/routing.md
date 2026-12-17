@@ -1744,7 +1744,7 @@ offer   = n_hash(u8) || hash ids(u16 × n) || n_cipher(u8) || cipher ids(u16 × 
   `LANDMARK_ELIGIBLE`, 3 `LANDMARK` (is a landmark now); other bits are sent
   0 and ignored.
 * `signaling_secret` is random; the WebRTC signaling port derived from it is
-  `H("tarnet webrtc signaling port v2", secret)`, so only a node that has
+  `H64("tarnet webrtc signaling port v3", secret)`, so only a node that has
   seen the hello can address it (see "WebRTC signaling" below).
 
 #### WebRTC signaling
@@ -1753,7 +1753,7 @@ Offers and answers travel as tunnel frames of kind 3
 ([identity](identity.md), "Tunnels"):
 
 ```
-port(32) || tag(u8) || session(u64) || sdp
+port(64) || tag(u8) || session(u64) || sdp
 ```
 
 `port` is the receiver's signaling port; a frame naming any other port is
